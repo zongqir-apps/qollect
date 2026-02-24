@@ -230,6 +230,17 @@
       "themeLight": "浅色",
       "themeDark": "深色",
       "themeHint": "选择「跟随系统」会自动匹配你的系统深浅色设置",
+      "accentColor": "强调色",
+      "accent": {
+        "blue": "蓝色",
+        "purple": "紫色",
+        "pink": "粉色",
+        "red": "红色",
+        "orange": "橙色",
+        "yellow": "黄色",
+        "green": "绿色",
+        "graphite": "石墨"
+      },
       "featureModules": "可选功能",
       "enableAI": "AI 智能功能",
       "enableAIHint": "启用 AI 自动标签、智能摘要等能力",
@@ -747,7 +758,8 @@
     "expired": "Beta 版本已过期",
     "expiredMessage": "此构建版本 ({{buildDate}}) 已于 {{expiryDate}} 过期，请下载最新版本继续使用。",
     "upgradeHint": "请联系开发者获取最新版本",
-    "daysRemaining": "Beta 剩余 {{days}} 天"
+    "daysRemaining": "Beta 剩余 {{days}} 天",
+    "expiredBanner": "Beta 版本已过期，建议更新到最新版本"
   },
   "update": {
     "available": "发现新版本 {{version}}",
