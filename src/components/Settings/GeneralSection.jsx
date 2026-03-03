@@ -38,12 +38,18 @@ function GeneralSection({
   getWheelNextNumber,
 }) {
   const [maxPinnedFeedback, setMaxPinnedFeedback] = useState(null);
+  const [startupViewFeedback, setStartupViewFeedback] = useState(null);
+  const [clearRecentDayPending, setClearRecentDayPending] = useState(false);
   const maxPinnedFeedbackTimerRef = useRef(null);
+  const startupViewFeedbackTimerRef = useRef(null);
   const supportsAutoPasteOnDoubleClick = detectClientPlatform() === 'windows';
 
   useEffect(() => () => {
     if (maxPinnedFeedbackTimerRef.current) {
       clearTimeout(maxPinnedFeedbackTimerRef.current);
+    }
+    if (startupViewFeedbackTimerRef.current) {
+      clearTimeout(startupViewFeedbackTimerRef.current);
     }
   }, []);
 
@@ -58,6 +64,23 @@ function GeneralSection({
       }, durationMs);
     }
   };
+
+  const showStartupViewFeedback = (feedback, durationMs = 1800) => {
+    setStartupViewFeedback(feedback);
+    if (startupViewFeedbackTimerRef.current) {
+      clearTimeout(startupViewFeedbackTimerRef.current);
+    }
+    if (durationMs > 0) {
+      startupViewFeedbackTimerRef.current = setTimeout(() => {
+        setStartupViewFeedback(null);
+      }, durationMs);
+    }
+  };
+
+  const isCalmPresetActive = generalConfig.startup_favorites_view_enabled
+    && generalConfig.auto_cleanup_enabled
+    && Number(generalConfig.cleanup_max_age_days) === 7
+    && Number(generalConfig.cleanup_max_items) === 1000;
 
   return (
     <div className="settings-content">
@@ -202,6 +225,119 @@ function GeneralSection({
             className="setting-input-small setting-input-count"
           />
         </div>
+        <div className="sg-row">
+          <span>{t('settings.general.startupDefaultView')}</span>
+          <select
+            value={generalConfig.startup_favorites_view_enabled ? 'favorites' : 'all'}
+            onChange={async (e) => {
+              const enableFavorites = e.target.value === 'favorites';
+              const updated = {
+                ...generalConfig,
+                startup_favorites_view_enabled: enableFavorites,
+              };
+              setGeneralConfig(updated);
+              useAppStore.setState({ startupFavoritesViewEnabled: enableFavorites });
+              try {
+                await invoke('update_general_config', { config: updated });
+              } catch (error) {
+                console.error('Failed to save startup default view config:', error);
+                showStartupViewFeedback({
+                  type: 'error',
+                  message: t('settings.general.startupDefaultViewSaveFailed'),
+                }, 2600);
+              }
+            }}
+            className="setting-select"
+          >
+            <option value="all">{t('settings.general.startupDefaultViewAll')}</option>
+            <option value="favorites">{t('settings.general.startupDefaultViewFavorites')}</option>
+          </select>
+        </div>
+        <small className="setting-hint setting-hint-inline">
+          {t('settings.general.startupDefaultViewHint')}
+        </small>
+        {generalConfig.startup_favorites_view_enabled && (
+          <div className="sg-row sg-row-stack">
+            <span>{t('settings.general.calmPresetTitle')}</span>
+            <small className="setting-hint setting-hint-inline">
+              {t('settings.general.calmPresetHint')}
+            </small>
+            <div className="setting-action-row">
+              <button
+                type="button"
+                className="test-btn"
+                onClick={async () => {
+                  const updated = isCalmPresetActive
+                    ? {
+                      ...generalConfig,
+                      startup_favorites_view_enabled: false,
+                    }
+                    : {
+                      ...generalConfig,
+                      startup_favorites_view_enabled: true,
+                      auto_cleanup_enabled: true,
+                      cleanup_max_age_days: 7,
+                      cleanup_max_items: 1000,
+                    };
+                  setGeneralConfig(updated);
+                  useAppStore.setState({
+                    startupFavoritesViewEnabled: Boolean(updated.startup_favorites_view_enabled),
+                    autoCleanupEnabled: updated.auto_cleanup_enabled !== false,
+                    cleanupMaxAgeDays: Math.max(1, Number(updated.cleanup_max_age_days || 90)),
+                    cleanupMaxItems: Math.max(100, Number(updated.cleanup_max_items || 50000)),
+                  });
+                  try {
+                    await invoke('update_general_config', { config: updated });
+                    showStartupViewFeedback({
+                      type: 'success',
+                      message: isCalmPresetActive
+                        ? t('settings.general.calmPresetDisabled')
+                        : t('settings.general.calmPresetApplied'),
+                    });
+                  } catch (error) {
+                    console.error('Failed to save calm preset config:', error);
+                    showStartupViewFeedback({
+                      type: 'error',
+                      message: t('settings.general.calmPresetApplyFailed'),
+                    }, 2600);
+                  }
+                }}
+              >
+                {isCalmPresetActive
+                  ? t('settings.general.calmPresetDisableAction')
+                  : t('settings.general.calmPresetAction')}
+              </button>
+              <button
+                type="button"
+                className="test-btn secondary"
+                disabled={clearRecentDayPending}
+                onClick={async () => {
+                  setClearRecentDayPending(true);
+                  try {
+                    const deleted = await invoke('clear_recent_day_data');
+                    await useAppStore.getState().loadItems();
+                    showStartupViewFeedback({
+                      type: 'success',
+                      message: t('settings.general.clearRecentDaySuccess', { count: deleted }),
+                    });
+                  } catch (error) {
+                    console.error('Failed to clear recent day data:', error);
+                    showStartupViewFeedback({
+                      type: 'error',
+                      message: t('settings.general.clearRecentDayFailed'),
+                    }, 2600);
+                  } finally {
+                    setClearRecentDayPending(false);
+                  }
+                }}
+              >
+                {clearRecentDayPending
+                  ? t('settings.general.clearRecentDayPending')
+                  : t('settings.general.clearRecentDayAction')}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
       {maxPinnedFeedback && (
         <small
@@ -209,6 +345,14 @@ function GeneralSection({
           role={maxPinnedFeedback.type === 'error' ? 'alert' : 'status'}
         >
           {maxPinnedFeedback.message}
+        </small>
+      )}
+      {startupViewFeedback && (
+        <small
+          className={`setting-status setting-status-emphasis ${startupViewFeedback.type === 'error' ? 'error' : 'success'}`}
+          role={startupViewFeedback.type === 'error' ? 'alert' : 'status'}
+        >
+          {startupViewFeedback.message}
         </small>
       )}
       {generalConfig.max_pinned_items > 20 && (

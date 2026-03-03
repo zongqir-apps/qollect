@@ -213,6 +213,10 @@ function HistoryStream({ style }) {
   const historyTagShortcutEnabled = useAppStore(s => s.historyTagShortcutEnabled);
   const aiEnabled = useAppStore(s => s.aiEnabled);
   const maxPinnedItems = useAppStore(s => s.maxPinnedItems);
+  const autoCleanupEnabled = useAppStore(s => s.autoCleanupEnabled);
+  const cleanupMaxItems = useAppStore(s => s.cleanupMaxItems);
+  const cleanupMaxAgeDays = useAppStore(s => s.cleanupMaxAgeDays);
+  const startupFavoritesViewEnabled = useAppStore(s => s.startupFavoritesViewEnabled);
   const itemsRevision = useAppStore(s => s.itemsRevision);
 
   const setSearchQuery = useAppStore(s => s.setSearchQuery);
@@ -1347,6 +1351,11 @@ function HistoryStream({ style }) {
     setShowSettings(true);
   }, [setShowSettings]);
 
+  const handleOpenCleanupSettings = useCallback((event) => {
+    event.stopPropagation();
+    setShowSettings(true, 'dataSecurity');
+  }, [setShowSettings]);
+
   const handleToggleDateFilterVisible = useCallback(() => {
     setShowDateFilter(!showDateFilter);
   }, [setShowDateFilter, showDateFilter]);
@@ -1426,6 +1435,25 @@ function HistoryStream({ style }) {
     deleteSavedFilterView,
     clearActiveFilterView,
   ]);
+
+  const isCalmPresetActive = startupFavoritesViewEnabled
+    && autoCleanupEnabled
+    && Number(cleanupMaxAgeDays) === 7
+    && Number(cleanupMaxItems) === 1000;
+  const shouldShowBottomHelper = showFavoritesOnly || isCalmPresetActive;
+  const autoCleanupItemsLabel = useMemo(() => {
+    const value = Number(cleanupMaxItems || 0);
+    if (!Number.isFinite(value)) return `${cleanupMaxItems || 0}`;
+    return value.toLocaleString(i18n.language || undefined);
+  }, [cleanupMaxItems, i18n.language]);
+  const autoCleanupSummary = useMemo(() => (
+    isCalmPresetActive
+      ? t('history.autoCleanupNoticeEnabled', {
+        days: cleanupMaxAgeDays,
+        items: autoCleanupItemsLabel,
+      })
+      : t('history.autoCleanupNoticeDisabled')
+  ), [isCalmPresetActive, cleanupMaxAgeDays, autoCleanupItemsLabel, t]);
 
   const handleToggleBatchTagEditor = useCallback(() => {
     if (showBatchTagEditor) {
@@ -1780,9 +1808,27 @@ function HistoryStream({ style }) {
         onAction={handleContextMenuAction}
       />
 
-      {showFavoritesOnly && (
-        <div className="history-stream-helper-text">
-          {t('collection.longTermStorageHint')}
+      {shouldShowBottomHelper && (
+        <div className={`history-stream-helper-text ${isCalmPresetActive ? 'history-stream-helper-text-action' : ''}`.trim()}>
+          <div className="history-stream-helper-main">
+            {showFavoritesOnly && (
+              <div className="history-stream-helper-line">
+                {t('collection.longTermStorageHint')}
+              </div>
+            )}
+            {isCalmPresetActive && (
+              <div className="history-stream-helper-line">{autoCleanupSummary}</div>
+            )}
+          </div>
+          {isCalmPresetActive && (
+            <button
+              type="button"
+              className="history-stream-helper-link"
+              onClick={handleOpenCleanupSettings}
+            >
+              {t('history.autoCleanupAdjust')}
+            </button>
+          )}
         </div>
       )}
 
