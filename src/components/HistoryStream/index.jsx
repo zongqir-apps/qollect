@@ -249,7 +249,7 @@ function HistoryStream({ style }) {
   const handleCopyAndAutoPaste = useAppStore(s => s.handleCopyAndAutoPaste);
   const handleCopy = useAppStore(s => s.handleCopy);
   const handleCopyPlainText = useAppStore(s => s.handleCopyPlainText);
-  const switchToCollection = useAppStore(s => s.switchToCollection);
+  const switchToWorkbench = useAppStore(s => s.switchToWorkbench);
   const loadMore = useAppStore(s => s.loadMore);
   const loadItems = useAppStore(s => s.loadItems);
   const togglePin = useAppStore(s => s.togglePin);
@@ -263,8 +263,8 @@ function HistoryStream({ style }) {
   const addTagToSelectedItems = useAppStore(s => s.addTagToSelectedItems);
   const deleteSelectedItems = useAppStore(s => s.deleteSelectedItems);
   const copySelectedItemsMerged = useAppStore(s => s.copySelectedItemsMerged);
-  const collectionPanelEnabled = useAppStore(s => s.collectionPanelEnabled);
-  const setCollectionPanelEnabled = useAppStore(s => s.setCollectionPanelEnabled);
+  const workbenchPanelEnabled = useAppStore(s => s.workbenchPanelEnabled);
+  const setWorkbenchPanelEnabled = useAppStore(s => s.setWorkbenchPanelEnabled);
   const autoPasteOnDoubleClick = useAppStore(s => s.autoPasteOnDoubleClick);
   const deleteItem = useAppStore(s => s.deleteItem);
   const handleTagClick = useAppStore(s => s.handleTagClick);
@@ -273,7 +273,7 @@ function HistoryStream({ style }) {
   const openEditModal = useAppStore(s => s.openEditModal);
   const startTour = useAppStore(s => s.startTour);
   const previewItemId = previewItem?.id;
-  const shouldUseHoverPreview = isMiniMode || !collectionPanelEnabled;
+  const shouldUseHoverPreview = isMiniMode || !workbenchPanelEnabled;
 
   const virtuosoRef = useRef(null);
 
@@ -1170,7 +1170,7 @@ function HistoryStream({ style }) {
     clearExpandedPreview,
     handleCopyAndAutoPaste,
     handleCopy,
-    switchToCollection,
+    switchToWorkbench,
   });
 
   const { handleSearchInputKeyDown } = useHistoryKeyboardNavigation({
@@ -1491,16 +1491,16 @@ function HistoryStream({ style }) {
       showCompareFeedback('warning', t('panel.compareNeedFullMode'));
       return;
     }
-    if (!collectionPanelEnabled) {
-      setCollectionPanelEnabled(true);
+    if (!workbenchPanelEnabled) {
+      setWorkbenchPanelEnabled(true);
       showCompareFeedback('success', t('panel.comparePanelAutoOpened'));
     }
     setPanelMode('compare', targetItems);
   }, [
     selectedItemsForCompare,
     isMiniMode,
-    collectionPanelEnabled,
-    setCollectionPanelEnabled,
+    workbenchPanelEnabled,
+    setWorkbenchPanelEnabled,
     showCompareFeedback,
     t,
     setPanelMode,
@@ -1525,15 +1525,15 @@ function HistoryStream({ style }) {
       showCompareFeedback('warning', t('panel.compareNeedFullMode'));
       return;
     }
-    if (!collectionPanelEnabled) {
-      setCollectionPanelEnabled(true);
+    if (!workbenchPanelEnabled) {
+      setWorkbenchPanelEnabled(true);
       showCompareFeedback('success', t('panel.comparePanelAutoOpened'));
     }
     setPanelMode('compare', targetItems.slice(0, 2));
   }, [
     isMiniMode,
-    collectionPanelEnabled,
-    setCollectionPanelEnabled,
+    workbenchPanelEnabled,
+    setWorkbenchPanelEnabled,
     showCompareFeedback,
     t,
     setPanelMode,
@@ -1791,7 +1791,7 @@ function HistoryStream({ style }) {
                   onClick={handleUndoAddFromSearch}
                   disabled={quickAddUndoPending}
                 >
-                  {quickAddUndoPending ? t('app.loading') : t('collection.undo')}
+                  {quickAddUndoPending ? t('app.loading') : t('workbench.undo')}
                 </button>
               )}
             </div>

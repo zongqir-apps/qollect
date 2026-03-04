@@ -8,7 +8,8 @@ import {
   resolveQuickOutputTaskFromItems,
 } from '../../../features/ai-assistant/constants/actionProfiles';
 
-const SNAPSHOT_STORAGE_KEY = 'qollect.collection.snapshot.v1';
+const WORKBENCH_SNAPSHOT_STORAGE_KEY = 'qollect.workbench.snapshot.v1';
+const LEGACY_COLLECTION_SNAPSHOT_STORAGE_KEY = 'qollect.collection.snapshot.v1';
 const DEFAULT_QUICK_OUTPUT_TASK = 'extract';
 
 const normalizeText = (value) => String(value || '')
@@ -44,11 +45,15 @@ const buildDedupeKey = (item) => {
 
 const readSnapshot = () => {
   try {
-    const raw = localStorage.getItem(SNAPSHOT_STORAGE_KEY);
-    if (!raw) return null;
-    const payload = JSON.parse(raw);
-    if (!Array.isArray(payload?.ids)) return null;
-    return payload;
+    const keys = [WORKBENCH_SNAPSHOT_STORAGE_KEY, LEGACY_COLLECTION_SNAPSHOT_STORAGE_KEY];
+    for (const key of keys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const payload = JSON.parse(raw);
+      if (!Array.isArray(payload?.ids)) continue;
+      return payload;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -60,16 +65,16 @@ const saveSnapshot = (ids) => {
     savedAt: new Date().toISOString(),
     ids,
   };
-  localStorage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(payload));
+  localStorage.setItem(WORKBENCH_SNAPSHOT_STORAGE_KEY, JSON.stringify(payload));
 };
 
 const buildExportMarkdown = (items, t) => {
   const now = new Date().toLocaleString();
   const lines = [
-    `# ${t('collection.exportTitle')}`,
+    `# ${t('workbench.exportTitle')}`,
     '',
-    `${t('collection.exportGeneratedAt')}: ${now}`,
-    `${t('collection.exportItemCount')}: ${items.length}`,
+    `${t('workbench.exportGeneratedAt')}: ${now}`,
+    `${t('workbench.exportItemCount')}: ${items.length}`,
     '',
   ];
 
@@ -80,7 +85,7 @@ const buildExportMarkdown = (items, t) => {
     const content = String(
       item?.content
         || (item?.type_ === 'image' ? item?.ocr_text || '' : '')
-        || t('collection.exportEmptyLine')
+        || t('workbench.exportEmptyLine')
     ).trim();
     const note = String(item?.user_note || '').trim();
 
@@ -89,7 +94,7 @@ const buildExportMarkdown = (items, t) => {
     lines.push(content);
     if (note) {
       lines.push('');
-      lines.push(`> ${t('collection.exportNoteLabel')}: ${note}`);
+      lines.push(`> ${t('workbench.exportNoteLabel')}: ${note}`);
     }
     lines.push('');
   });
@@ -97,7 +102,7 @@ const buildExportMarkdown = (items, t) => {
   return lines.join('\n').trimEnd() + '\n';
 };
 
-function useCollectionQuickActions({
+function useWorkbenchQuickActions({
   pinnedItems,
   items,
   aiEnabled,
@@ -117,14 +122,14 @@ function useCollectionQuickActions({
   const [quickOutputRunning, setQuickOutputRunning] = useState(false);
   const [activeAction, setActiveAction] = useState(null);
   const [showQuickOutputMenu, setShowQuickOutputMenu] = useState(false);
-  const [showCollectionMoreMenu, setShowCollectionMoreMenu] = useState(false);
+  const [showWorkbenchMoreMenu, setShowWorkbenchMoreMenu] = useState(false);
   const [feedback, setFeedback] = useState(null);
   const [lastClearedPinnedIds, setLastClearedPinnedIds] = useState([]);
   const [hasSnapshot, setHasSnapshot] = useState(() => Boolean(readSnapshot()));
   const quickOutputMenuRef = useRef(null);
-  const collectionMoreMenuRef = useRef(null);
+  const workbenchMoreMenuRef = useRef(null);
 
-  const collectionAiSourceText = useMemo(
+  const workbenchAiSourceText = useMemo(
     () => pinnedItems
       .map(item => item.content || (item.type_ === 'image' ? item.ocr_text || '' : ''))
       .filter(Boolean)
@@ -148,7 +153,7 @@ function useCollectionQuickActions({
 
   const closeMenus = useCallback(() => {
     setShowQuickOutputMenu(false);
-    setShowCollectionMoreMenu(false);
+    setShowWorkbenchMoreMenu(false);
   }, []);
 
   const showMessage = useCallback((next) => {
@@ -165,18 +170,18 @@ function useCollectionQuickActions({
   }, [feedback]);
 
   useEffect(() => {
-    if (!showQuickOutputMenu && !showCollectionMoreMenu) return undefined;
+    if (!showQuickOutputMenu && !showWorkbenchMoreMenu) return undefined;
     const handlePointerDown = (event) => {
       if (showQuickOutputMenu && !quickOutputMenuRef.current?.contains(event.target)) {
         setShowQuickOutputMenu(false);
       }
-      if (showCollectionMoreMenu && !collectionMoreMenuRef.current?.contains(event.target)) {
-        setShowCollectionMoreMenu(false);
+      if (showWorkbenchMoreMenu && !workbenchMoreMenuRef.current?.contains(event.target)) {
+        setShowWorkbenchMoreMenu(false);
       }
     };
     window.addEventListener('mousedown', handlePointerDown);
     return () => window.removeEventListener('mousedown', handlePointerDown);
-  }, [showQuickOutputMenu, showCollectionMoreMenu]);
+  }, [showQuickOutputMenu, showWorkbenchMoreMenu]);
 
   useEffect(() => {
     if (!selectionMode) return;
@@ -188,11 +193,11 @@ function useCollectionQuickActions({
     closeMenus();
 
     if (!aiEnabled) {
-      showMessage({ type: 'warning', text: t('collection.aiNotEnabled') });
+      showMessage({ type: 'warning', text: t('workbench.aiNotEnabled') });
       return;
     }
 
-    const sourceText = collectionAiSourceText.trim();
+    const sourceText = workbenchAiSourceText.trim();
     if (!sourceText) {
       showMessage({ type: 'warning', text: t('aiAssistant.noInput') });
       return;
@@ -214,7 +219,7 @@ function useCollectionQuickActions({
 
       const outputText = typeof response?.output === 'string' ? response.output.trim() : '';
       if (!outputText) {
-        showMessage({ type: 'warning', text: t('collection.quickOutputEmpty') });
+        showMessage({ type: 'warning', text: t('workbench.quickOutputEmpty') });
         return;
       }
 
@@ -228,11 +233,11 @@ function useCollectionQuickActions({
       setQuickOutputTask(taskType);
       showMessage({
         type: 'success',
-        text: t('collection.quickOutputSuccess', { task: t(`aiAssistant.tasks.${taskType}`) }),
+        text: t('workbench.quickOutputSuccess', { task: t(`aiAssistant.tasks.${taskType}`) }),
       });
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.quickOutputFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.quickOutputFailed', { error: message }) });
     } finally {
       setQuickOutputRunning(false);
     }
@@ -241,7 +246,7 @@ function useCollectionQuickActions({
     isBusy,
     closeMenus,
     aiEnabled,
-    collectionAiSourceText,
+    workbenchAiSourceText,
     uiLanguage,
     addQuickNote,
     showMessage,
@@ -260,7 +265,7 @@ function useCollectionQuickActions({
 
     const pinnedIds = pinnedItems.map(item => item.id);
     if (pinnedIds.length === 0) {
-      showMessage({ type: 'warning', text: t('collection.snapshotNoItems') });
+      showMessage({ type: 'warning', text: t('workbench.snapshotNoItems') });
       return;
     }
 
@@ -270,11 +275,11 @@ function useCollectionQuickActions({
       setHasSnapshot(true);
       showMessage({
         type: 'success',
-        text: t('collection.snapshotSaved', { count: pinnedIds.length }),
+        text: t('workbench.snapshotSaved', { count: pinnedIds.length }),
       });
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.actionFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.actionFailed', { error: message }) });
     } finally {
       setActiveAction(null);
     }
@@ -286,7 +291,7 @@ function useCollectionQuickActions({
 
     const snapshot = readSnapshot();
     if (!snapshot?.ids?.length) {
-      showMessage({ type: 'warning', text: t('collection.snapshotMissing') });
+      showMessage({ type: 'warning', text: t('workbench.snapshotMissing') });
       return;
     }
 
@@ -297,7 +302,7 @@ function useCollectionQuickActions({
       const snapshotIds = snapshot.ids.filter(id => itemMap.has(id));
 
       if (snapshotIds.length === 0) {
-        showMessage({ type: 'warning', text: t('collection.snapshotNoMatch') });
+        showMessage({ type: 'warning', text: t('workbench.snapshotNoMatch') });
         return;
       }
 
@@ -314,52 +319,52 @@ function useCollectionQuickActions({
       }
 
       await loadItems();
-      setPanelMode('collection');
+      setPanelMode('workbench');
       showMessage({
         type: 'success',
-        text: t('collection.snapshotRestored', { count: snapshotIds.length }),
+        text: t('workbench.snapshotRestored', { count: snapshotIds.length }),
       });
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.actionFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.actionFailed', { error: message }) });
     } finally {
       setActiveAction(null);
     }
   }, [isBusy, closeMenus, items, pinnedItems, loadItems, setPanelMode, showMessage, t]);
 
-  const handleExportCollection = useCallback(async () => {
+  const handleExportWorkbench = useCallback(async () => {
     if (isBusy) return;
     closeMenus();
 
     if (pinnedItems.length === 0) {
-      showMessage({ type: 'warning', text: t('collection.exportNoItems') });
+      showMessage({ type: 'warning', text: t('workbench.exportNoItems') });
       return;
     }
 
     setActiveAction('export');
     try {
       const content = buildExportMarkdown(pinnedItems, t);
-      const outputPath = await invoke('export_collection_text', {
-        defaultName: 'qollect_collection',
+      const outputPath = await invoke('export_workbench_text', {
+        defaultName: 'qollect_workbench',
         content,
         format: 'markdown',
       });
-      showMessage({ type: 'success', text: t('collection.exportSuccess', { path: outputPath }) });
+      showMessage({ type: 'success', text: t('workbench.exportSuccess', { path: outputPath }) });
     } catch (error) {
       if (String(error) === 'CANCELLED') return;
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.actionFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.actionFailed', { error: message }) });
     } finally {
       setActiveAction(null);
     }
   }, [isBusy, closeMenus, pinnedItems, t, showMessage]);
 
-  const handleDedupeCollection = useCallback(async () => {
+  const handleDedupeWorkbench = useCallback(async () => {
     if (isBusy) return;
     closeMenus();
 
     if (pinnedItems.length === 0) {
-      showMessage({ type: 'warning', text: t('collection.dedupeNoItems') });
+      showMessage({ type: 'warning', text: t('workbench.dedupeNoItems') });
       return;
     }
 
@@ -379,7 +384,7 @@ function useCollectionQuickActions({
       }
 
       if (duplicateIds.length === 0) {
-        showMessage({ type: 'warning', text: t('collection.dedupeNoChanges') });
+        showMessage({ type: 'warning', text: t('workbench.dedupeNoChanges') });
         return;
       }
 
@@ -388,10 +393,10 @@ function useCollectionQuickActions({
       }
 
       await loadItems();
-      showMessage({ type: 'success', text: t('collection.dedupeDone', { count: duplicateIds.length }) });
+      showMessage({ type: 'success', text: t('workbench.dedupeDone', { count: duplicateIds.length }) });
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.actionFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.actionFailed', { error: message }) });
     } finally {
       setActiveAction(null);
     }
@@ -401,7 +406,7 @@ function useCollectionQuickActions({
     if (isBusy || pinnedItems.length === 0) return;
     closeMenus();
 
-    const confirmed = window.confirm(t('collection.clearAllConfirm'));
+    const confirmed = window.confirm(t('workbench.clearAllConfirm'));
     if (!confirmed) return;
 
     const pinnedIdsSnapshot = pinnedItems.map(item => item.id);
@@ -411,16 +416,16 @@ function useCollectionQuickActions({
         await invoke('toggle_pin_item', { id: item.id, maxPinned: 999 });
       }
       await loadItems();
-      setPanelMode('collection');
+      setPanelMode('workbench');
       setLastClearedPinnedIds(pinnedIdsSnapshot);
       showMessage({
         type: 'warning',
-        text: t('collection.clearAllDone'),
+        text: t('workbench.clearAllDone'),
         withUndo: true,
       });
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.actionFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.actionFailed', { error: message }) });
     } finally {
       setActiveAction(null);
     }
@@ -438,10 +443,10 @@ function useCollectionQuickActions({
       }
       await loadItems();
       setLastClearedPinnedIds([]);
-      showMessage({ type: 'success', text: t('collection.clearAllUndoSuccess') });
+      showMessage({ type: 'success', text: t('workbench.clearAllUndoSuccess') });
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
-      showMessage({ type: 'error', text: t('collection.actionFailed', { error: message }) });
+      showMessage({ type: 'error', text: t('workbench.actionFailed', { error: message }) });
     } finally {
       setActiveAction(null);
     }
@@ -451,27 +456,27 @@ function useCollectionQuickActions({
     quickOutputTask,
     quickOutputRunning,
     showQuickOutputMenu,
-    showCollectionMoreMenu,
+    showWorkbenchMoreMenu,
     activeAction,
     feedback,
     lastClearedPinnedIds,
     hasSnapshot,
     quickOutputMenuRef,
-    collectionMoreMenuRef,
+    workbenchMoreMenuRef,
     quickOutputTasks: QUICK_OUTPUT_TASKS,
     isBusy,
     setShowQuickOutputMenu,
-    setShowCollectionMoreMenu,
+    setShowWorkbenchMoreMenu,
     closeMenus,
     handleRunQuickOutput,
     handleQuickOutputMenuSelect,
     handleSaveSnapshot,
     handleRestoreSnapshot,
-    handleExportCollection,
-    handleDedupeCollection,
+    handleExportWorkbench,
+    handleDedupeWorkbench,
     handleClearAll,
     handleUndoClearAll,
   };
 }
 
-export default useCollectionQuickActions;
+export default useWorkbenchQuickActions;
