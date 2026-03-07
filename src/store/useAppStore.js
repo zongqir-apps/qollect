@@ -1121,12 +1121,23 @@ const useAppStore = create((set, get) => ({
           }
         }
 
+        const maxPinOrder = state.items.reduce((maxOrder, candidate) => {
+          if (!candidate.is_pinned || candidate.id === item.id || unpinnedByLimitIds.has(candidate.id)) {
+            return maxOrder;
+          }
+          const value = Number(candidate.pin_order);
+          if (!Number.isFinite(value)) return maxOrder;
+          return value > maxOrder ? value : maxOrder;
+        }, 0);
+        const nextPinOrder = nextPinnedState ? maxPinOrder + 1 : null;
+
         items = items.map((it) => {
           if (it.id === item.id) {
             return {
               ...it,
               is_pinned: nextPinnedState,
               pinned_at: nextPinnedState ? now : null,
+              pin_order: nextPinnedState ? nextPinOrder : null,
               updated_at: now,
             };
           }
@@ -1136,6 +1147,7 @@ const useAppStore = create((set, get) => ({
               ...it,
               is_pinned: false,
               pinned_at: null,
+              pin_order: null,
               updated_at: now,
             };
           }
@@ -1149,6 +1161,7 @@ const useAppStore = create((set, get) => ({
             ...previewItem,
             is_pinned: nextPinnedState,
             pinned_at: nextPinnedState ? now : null,
+            pin_order: nextPinnedState ? nextPinOrder : null,
             updated_at: now,
           };
         } else if (previewItem && unpinnedByLimitIds.has(previewItem.id)) {
@@ -1156,6 +1169,7 @@ const useAppStore = create((set, get) => ({
             ...previewItem,
             is_pinned: false,
             pinned_at: null,
+            pin_order: null,
             updated_at: now,
           };
         }
@@ -1175,12 +1189,21 @@ const useAppStore = create((set, get) => ({
     try {
       await invoke('toggle_favorite_item', { id: item.id });
       const newFavorite = !item.is_favorite;
+      const nextFavoriteOrder = newFavorite
+        ? get().items.reduce((maxOrder, candidate) => {
+          const value = Number(candidate.favorite_order);
+          if (!candidate.is_favorite || !Number.isFinite(value)) return maxOrder;
+          return value > maxOrder ? value : maxOrder;
+        }, 0) + 1
+        : null;
       set((state) => ({
         items: state.items.map((it) =>
-          it.id === item.id ? { ...it, is_favorite: newFavorite } : it
+          it.id === item.id
+            ? { ...it, is_favorite: newFavorite, favorite_order: nextFavoriteOrder }
+            : it
         ),
         previewItem: state.previewItem?.id === item.id
-          ? { ...state.previewItem, is_favorite: newFavorite }
+          ? { ...state.previewItem, is_favorite: newFavorite, favorite_order: nextFavoriteOrder }
           : state.previewItem,
         itemsRevision: state.itemsRevision + 1,
       }));
