@@ -25,6 +25,7 @@ import {
 import { getImageThumbnail } from '../../utils/imageHelpers';
 import {
   getCollectionFavoriteItems,
+  getUserTags as getUserTagsSvc,
   reorderCollectionFavoriteItems,
   searchItems,
 } from '../../services/clipboardService';
@@ -57,6 +58,12 @@ import {
   getCardBackgroundPreset,
   withCardBackgroundInMetadata,
 } from '../../utils/cardBackgrounds';
+import {
+  PREVIEW_CLICK_DELAY_MS,
+  SORT_MODE_LONG_PRESS_MOVE_PX,
+  SORT_MODE_LONG_PRESS_MS,
+  shouldIgnoreLongPressTarget,
+} from '../../utils/previewInteractionPolicy';
 
 const normalizeTag = (value) => (typeof value === 'string' ? value.trim() : '');
 
@@ -65,9 +72,6 @@ const COLLECTION_VIEW_MODE_KEY = 'qollect-collection-view-mode-v1';
 const COLLECTION_VIEW_MODE_CARDS = 'cards';
 const COLLECTION_VIEW_MODE_LIST = 'list';
 const COLLECTION_QUERY_PAGE_SIZE = 200;
-const COLLECTION_SORT_LONG_PRESS_MS = 190;
-const COLLECTION_SORT_LONG_PRESS_MOVE_PX = 10;
-const COLLECTION_SINGLE_CLICK_DELAY_MS = 240;
 const COLLECTION_SEARCH_DEBOUNCE_MS = 260;
 const OPEN_ENDED_DATE_MAX_TS = 253402300799;
 
@@ -164,6 +168,8 @@ function CollectionBoard({
   const [selectedCollectionTags, setSelectedCollectionTags] = useState([]);
   const [activeItemId, setActiveItemId] = useState(null);
   const [collectionTagQuery, setCollectionTagQuery] = useState('');
+  const [debouncedCollectionTagQuery, setDebouncedCollectionTagQuery] = useState('');
+  const [backendCollectionUserTags, setBackendCollectionUserTags] = useState([]);
   const [showTagEditor, setShowTagEditor] = useState(false);
   const [draftTag, setDraftTag] = useState('');
   const [tagEditorBusy, setTagEditorBusy] = useState(false);
@@ -226,6 +232,13 @@ function CollectionBoard({
   }, [normalizedSearchQuery]);
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedCollectionTagQuery(collectionTagQuery.trim());
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [collectionTagQuery]);
+
+  useEffect(() => {
     setBackendLimit(COLLECTION_QUERY_PAGE_SIZE);
   }, [selectedTagSignature, normalizedSearchQuery, normalizedSelectedType, selectedDateSignature, showPinnedOnly]);
 
@@ -251,6 +264,28 @@ function CollectionBoard({
       cancelled = true;
     };
   }, [items]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getUserTagsSvc(debouncedCollectionTagQuery, 200, { onlyFavorite: true })
+      .then((tags) => {
+        if (cancelled) return;
+        if (!Array.isArray(tags)) {
+          setBackendCollectionUserTags([]);
+          return;
+        }
+        setBackendCollectionUserTags(
+          tags.filter(tag => typeof tag === 'string' && tag.trim() && !tag.startsWith('AI:')),
+        );
+      })
+      .catch((error) => {
+        console.error('[CollectionBoard] load favorite user tags failed:', error);
+        if (!cancelled) setBackendCollectionUserTags([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedCollectionTagQuery, backendItems]);
 
   const collectionBackendFilterRequest = useMemo(() => {
     const query = debouncedSearchQuery.trim();
@@ -359,15 +394,35 @@ function CollectionBoard({
     return map;
   }, [collectionItems]);
 
-  const allCollectionTags = useMemo(() => {
-    const set = new Set();
+  const collectionAvailableTags = useMemo(() => {
+    const availableSet = new Set();
     tagsSourceItems.forEach((item) => {
-      getUserTags(item).forEach((tag) => set.add(tag));
+      getUserTags(item).forEach((tag) => availableSet.add(tag));
     });
-    return Array.from(set).sort((left, right) => (
+    return Array.from(availableSet).sort((left, right) => (
       left.localeCompare(right, i18n.language || undefined, { sensitivity: 'base' })
     ));
   }, [tagsSourceItems, i18n.language]);
+
+  const allCollectionTags = useMemo(() => {
+    const seenBackendTags = new Set();
+    const normalizedBackendTags = [];
+    backendCollectionUserTags.forEach((tag) => {
+      if (typeof tag !== 'string') return;
+      const normalized = tag.trim();
+      if (!normalized || seenBackendTags.has(normalized)) return;
+      seenBackendTags.add(normalized);
+      normalizedBackendTags.push(normalized);
+    });
+
+    if (normalizedBackendTags.length > 0) {
+      return normalizedBackendTags;
+    }
+    if (!debouncedCollectionTagQuery) {
+      return collectionAvailableTags;
+    }
+    return [];
+  }, [collectionAvailableTags, backendCollectionUserTags, debouncedCollectionTagQuery]);
 
   const collectionTagCounts = useMemo(() => {
     const counts = new Map();
@@ -401,11 +456,11 @@ function CollectionBoard({
   useEffect(() => {
     setSelectedCollectionTags((current) => {
       if (current.length === 0) return current;
-      const allowed = new Set(allCollectionTags);
+      const allowed = new Set(collectionAvailableTags);
       const next = current.filter(tag => allowed.has(tag));
       return next.length === current.length ? current : next;
     });
-  }, [allCollectionTags]);
+  }, [collectionAvailableTags]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -686,7 +741,7 @@ function CollectionBoard({
     if (state.pointerId != null && event.pointerId !== state.pointerId) return;
     const dx = Math.abs((event.clientX || 0) - state.x);
     const dy = Math.abs((event.clientY || 0) - state.y);
-    if (dx > COLLECTION_SORT_LONG_PRESS_MOVE_PX || dy > COLLECTION_SORT_LONG_PRESS_MOVE_PX) {
+    if (dx > SORT_MODE_LONG_PRESS_MOVE_PX || dy > SORT_MODE_LONG_PRESS_MOVE_PX) {
       clearCollectionSortLongPressTimer();
     }
   }, [clearCollectionSortLongPressTimer]);
@@ -695,8 +750,7 @@ function CollectionBoard({
     if (!item?.id) return;
     if (isMiniMode || isCollectionSortMode) return;
     if (event.button !== 0) return;
-    const target = event.target;
-    if (target instanceof Element && target.closest('button, input, textarea, select, a, [data-longpress-ignore="true"]')) {
+    if (shouldIgnoreLongPressTarget(event.target)) {
       return;
     }
 
@@ -731,7 +785,7 @@ function CollectionBoard({
       setCollectionSortAnchorItemId(item.id);
       setCollectionSortMode(true);
       showCollectionSortEntryToast();
-    }, COLLECTION_SORT_LONG_PRESS_MS);
+    }, SORT_MODE_LONG_PRESS_MS);
   }, [
     clearCollectionSortLongPressTimer,
     isCollectionSortMode,
@@ -761,7 +815,7 @@ function CollectionBoard({
     collectionCardClickTimerRef.current = setTimeout(() => {
       collectionCardClickTimerRef.current = null;
       onOpenPreview?.(item);
-    }, COLLECTION_SINGLE_CLICK_DELAY_MS);
+    }, PREVIEW_CLICK_DELAY_MS);
   }, [clearCollectionCardClickTimer, onOpenPreview]);
 
   const handleCollectionCardDoubleClick = useCallback((item, event) => {

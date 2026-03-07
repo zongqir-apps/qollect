@@ -14,7 +14,7 @@ import useHistoryBatchActions from './hooks/useHistoryBatchActions';
 import useHistoryContextMenu from './hooks/useHistoryContextMenu';
 import useHistoryKeyboardNavigation from './hooks/useHistoryKeyboardNavigation';
 import useHistoryRowInteractions from './hooks/useHistoryRowInteractions';
-import { getTags, getSourceApp, buildSourceTag, buildTypeTag, parseSystemTag } from '../../utils/tagHelpers';
+import { getTags, getSourceApp, buildSourceTag, buildTypeTag } from '../../utils/tagHelpers';
 import { getDateRangeForPreset, dateStringToTimestamp, dateStringToEndTimestamp } from '../../utils/dateHelpers';
 import { QUICK_INPUT_SOURCE } from '../../utils/sourceConstants';
 import {
@@ -22,7 +22,9 @@ import {
   readCollectionHintsDismissed,
   setCollectionHintsDismissed,
 } from '../../utils/collectionHints';
-import { getHistoryGroupCounts, searchItems } from '../../services/clipboardService';
+import { openItemPreview } from '../../utils/previewInteractionPolicy';
+import { buildSearchRequest } from '../../utils/searchRequestBuilder';
+import { getHistoryGroupCounts, getUserTags, searchItems } from '../../services/clipboardService';
 import { openHistoryEditorWindow } from '../../services/windowService';
 
 const MEMORY_PROBE_PREFIX = '[MemoryProbe]';
@@ -52,27 +54,6 @@ const HISTORY_GROUP_ORDER = ['today', 'yesterday', 'last7', 'older'];
 
 const normalizeText = (value) => (typeof value === 'string' ? value : '');
 const tokenizeSearchQuery = (query) => normalizeText(query).toLowerCase().trim().split(/\s+/).filter(Boolean).slice(0, 6);
-const HISTORY_TYPE_KEYS = ['text', 'image', 'file', 'link', 'code'];
-const OPEN_ENDED_DATE_MAX_TS = 253402300799;
-
-const resolveTypeKeyFromDisplay = (displayText, t) => {
-  const normalized = normalizeText(displayText).trim().toLowerCase();
-  if (!normalized) return null;
-
-  for (const key of HISTORY_TYPE_KEYS) {
-    const candidates = [
-      key,
-      t(`tag.types.${key}`, { defaultValue: key }),
-      t(`search.typeFilter.${key}`, { defaultValue: key }),
-    ]
-      .map(value => normalizeText(value).trim().toLowerCase())
-      .filter(Boolean);
-    if (candidates.includes(normalized)) {
-      return key;
-    }
-  }
-  return null;
-};
 
 const findFirstMatch = (text, terms) => {
   const normalized = normalizeText(text);
@@ -320,6 +301,8 @@ function HistoryStream({ style }) {
   const [backendSearchResults, setBackendSearchResults] = useState(null);
   const [isSearching, setIsSearching] = useState(false);
   const [backendGroupCounts, setBackendGroupCounts] = useState(null);
+  const [backendUserTags, setBackendUserTags] = useState([]);
+  const [debouncedTagSearchQuery, setDebouncedTagSearchQuery] = useState('');
   const [timeTick, setTimeTick] = useState(() => Date.now());
   const [visibleRangeStartIndex, setVisibleRangeStartIndex] = useState(0);
   const [compareFeedback, setCompareFeedback] = useState(null);
@@ -416,77 +399,15 @@ function HistoryStream({ style }) {
   }, [selectedItemIds.length]);
 
   const backendSearchRequest = useMemo(() => {
-    const query = debouncedSearchQuery.trim();
-    const selectedTagFilters = new Set();
-    const selectedSourceFilters = new Set();
-    const selectedTypeTagFilters = new Set();
-
-    selectedTags.forEach((tag) => {
-      const parsedTag = parseSystemTag(tag, {
-        sourcePrefix: t('tag.source'),
-        typePrefix: t('tag.type'),
-      });
-
-      if (parsedTag.kind === 'source') {
-        const sourceName = normalizeText(parsedTag.displayText).trim();
-        if (sourceName) selectedSourceFilters.add(sourceName);
-        return;
-      }
-
-      if (parsedTag.kind === 'type') {
-        const matchedTypeKey = resolveTypeKeyFromDisplay(parsedTag.displayText, t);
-        if (matchedTypeKey) {
-          selectedTypeTagFilters.add(matchedTypeKey);
-          return;
-        }
-      }
-
-      const normalizedTag = normalizeText(tag).trim();
-      if (normalizedTag) selectedTagFilters.add(normalizedTag);
+    return buildSearchRequest({
+      queryText: debouncedSearchQuery,
+      selectedType,
+      selectedTags,
+      showFavoritesOnly,
+      showPinnedOnly,
+      selectedDateRange,
+      t,
     });
-
-    const filters = {};
-    if (selectedType === 'code') {
-      filters.require_code_language = true;
-    } else if (selectedType !== 'all') {
-      filters.type_filter = selectedType;
-    }
-    if (showFavoritesOnly) {
-      filters.is_favorite = true;
-    }
-    if (showPinnedOnly) {
-      filters.is_pinned = true;
-    }
-    if (selectedTagFilters.size > 0) {
-      filters.tag_filter = Array.from(selectedTagFilters);
-    }
-    if (selectedSourceFilters.size > 0) {
-      filters.source_filter = Array.from(selectedSourceFilters);
-    }
-    if (selectedTypeTagFilters.size > 0) {
-      filters.type_tag_filter = Array.from(selectedTypeTagFilters);
-    }
-
-    const rangeStart = Number(selectedDateRange?.start);
-    const rangeEnd = Number(selectedDateRange?.end);
-    const hasStart = Number.isFinite(rangeStart);
-    const hasEnd = Number.isFinite(rangeEnd);
-    if (hasStart || hasEnd) {
-      filters.date_range = {
-        start: hasStart ? rangeStart : 0,
-        end: hasEnd ? rangeEnd : OPEN_ENDED_DATE_MAX_TS,
-      };
-    }
-
-    const hasStructuredFilters = Object.keys(filters).length > 0;
-    const shouldQueryBackend = query.length > 0 || hasStructuredFilters;
-
-    return {
-      query,
-      filters: hasStructuredFilters ? filters : undefined,
-      hasStructuredFilters,
-      shouldQueryBackend,
-    };
   }, [
     debouncedSearchQuery,
     selectedType,
@@ -521,17 +442,48 @@ function HistoryStream({ style }) {
     return () => { cancelled = true; };
   }, [backendSearchRequest, items.length, itemsRevision]);
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedTagSearchQuery(tagSearchQuery.trim());
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [tagSearchQuery]);
+
+  useEffect(() => {
+    if (showFavoritesOnly) {
+      setBackendUserTags([]);
+      return;
+    }
+
+    let cancelled = false;
+    getUserTags(debouncedTagSearchQuery, 120)
+      .then((tags) => {
+        if (cancelled) return;
+        if (!Array.isArray(tags)) {
+          setBackendUserTags([]);
+          return;
+        }
+        setBackendUserTags(tags.filter(tag => typeof tag === 'string' && tag.trim() && !tag.startsWith('AI:')));
+      })
+      .catch((error) => {
+        console.error('[History] load user tags failed:', error);
+        if (!cancelled) setBackendUserTags([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedTagSearchQuery, showFavoritesOnly, itemsRevision]);
+
   const allTags = useMemo(() => {
-    const userTags = new Set();
-    const aiTags = new Set();
+    const fallbackUserTags = new Set();
     const sourceTags = new Set();
     const typeTags = new Set();
 
     items.forEach(item => {
       const tags = getTags(item.tags);
       tags.forEach(tag => {
-        if (tag.startsWith('AI:')) aiTags.add(tag);
-        else userTags.add(tag);
+        if (!tag.startsWith('AI:')) fallbackUserTags.add(tag);
       });
 
       const sourceTag = buildSourceTag(getSourceApp(item.metadata), t);
@@ -541,13 +493,26 @@ function HistoryStream({ style }) {
       if (typeTag) typeTags.add(typeTag);
     });
 
+    const localFallbackList = Array.from(fallbackUserTags).sort();
+    const seenBackendTags = new Set();
+    const normalizedBackendTags = [];
+    backendUserTags.forEach((tag) => {
+      if (typeof tag !== 'string') return;
+      const normalized = tag.trim();
+      if (!normalized || seenBackendTags.has(normalized)) return;
+      seenBackendTags.add(normalized);
+      normalizedBackendTags.push(normalized);
+    });
+    const userTagList = normalizedBackendTags.length > 0
+      ? normalizedBackendTags
+      : (!debouncedTagSearchQuery ? localFallbackList : []);
+
     return [
       ...Array.from(typeTags).sort(),
-      ...Array.from(userTags).sort(),
+      ...userTagList,
       ...Array.from(sourceTags).sort(),
-      ...Array.from(aiTags).sort(),
     ];
-  }, [items, t, i18n.language]);
+  }, [items, backendUserTags, debouncedTagSearchQuery, t, i18n.language]);
 
   const filteredTagsList = useMemo(() => {
     if (!tagSearchQuery.trim()) return allTags;
@@ -1201,6 +1166,7 @@ function HistoryStream({ style }) {
     handleBatchTagInputChange,
   } = useHistoryBatchActions({
     items,
+    itemsRevision,
     filteredItems,
     selectedItemIds,
     aiEnabled,
@@ -1506,7 +1472,7 @@ function HistoryStream({ style }) {
     if (!workbenchPanelEnabled) {
       setWorkbenchPanelEnabled(true);
     }
-    setPanelMode('preview', item);
+    openItemPreview(setPanelMode, item);
   }, [isMiniMode, setPanelMode, setWorkbenchPanelEnabled, workbenchPanelEnabled]);
 
   const searchBarProps = useMemo(() => ({

@@ -40,7 +40,12 @@ import TagFilterControl from '../shared/TagFilterControl';
 import SavedViewControl from '../shared/SavedViewControl';
 import TypeFilterControl from '../shared/TypeFilterControl';
 import DateFilterControl from '../shared/DateFilterControl';
-import { getWorkbenchPinnedItems, reorderWorkbenchPinnedItems, searchItems } from '../../services/clipboardService';
+import {
+  getUserTags as getUserTagsSvc,
+  getWorkbenchPinnedItems,
+  reorderWorkbenchPinnedItems,
+  searchItems,
+} from '../../services/clipboardService';
 import { openHistoryEditorWindow } from '../../services/windowService';
 import useWorkbenchQuickActions from './hooks/useWorkbenchQuickActions';
 import useWorkbenchBatchActions from './hooks/useWorkbenchBatchActions';
@@ -50,33 +55,18 @@ import {
   dateStringToEndTimestamp,
 } from '../../utils/dateHelpers';
 import { getTags, getSourceApp, buildSourceTag, buildTypeTag, parseSystemTag } from '../../utils/tagHelpers';
+import {
+  SORT_MODE_LONG_PRESS_MOVE_PX,
+  SORT_MODE_LONG_PRESS_MS,
+  shouldIgnoreLongPressTarget,
+  openItemPreview,
+} from '../../utils/previewInteractionPolicy';
+import {
+  buildSearchRequest,
+  SEARCH_REQUEST_TRIGGER_MODE,
+} from '../../utils/searchRequestBuilder';
 
-const WORKBENCH_SORT_LONG_PRESS_MS = 190;
-const WORKBENCH_SORT_LONG_PRESS_MOVE_PX = 10;
 const WORKBENCH_SEARCH_DEBOUNCE_MS = 260;
-const WORKBENCH_TYPE_KEYS = ['text', 'image', 'file', 'link', 'code'];
-const OPEN_ENDED_DATE_MAX_TS = 253402300799;
-
-const normalizeText = (value) => (typeof value === 'string' ? value : '');
-
-const resolveTypeKeyFromDisplay = (displayText, t) => {
-  const normalized = normalizeText(displayText).trim().toLowerCase();
-  if (!normalized) return null;
-
-  for (const key of WORKBENCH_TYPE_KEYS) {
-    const candidates = [
-      key,
-      t(`tag.types.${key}`, { defaultValue: key }),
-      t(`search.typeFilter.${key}`, { defaultValue: key }),
-    ]
-      .map(value => normalizeText(value).trim().toLowerCase())
-      .filter(Boolean);
-    if (candidates.includes(normalized)) {
-      return key;
-    }
-  }
-  return null;
-};
 
 function WorkbenchPanel() {
   const { t, i18n } = useTranslation();
@@ -92,6 +82,8 @@ function WorkbenchPanel() {
   const [showWorkbenchSavedViews, setShowWorkbenchSavedViews] = useState(false);
   const [workbenchSavedViewName, setWorkbenchSavedViewName] = useState('');
   const [workbenchTagSearchQuery, setWorkbenchTagSearchQuery] = useState('');
+  const [debouncedWorkbenchTagSearchQuery, setDebouncedWorkbenchTagSearchQuery] = useState('');
+  const [backendWorkbenchUserTags, setBackendWorkbenchUserTags] = useState([]);
   const [workbenchDebouncedSearchQuery, setWorkbenchDebouncedSearchQuery] = useState('');
   const [backendFilteredPinnedIds, setBackendFilteredPinnedIds] = useState(null);
   const [backendPinnedItems, setBackendPinnedItems] = useState(null);
@@ -178,6 +170,35 @@ function WorkbenchPanel() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedWorkbenchTagSearchQuery(workbenchTagSearchQuery.trim());
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [workbenchTagSearchQuery]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getUserTagsSvc(debouncedWorkbenchTagSearchQuery, 200, { onlyPinned: true })
+      .then((tags) => {
+        if (cancelled) return;
+        if (!Array.isArray(tags)) {
+          setBackendWorkbenchUserTags([]);
+          return;
+        }
+        setBackendWorkbenchUserTags(
+          tags.filter(tag => typeof tag === 'string' && tag.trim() && !tag.startsWith('AI:')),
+        );
+      })
+      .catch((error) => {
+        console.error('[Workbench] load pinned user tags failed:', error);
+        if (!cancelled) setBackendWorkbenchUserTags([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedWorkbenchTagSearchQuery, backendPinnedItems, itemsRevision]);
+
   const pinnedBaseItems = useMemo(() => {
     if (Array.isArray(backendPinnedItems)) return backendPinnedItems;
     return [...items.filter(item => item.is_pinned)].sort((left, right) => {
@@ -191,77 +212,16 @@ function WorkbenchPanel() {
   const allPinnedItems = useMemo(() => pinnedBaseItems, [pinnedBaseItems]);
 
   const workbenchBackendFilterRequest = useMemo(() => {
-    const query = workbenchDebouncedSearchQuery.trim();
-    const selectedTagFilters = new Set();
-    const selectedSourceFilters = new Set();
-    const selectedTypeTagFilters = new Set();
-
-    selectedTags.forEach((tag) => {
-      const parsedTag = parseSystemTag(tag, {
-        sourcePrefix: t('tag.source'),
-        typePrefix: t('tag.type'),
-      });
-
-      if (parsedTag.kind === 'source') {
-        const sourceName = normalizeText(parsedTag.displayText).trim();
-        if (sourceName) selectedSourceFilters.add(sourceName);
-        return;
-      }
-
-      if (parsedTag.kind === 'type') {
-        const matchedTypeKey = resolveTypeKeyFromDisplay(parsedTag.displayText, t);
-        if (matchedTypeKey) {
-          selectedTypeTagFilters.add(matchedTypeKey);
-          return;
-        }
-      }
-
-      const normalizedTag = normalizeText(tag).trim();
-      if (normalizedTag) selectedTagFilters.add(normalizedTag);
+    return buildSearchRequest({
+      queryText: workbenchDebouncedSearchQuery,
+      selectedType,
+      selectedTags,
+      showFavoritesOnly,
+      selectedDateRange,
+      baseFilters: { is_pinned: true },
+      triggerMode: SEARCH_REQUEST_TRIGGER_MODE.ADDITIONAL_STRUCTURED_FILTER,
+      t,
     });
-
-    const filters = { is_pinned: true };
-    if (selectedType === 'code') {
-      filters.require_code_language = true;
-    } else if (selectedType !== 'all') {
-      filters.type_filter = selectedType;
-    }
-    if (showFavoritesOnly) {
-      filters.is_favorite = true;
-    }
-    if (selectedTagFilters.size > 0) {
-      filters.tag_filter = Array.from(selectedTagFilters);
-    }
-    if (selectedSourceFilters.size > 0) {
-      filters.source_filter = Array.from(selectedSourceFilters);
-    }
-    if (selectedTypeTagFilters.size > 0) {
-      filters.type_tag_filter = Array.from(selectedTypeTagFilters);
-    }
-
-    const rangeStart = Number(selectedDateRange?.start);
-    const rangeEnd = Number(selectedDateRange?.end);
-    const hasStart = Number.isFinite(rangeStart);
-    const hasEnd = Number.isFinite(rangeEnd);
-    if (hasStart || hasEnd) {
-      filters.date_range = {
-        start: hasStart ? rangeStart : 0,
-        end: hasEnd ? rangeEnd : OPEN_ENDED_DATE_MAX_TS,
-      };
-    }
-
-    const hasAdditionalFilters = query.length > 0
-      || selectedType !== 'all'
-      || showFavoritesOnly
-      || selectedTags.length > 0
-      || hasStart
-      || hasEnd;
-
-    return {
-      query,
-      filters,
-      shouldQueryBackend: hasAdditionalFilters,
-    };
   }, [
     workbenchDebouncedSearchQuery,
     selectedType,
@@ -332,16 +292,14 @@ function WorkbenchPanel() {
     && selectedPinnedItems.every(item => item.is_pinned);
 
   const allTags = useMemo(() => {
-    const userTags = new Set();
-    const aiTags = new Set();
+    const fallbackUserTags = new Set();
     const sourceTags = new Set();
     const typeTags = new Set();
 
     pinnedBaseItems.forEach((item) => {
       const tags = getTags(item.tags);
       tags.forEach((tag) => {
-        if (tag.startsWith('AI:')) aiTags.add(tag);
-        else userTags.add(tag);
+        if (!tag.startsWith('AI:')) fallbackUserTags.add(tag);
       });
 
       const sourceTag = buildSourceTag(getSourceApp(item.metadata), t);
@@ -351,13 +309,26 @@ function WorkbenchPanel() {
       if (typeTag) typeTags.add(typeTag);
     });
 
+    const localFallbackList = Array.from(fallbackUserTags).sort();
+    const seenBackendTags = new Set();
+    const normalizedBackendTags = [];
+    backendWorkbenchUserTags.forEach((tag) => {
+      if (typeof tag !== 'string') return;
+      const normalized = tag.trim();
+      if (!normalized || seenBackendTags.has(normalized)) return;
+      seenBackendTags.add(normalized);
+      normalizedBackendTags.push(normalized);
+    });
+    const userTagList = normalizedBackendTags.length > 0
+      ? normalizedBackendTags
+      : (!debouncedWorkbenchTagSearchQuery ? localFallbackList : []);
+
     return [
       ...Array.from(typeTags).sort(),
-      ...Array.from(userTags).sort(),
+      ...userTagList,
       ...Array.from(sourceTags).sort(),
-      ...Array.from(aiTags).sort(),
     ];
-  }, [pinnedBaseItems, t, i18n.language]);
+  }, [pinnedBaseItems, backendWorkbenchUserTags, debouncedWorkbenchTagSearchQuery, t, i18n.language]);
 
   const filteredTagsList = useMemo(() => {
     if (!workbenchTagSearchQuery.trim()) return allTags;
@@ -772,7 +743,7 @@ function WorkbenchPanel() {
     if (state.pointerId != null && event.pointerId !== state.pointerId) return;
     const dx = Math.abs((event.clientX || 0) - state.x);
     const dy = Math.abs((event.clientY || 0) - state.y);
-    if (dx > WORKBENCH_SORT_LONG_PRESS_MOVE_PX || dy > WORKBENCH_SORT_LONG_PRESS_MOVE_PX) {
+    if (dx > SORT_MODE_LONG_PRESS_MOVE_PX || dy > SORT_MODE_LONG_PRESS_MOVE_PX) {
       clearWorkbenchSortLongPressTimer();
     }
   }, [clearWorkbenchSortLongPressTimer]);
@@ -781,8 +752,7 @@ function WorkbenchPanel() {
     if (!item?.id) return;
     if (isWorkbenchSortMode || selectedPinnedIds.length > 0) return;
     if (event.button !== 0) return;
-    const target = event.target;
-    if (target instanceof Element && target.closest('button, input, textarea, select, a, [data-longpress-ignore="true"]')) {
+    if (shouldIgnoreLongPressTarget(event.target)) {
       return;
     }
     clearWorkbenchSortLongPressTimer();
@@ -814,7 +784,7 @@ function WorkbenchPanel() {
       setWorkbenchSortAnchorItemId(item.id);
       setWorkbenchSortMode(true);
       showWorkbenchSortEntryToast();
-    }, WORKBENCH_SORT_LONG_PRESS_MS);
+    }, SORT_MODE_LONG_PRESS_MS);
   }, [
     clearWorkbenchSortLongPressTimer,
     isWorkbenchSortMode,
@@ -879,7 +849,7 @@ function WorkbenchPanel() {
       return;
     }
     selectionAnchorIndexRef.current = index;
-    setPanelMode('preview', item);
+    openItemPreview(setPanelMode, item);
   }, [isWorkbenchSortMode, selectedPinnedIds.length, setPanelMode]);
 
   const handleCardDoubleClick = useCallback((item, event) => {
@@ -1030,6 +1000,7 @@ function WorkbenchPanel() {
     allSelectedArePinned,
     canRunBatchAi,
     batchAiSourceText,
+    itemsRevision,
     uiLanguage: i18n.language,
     maxPinnedItems,
     loadItems,
@@ -1438,8 +1409,14 @@ function WorkbenchPanel() {
           batchTagInput={batchActions.batchTagInput}
           onBatchTagInputChange={batchActions.handleBatchTagInputChange}
           onBatchTagInputKeyDown={batchActions.handleBatchTagInputKeyDown}
+          canApplyBatchTag={batchActions.canApplyBatchTag}
           onApplyBatchTag={batchActions.applyBatchTag}
+          activeBatchTagSuggestion={batchActions.activeBatchTagSuggestion}
           onCloseBatchTagEditor={batchActions.closeBatchTagEditor}
+          filteredBatchTagSuggestions={batchActions.filteredBatchTagSuggestions}
+          batchTagSuggestionsRef={batchActions.batchTagSuggestionsRef}
+          batchTagActiveSuggestionIndex={batchActions.batchTagActiveSuggestionIndex}
+          setBatchTagActiveSuggestionIndex={batchActions.setBatchTagActiveSuggestionIndex}
           multiSelectFeedback={batchActions.multiSelectFeedback}
         />
       ) : (
