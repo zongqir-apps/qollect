@@ -764,13 +764,7 @@
 }
 
 .density-compact .history-stream .compact-card:is(
-  :hover,
-  :focus-visible,
-  :focus-within,
-  .selected,
-  .multi-selected,
-  .keyboard-focused,
-  :has(.compact-card-color-picker)
+  :hover
 ) .compact-card-source {
   display: inline;
 }
@@ -955,6 +949,10 @@
 }
 
 .density-cozy .history-stream .compact-card-source {
+  display: none;
+}
+
+.density-cozy .history-stream .compact-card:hover .compact-card-source {
   display: inline;
 }
 
@@ -1070,7 +1068,7 @@
   display: none;
 }
 
-.density-compact .collection-card:is(:hover, :focus-visible, .active, .sort-anchor, :has(.compact-card-color-picker)) .collection-card-source {
+.density-compact .collection-card:hover .collection-card-source {
   display: inline;
 }
 
@@ -1165,7 +1163,7 @@
 .density-compact .workbench-card-header {
   gap: 6px;
   margin-bottom: 4px;
-  padding-right: 46px;
+  padding-right: 78px;
 }
 
 .density-compact .workbench-card-meta {
@@ -1184,7 +1182,7 @@
   display: none;
 }
 
-.density-compact .workbench-card:is(:hover, :focus-visible, .multi-selected, .sort-anchor, :has(.workbench-card-color-picker)) .workbench-card-source {
+.density-compact .workbench-card:hover .workbench-card-source {
   display: inline;
 }
 
@@ -1201,7 +1199,7 @@
 }
 
 .density-compact .workbench-card:not(:has(.workbench-card-image)) .workbench-card-content {
-  padding-right: 46px;
+  padding-right: 78px;
 }
 
 .density-compact .workbench-card-text {
@@ -1426,11 +1424,11 @@
 
 .density-cozy .workbench-card-header {
   margin-bottom: 7px;
-  padding-right: 58px;
+  padding-right: 78px;
 }
 
 .density-cozy .workbench-card:not(:has(.workbench-card-image)) .workbench-card-content {
-  padding-right: 58px;
+  padding-right: 78px;
 }
 
 .density-cozy .workbench-card-text {
@@ -1637,12 +1635,12 @@
 
 .density-compact .app.mini-mode .workbench-card-header {
   margin-bottom: 2px;
-  padding-right: 34px;
+  padding-right: 72px;
 }
 
 .density-cozy .app.mini-mode .workbench-card-header {
   margin-bottom: 3px;
-  padding-right: 38px;
+  padding-right: 76px;
 }
 
 .density-compact .app.mini-mode .workbench-card-content {
@@ -1654,11 +1652,11 @@
 }
 
 .density-compact .app.mini-mode .workbench-card:not(:has(.workbench-card-image)) .workbench-card-content {
-  padding-right: 34px;
+  padding-right: 72px;
 }
 
 .density-cozy .app.mini-mode .workbench-card:not(:has(.workbench-card-image)) .workbench-card-content {
-  padding-right: 38px;
+  padding-right: 76px;
 }
 
 .density-compact .app.mini-mode .workbench-card-text {
