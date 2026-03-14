@@ -67,6 +67,7 @@ import {
   PREVIEW_CLICK_DELAY_MS,
   SORT_MODE_LONG_PRESS_MOVE_PX,
   SORT_MODE_LONG_PRESS_MS,
+  shouldIgnoreCardDoubleClickTarget,
   shouldIgnoreLongPressTarget,
 } from '../../utils/previewInteractionPolicy';
 import { getCardTagPreviewLimit } from '../../utils/cardDensity';
@@ -77,7 +78,6 @@ import {
   PanelSummaryRow,
   PanelSummaryText,
 } from '../shared/PanelSummaryRow';
-import WorkbenchInlineEditor from '../Panel/WorkbenchInlineEditor';
 
 const normalizeTag = (value) => (typeof value === 'string' ? value.trim() : '');
 
@@ -597,14 +597,6 @@ function CollectionBoard({
     || normalizedSelectedType !== 'all'
     || Boolean(showPinnedOnly)
     || Boolean(selectedDateRange);
-  const shouldShowCollectionInlineEditor = hasCollectionFilter
-    && !isCollectionSortMode
-    && collectionItems.length > 0
-    && collectionItems.length <= 2;
-  const collectionInlineEditorItems = useMemo(
-    () => (shouldShowCollectionInlineEditor ? collectionItems.slice(0, 2) : []),
-    [collectionItems, shouldShowCollectionInlineEditor],
-  );
   const collectionTagPreviewLimit = getCardTagPreviewLimit('collection', {
     isMiniMode,
     isListMode: effectiveCollectionViewMode === COLLECTION_VIEW_MODE_LIST,
@@ -789,15 +781,6 @@ function CollectionBoard({
     setBackendItems((current) => current.map((candidate) => (
       candidate.id === targetId ? { ...candidate, ...patch } : candidate
     )));
-  }, []);
-
-  const handleCollectionInlineEditorPatched = useCallback((updatedItem) => {
-    if (!updatedItem?.id) return;
-    patchCollectionItem(updatedItem.id, updatedItem);
-  }, [patchCollectionItem]);
-
-  const handleRefreshCollectionInlineEditorItems = useCallback(() => {
-    setCollectionRefreshNonce((current) => current + 1);
   }, []);
 
   const handleTogglePin = useCallback(async (item) => {
@@ -1016,6 +999,10 @@ function CollectionBoard({
 
   const handleCollectionCardDoubleClick = useCallback((item, event) => {
     if (!item?.id) return;
+    if (shouldIgnoreCardDoubleClickTarget(event.target)) {
+      event.stopPropagation();
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     clearCollectionSortLongPressTimer();
@@ -1027,10 +1014,10 @@ function CollectionBoard({
 
     if (isCollectionSortMode) return;
     if (item.type_ === 'image' || item.type_ === 'file') {
-      onCopy?.(item, 'collection');
+      onCopy?.(item, 'collection', { bypassInternalSourceProtection: true });
       return;
     }
-    onCopyAndAutoPaste?.(item, 'collection');
+    onCopyAndAutoPaste?.(item, 'collection', { bypassInternalSourceProtection: true });
   }, [
     clearCollectionSortLongPressTimer,
     clearCollectionCardClickTimer,
@@ -1696,16 +1683,6 @@ function CollectionBoard({
             <div className="collection-load-more-hint">{t('collection.loadingMore')}</div>
           )}
         </div>
-      )}
-      {shouldShowCollectionInlineEditor && (
-        <WorkbenchInlineEditor
-          items={collectionInlineEditorItems}
-          activeItemId={activeItemId}
-          onActiveItemChange={setActiveItemId}
-          onItemPatched={handleCollectionInlineEditorPatched}
-          onRefreshItems={handleRefreshCollectionInlineEditorItems}
-          onToggleFavorite={handleToggleFavorite}
-        />
       )}
       {showSortEntryToast && (
         <div className="collection-entry-toast" role="status" aria-live="polite">

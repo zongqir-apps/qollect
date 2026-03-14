@@ -2,8 +2,6 @@ import { useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect } fr
 import { useTranslation } from 'react-i18next';
 import {
   ArrowUpDown,
-  Bookmark,
-  Calendar,
   ChevronDown,
   Clock3,
   Package,
@@ -35,7 +33,6 @@ import useAppStore from '../../store/useAppStore';
 import SortableWorkbenchCard from './SortableWorkbenchCard';
 import WorkbenchQuickNoteSection from './WorkbenchQuickNoteSection';
 import WorkbenchSwitcher from './WorkbenchSwitcher';
-import WorkbenchInlineEditor from './WorkbenchInlineEditor';
 import WorkbenchMultiSelectBar from './WorkbenchMultiSelectBar';
 import WorkbenchQuickActionsBar from './WorkbenchQuickActionsBar';
 import HistoryContextMenu from '../HistoryStream/HistoryContextMenu';
@@ -44,9 +41,7 @@ import useEscapeDismiss from '../hooks/useEscapeDismiss';
 import useClickOutsideDismiss from '../hooks/useClickOutsideDismiss';
 import useFilterDropdownCoordinator from '../hooks/useFilterDropdownCoordinator';
 import TagFilterControl from '../shared/TagFilterControl';
-import SavedViewControl from '../shared/SavedViewControl';
 import TypeFilterControl from '../shared/TypeFilterControl';
-import DateFilterControl from '../shared/DateFilterControl';
 import {
   PanelSummaryActionButton,
   PanelSummaryBadge,
@@ -60,7 +55,6 @@ import {
   reorderWorkbenchPinnedItems,
   searchItems,
 } from '../../services/clipboardService';
-import { openHistoryEditorWindow } from '../../services/windowService';
 import useWorkbenchQuickActions from './hooks/useWorkbenchQuickActions';
 import useWorkbenchBatchActions from './hooks/useWorkbenchBatchActions';
 import { INTERNAL_DRAG_MIME } from '../../constants/dragDrop';
@@ -74,6 +68,7 @@ import {
   PREVIEW_CLICK_DELAY_MS,
   SORT_MODE_LONG_PRESS_MOVE_PX,
   SORT_MODE_LONG_PRESS_MS,
+  shouldIgnoreCardDoubleClickTarget,
   shouldIgnoreLongPressTarget,
   openItemPreview,
 } from '../../utils/previewInteractionPolicy';
@@ -142,7 +137,6 @@ function WorkbenchPanel() {
   const [workbenchBottomBarLayout, setWorkbenchBottomBarLayout] = useState(WORKBENCH_BOTTOM_BAR_LAYOUT.LABEL);
   const [workbenchRefreshNonce, setWorkbenchRefreshNonce] = useState(0);
   const [isWorkbenchFiltersCollapsed, setIsWorkbenchFiltersCollapsed] = useState(() => readWorkbenchFilterCollapsed());
-  const [workbenchInlineEditorActiveItemId, setWorkbenchInlineEditorActiveItemId] = useState(null);
   const [showWorkbenchSwitcher, setShowWorkbenchSwitcher] = useState(false);
   const [showWorkbenchManageMenu, setShowWorkbenchManageMenu] = useState(false);
   const [workbenchTimeTick, setWorkbenchTimeTick] = useState(() => Date.now());
@@ -356,6 +350,24 @@ function WorkbenchPanel() {
     if (!normalizedQuery) return;
     addWorkbenchRecentSearch(normalizedQuery);
   }, [addWorkbenchRecentSearch, workbenchDebouncedSearchQuery]);
+
+  useEffect(() => {
+    if (showWorkbenchDateFilter) {
+      setShowWorkbenchDateFilter(false);
+    }
+    if (selectedDateRange) {
+      clearDateFilter();
+    }
+    if (activeFilterViewId) {
+      clearActiveFilterView();
+    }
+  }, [
+    showWorkbenchDateFilter,
+    selectedDateRange,
+    activeFilterViewId,
+    clearDateFilter,
+    clearActiveFilterView,
+  ]);
 
   useEffect(() => {
     const intervalId = setInterval(() => {
@@ -663,42 +675,9 @@ function WorkbenchPanel() {
     || (isWorkbenchBusy && pinnedItems.length > 0);
   const isWorkbenchSortMode = workbenchSortMode && selectedPinnedIds.length === 0;
   const workbenchDragEnabled = isWorkbenchSortMode && pinnedItems.length > 1;
-  const shouldShowWorkbenchInlineEditor = hasWorkbenchFilters
-    && !isWorkbenchSortMode
-    && selectedPinnedIds.length === 0
-    && pinnedItems.length > 0
-    && pinnedItems.length <= 2;
-  const workbenchInlineEditorItems = useMemo(
-    () => (shouldShowWorkbenchInlineEditor ? pinnedItems.slice(0, 2) : []),
-    [pinnedItems, shouldShowWorkbenchInlineEditor],
-  );
-
   const handleRetryWorkbenchLoad = useCallback(() => {
     setWorkbenchLoadError('');
     setWorkbenchFilterError('');
-    setWorkbenchRefreshNonce((current) => current + 1);
-  }, []);
-
-  useEffect(() => {
-    if (workbenchInlineEditorItems.length === 0) {
-      setWorkbenchInlineEditorActiveItemId(null);
-      return;
-    }
-    if (workbenchInlineEditorItems.some((item) => item.id === workbenchInlineEditorActiveItemId)) {
-      return;
-    }
-    setWorkbenchInlineEditorActiveItemId(workbenchInlineEditorItems[0].id);
-  }, [workbenchInlineEditorItems, workbenchInlineEditorActiveItemId]);
-
-  const handleWorkbenchInlineEditorPatched = useCallback((updatedItem) => {
-    if (!updatedItem?.id) return;
-    setBackendPinnedItems((current) => {
-      if (!Array.isArray(current)) return current;
-      return current.map((item) => (item.id === updatedItem.id ? { ...item, ...updatedItem } : item));
-    });
-  }, []);
-
-  const handleRefreshWorkbenchInlineEditorItems = useCallback(() => {
     setWorkbenchRefreshNonce((current) => current + 1);
   }, []);
 
@@ -1369,6 +1348,10 @@ function WorkbenchPanel() {
   }, []);
 
   const handleCardDoubleClick = useCallback(async (item, event) => {
+    if (shouldIgnoreCardDoubleClickTarget(event.target)) {
+      event.stopPropagation();
+      return;
+    }
     event.stopPropagation();
     event.preventDefault();
     window.getSelection()?.removeAllRanges();
@@ -1379,24 +1362,15 @@ function WorkbenchPanel() {
     if (isWorkbenchSortMode) return;
     if (selectedPinnedIds.length > 0) return;
 
-    const sourceApp = getSourceApp(item?.metadata);
-    if (!copyQollectSourceItems && isQollectManagedSource(sourceApp)) {
-      showTransientToast(t('workbench.copySkippedQollectSource'));
-      return;
-    }
-
     if (item?.type_ === 'image' || item?.type_ === 'file') {
-      await handleCopy(item, 'workbench');
+      await handleCopy(item, 'workbench', { bypassInternalSourceProtection: true });
       return;
     }
 
-    await handleCopyAndAutoPaste(item, 'workbench');
+    await handleCopyAndAutoPaste(item, 'workbench', { bypassInternalSourceProtection: true });
   }, [
     isWorkbenchSortMode,
     selectedPinnedIds.length,
-    copyQollectSourceItems,
-    showTransientToast,
-    t,
     handleCopy,
     handleCopyAndAutoPaste,
   ]);
@@ -1835,8 +1809,8 @@ function WorkbenchPanel() {
           openEditModal(currentItem);
           closeContextMenu();
           return;
-        case 'openInNewWindow':
-          await openHistoryEditorWindow(currentItem.id, t);
+        case 'preview':
+          openItemPreview(setPanelMode, currentItem);
           closeContextMenu();
           return;
         case 'open':
@@ -1912,24 +1886,6 @@ function WorkbenchPanel() {
           {selectedTags.length > 0 && <span className="icon-btn-badge">{selectedTags.length}</span>}
         </button>
       )}
-
-      <button
-        type="button"
-        className={`header-icon-btn filter-trigger-btn ${selectedDateRange ? 'active' : ''}`.trim()}
-        tabIndex={-1}
-      >
-        <Calendar size={15} />
-        {selectedDateRange && <span className={`icon-btn-badge date-badge ${String(workbenchDateBadgeText || '').length > 3 ? 'date-badge-wide' : ''}`.trim()}>{workbenchDateBadgeText}</span>}
-      </button>
-
-      <button
-        type="button"
-        className={`header-icon-btn filter-trigger-btn saved-view-btn ${activeSavedView ? 'active' : ''}`.trim()}
-        tabIndex={-1}
-      >
-        <Bookmark size={15} />
-        {savedViews.length > 0 && <span className="icon-btn-badge">{Math.min(savedViews.length, 99)}</span>}
-      </button>
 
       {isWorkbenchSortMode && (
         <button type="button" className="workbench-sort-toggle active" tabIndex={-1}>
@@ -2189,56 +2145,6 @@ function WorkbenchPanel() {
               />
             )}
 
-            <DateFilterControl
-              wrapperRef={workbenchDateWrapperRef}
-              isOpen={showWorkbenchDateFilter}
-              onToggle={toggleWorkbenchDateFilter}
-              onClose={closeWorkbenchDateFilter}
-              controlsId={workbenchDateDropdownId}
-              hasSelection={Boolean(selectedDateRange)}
-              badgeText={workbenchDateBadgeText}
-              dateFilterText={t('toolbar.dateFilter')}
-              datePresetOptions={datePresetOptions}
-              selectedDatePreset={selectedDatePreset}
-              onSelectDatePreset={handleSelectWorkbenchDatePreset}
-              selectedDateRange={selectedDateRange}
-              customDateStart={customDateStart}
-              customDateEnd={customDateEnd}
-              onCustomDateStartChange={setCustomDateStart}
-              onCustomDateEndChange={setCustomDateEnd}
-              onApplyCustomDateRange={handleApplyWorkbenchCustomDateRange}
-              onClearDateFilter={handleClearWorkbenchDateFilter}
-              dateStartText={t('toolbar.dateStart')}
-              dateEndText={t('toolbar.dateEnd')}
-              dateApplyText={t('toolbar.dateApply')}
-              clearDateFilterText={t('toolbar.clearDateFilter')}
-            />
-
-            <SavedViewControl
-              wrapperRef={workbenchSavedViewWrapperRef}
-              triggerClassName="workbench-saved-view-wrapper"
-              isOpen={showWorkbenchSavedViews}
-              onToggle={toggleWorkbenchSavedViews}
-              onClose={closeWorkbenchSavedViews}
-              controlsId={workbenchSavedViewDropdownId}
-              savedViews={savedViews}
-              activeFilterViewId={activeFilterViewId}
-              activeSavedView={activeSavedView}
-              savedViewName={workbenchSavedViewName}
-              onSavedViewNameChange={setWorkbenchSavedViewName}
-              onSaveView={handleSaveWorkbenchView}
-              onApplySavedView={applySavedFilterView}
-              onDeleteSavedView={deleteSavedFilterView}
-              onClearActiveSavedView={clearActiveFilterView}
-              titleText={t('search.savedViews.title')}
-              namePlaceholderText={t('search.savedViews.namePlaceholder')}
-              saveCurrentText={t('search.savedViews.saveCurrent')}
-              emptyText={t('search.savedViews.empty')}
-              activeText={t('search.savedViews.active')}
-              deleteText={t('search.savedViews.delete')}
-              clearActiveText={t('search.savedViews.clearActive')}
-            />
-
             {isWorkbenchSortMode && (
               <button
                 type="button"
@@ -2350,17 +2256,6 @@ function WorkbenchPanel() {
             </div>
           </SortableContext>
         </DndContext>
-      )}
-
-      {shouldShowWorkbenchInlineEditor && (
-        <WorkbenchInlineEditor
-          items={workbenchInlineEditorItems}
-          activeItemId={workbenchInlineEditorActiveItemId}
-          onActiveItemChange={setWorkbenchInlineEditorActiveItemId}
-          onItemPatched={handleWorkbenchInlineEditorPatched}
-          onRefreshItems={handleRefreshWorkbenchInlineEditorItems}
-          onToggleFavorite={toggleFavorite}
-        />
       )}
 
       <HistoryContextMenu
