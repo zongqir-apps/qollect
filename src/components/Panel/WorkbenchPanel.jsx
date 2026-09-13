@@ -31,6 +31,7 @@ import {
   arrayMove,
 } from '@dnd-kit/sortable';
 import useAppStore from '../../store/useAppStore';
+import WorkbenchCanvas from './WorkbenchCanvas';
 import SortableWorkbenchCard from './SortableWorkbenchCard';
 import WorkbenchQuickNoteSection from './WorkbenchQuickNoteSection';
 import WorkbenchSwitcher from './WorkbenchSwitcher';
@@ -519,10 +520,17 @@ function WorkbenchPanel() {
     ];
     const normalizedWorkbenchId = normalizeWorkbenchBucketId(activeWorkbenchId);
     return mergedIds
-      .map((id) => itemsById?.get(id) || backendPinnedItemsById.get(id))
+      .map((id) => {
+        const fromStore = itemsById?.get(id);
+        const fromBackend = backendPinnedItemsById.get(id);
+        if (fromStore && fromBackend) {
+          return { ...fromBackend, ...fromStore };
+        }
+        return fromBackend || fromStore;
+      })
       .filter((item) => (
-        item?.is_pinned
-        && String(item.workbench_id || '').trim() === normalizedWorkbenchId
+        Boolean(item?.is_pinned)
+        && normalizeWorkbenchBucketId(item.workbench_id) === normalizedWorkbenchId
       ));
   }, [activeWorkbenchId, backendPinnedItems, backendPinnedItemsById, itemsById, storePinnedIds]);
   const allPinnedItems = pinnedBaseItems;
@@ -1623,6 +1631,11 @@ function WorkbenchPanel() {
     openContextMenu(item, index, event);
   }, [clearWorkbenchSortLongPressTimer, openContextMenu]);
 
+  const handleCanvasContextMenu = useCallback((item, event) => {
+    const index = pinnedItems.findIndex(candidate => candidate.id === item.id);
+    handleCardContextMenu(item, index >= 0 ? index : 0, event);
+  }, [handleCardContextMenu, pinnedItems]);
+
   useEffect(() => () => {
     if (workbenchCardClickTimerRef.current) {
       clearTimeout(workbenchCardClickTimerRef.current);
@@ -2176,43 +2189,6 @@ function WorkbenchPanel() {
     />
   );
 
-  if (allPinnedItems.length === 0) {
-    return (
-      <div
-        className={workbenchPanelClassName}
-        ref={workbenchPanelRef}
-        tabIndex={-1}
-        onDragOver={handleNativeDragOver}
-        onDrop={handleNativeDrop}
-      >
-        {quickNoteSection}
-        <div className={`workbench-empty state-panel panel-state-stack ${workbenchBackendError ? 'error state-panel--error' : ''}`.trim()}>
-          <div className="workbench-empty-icon panel-state-icon">
-            <Package size={48} strokeWidth={1} />
-          </div>
-          <div className="workbench-empty-title state-panel__title panel-state-title">
-            {workbenchBackendError ? t('workbench.queryFailed') : t('workbench.emptyTitleForWorkbench', { name: activeWorkbenchLabel })}
-          </div>
-          <div className="workbench-empty-hint state-panel__hint panel-state-text">
-            {workbenchBackendError || t('workbench.emptyHint')}
-          </div>
-          {!workbenchBackendError && (
-            <div className="workbench-empty-guide state-panel__hint panel-state-text">{t('workbench.workspaceGuide')}</div>
-          )}
-          {workbenchBackendError && (
-            <button
-              type="button"
-              className="workbench-retry-btn state-retry-btn panel-state-action-btn"
-              onClick={handleRetryWorkbenchLoad}
-            >
-              {t('workbench.retryLoad')}
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div
       className={workbenchPanelClassName}
@@ -2375,6 +2351,7 @@ function WorkbenchPanel() {
                 {!shouldCollapseWorkbenchFilterText && <span>{t('workbench.finishSortMode')}</span>}
               </button>
             )}
+
           </div>
         </div>
       )}
@@ -2414,7 +2391,7 @@ function WorkbenchPanel() {
         </PanelSummaryRow>
       )}
 
-      {pinnedItems.length === 0 ? (
+      {backendFilteredPinnedIds instanceof Set && pinnedItems.length === 0 ? (
         <div className={`workbench-filter-empty state-panel panel-state-stack ${workbenchBackendError ? 'error state-panel--error' : ''}`.trim()}>
           <div className="workbench-empty-icon panel-state-icon">
             <Package size={42} strokeWidth={1} />
@@ -2440,47 +2417,25 @@ function WorkbenchPanel() {
           )}
         </div>
       ) : (
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-          <SortableContext items={pinnedItemIds} strategy={rectSortingStrategy}>
-            <div
-              ref={workbenchCardsRef}
-              className={`workbench-cards ${isWorkbenchSortMode ? 'sort-mode' : ''}`}
-              onPointerMove={handleWorkbenchCardsPointerMove}
-              onPointerLeave={handleWorkbenchCardsPointerLeave}
-              onScroll={handleWorkbenchCardsScroll}
-            >
-              {pinnedItems.map((item, index) => (
-                <SortableWorkbenchCard
-                  key={item.id}
-                  item={item}
-                  timeTick={workbenchTimeTick}
-                  isCopied={copiedItemId === item.id && copyFeedbackSource === 'workbench'}
-                  isMultiSelected={selectedPinnedIdSet.has(item.id)}
-                  isSortMode={isWorkbenchSortMode}
-                  isSortAnchor={isWorkbenchSortMode && workbenchSortAnchorItemId === item.id}
-                  isSelectionMode={isPinnedSelectionMode}
-                  sortableDisabled={!workbenchDragEnabled || isPinnedSelectionMode}
-                  isUnpinConfirmArmed={pendingUnpinItemId === item.id}
-                  onUnpin={() => handleCardUnpin(item)}
-                  onSetCardRef={(node) => setWorkbenchCardRef(item.id, node)}
-                  onCardPointerDown={(event) => handleWorkbenchCardPointerDown(item, event)}
-                  onCardPointerMove={handleWorkbenchCardPointerMove}
-                  onCardPointerUp={handleWorkbenchCardPointerUp}
-                  onCardPointerCancel={handleWorkbenchCardPointerUp}
-                  onCardPointerLeave={handleWorkbenchCardPointerUp}
-                  onPointerDownCapture={(event) => handleCardPointerDownCapture(item, index, event)}
-                  onClick={(event) => handleCardClick(item, index, event)}
-                  onDoubleClick={(event) => handleCardDoubleClick(item, event)}
-                  onContextMenu={(event) => handleCardContextMenu(item, index, event)}
-                  onOpenItem={handleOpenItem}
-                  onSetCardBackground={setCardBackground}
-                  supportsNativeExternalDrag={SUPPORTS_NATIVE_EXTERNAL_DRAG}
-                  onStartExternalDrag={handleStartExternalDrag}
-                />
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
+        <WorkbenchCanvas
+          pinnedItems={pinnedItems}
+          activeWorkbenchId={activeWorkbenchId}
+          aiEnabled={aiEnabled}
+          uiLanguage={i18n.language}
+          onCopyItem={handleCopyAndAutoPaste}
+          onUnpinItem={handleCardUnpin}
+          onRefreshItems={handleRetryWorkbenchLoad}
+          onAddQuickNote={addQuickNote}
+          onEditItem={openEditModal}
+          onPreviewItem={handleCardPreview}
+          onSetCardBackground={setCardBackground}
+          onOpenItem={handleOpenItem}
+          onRevealInFolder={handleRevealInFolder}
+          onContextMenu={handleCanvasContextMenu}
+          supportsNativeExternalDrag={SUPPORTS_NATIVE_EXTERNAL_DRAG}
+          onStartExternalDrag={handleStartExternalDrag}
+          t={t}
+        />
       )}
 
       <HistoryContextMenu
