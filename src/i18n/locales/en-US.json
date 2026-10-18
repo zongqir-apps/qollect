@@ -249,6 +249,13 @@
     "copyHsl": "Copy HSL",
     "autoPasted": "Pasted to foreground app",
     "justNow": "Just now",
+    "translatedText": "Translation",
+    "translation": "Translation",
+    "original": "Original",
+    "showTranslation": "Show translation",
+    "showOriginal": "Show original",
+    "copyTranslation": "Copy translation",
+    "translationCopied": "Translation copied",
     "cardBackground": {
       "button": "Adjust card background",
       "default": "Default",
@@ -346,7 +353,25 @@
       "refreshFailed": "Failed to fetch models, using defaults",
       "refreshSuccess": "Model list updated",
       "manualInput": "Type model name manually",
-      "selectFromList": "Select from list"
+      "selectFromList": "Select from list",
+      "autoTranslate": {
+        "title": "Silent Auto-Translation",
+        "enabled": "Enable Clipboard Auto-Translation",
+        "description": "Silently translate copied text in the background and attach it to the card",
+        "direction": "Translation Direction",
+        "hint": "Code snippets, terminal commands, URLs, and identifiers are automatically skipped."
+      },
+      "languages": {
+        "auto": "Auto Detect",
+        "en": "English",
+        "zh_cn": "Chinese (Simplified)",
+        "ja": "Japanese",
+        "ko": "Korean",
+        "fr": "French",
+        "de": "German",
+        "es": "Spanish",
+        "ru": "Russian"
+      }
     },
     "ocr": {
       "enabled": "Enable image text recognition",
@@ -1147,5 +1172,39 @@
     "noItemSelected": "No item selected",
     "selectHint": "Click or use arrow keys on the left to select an item for high-fidelity preview and details",
     "backToList": "Back to list"
+  },
+  "curl": {
+    "badge": "cURL",
+    "quickActions": "cURL Quick Actions",
+    "copyBody": "Copy Body",
+    "copyBodySuccess": "Body copied",
+    "copyToken": "Copy Token",
+    "copyTokenSuccess": "Token copied",
+    "formatCurl": "Clean cURL",
+    "formatCurlSuccess": "Clean cURL copied",
+    "copyFetch": "Copy Fetch",
+    "copyFetchSuccess": "Fetch code copied",
+    "copyPython": "Copy Python",
+    "copyPythonSuccess": "Python code copied",
+    "sendRequest": "Run Request",
+    "runnerTitle": "cURL Request Runner",
+    "urlPlaceholder": "Enter or modify request URL",
+    "headers": "Headers",
+    "addHeader": "Add Header",
+    "headerKey": "Name",
+    "headerValue": "Value",
+    "body": "Body",
+    "formatJson": "Format JSON",
+    "send": "Send",
+    "sending": "Sending...",
+    "reset": "Reset",
+    "response": "Response",
+    "noResponseYet": "Click 'Send' to get live response",
+    "copyResponse": "Copy Response",
+    "copyResponseSuccess": "Response copied",
+    "status": "Status",
+    "time": "Time",
+    "size": "Size",
+    "error": "Request Error"
   }
 }

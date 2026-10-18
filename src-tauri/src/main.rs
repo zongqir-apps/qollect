@@ -28,6 +28,7 @@ use commands::collector_commands::*;
 use commands::drag_drop_commands::*;
 use commands::export_commands::*;
 use commands::general_commands::*;
+use commands::http_commands::*;
 use commands::input_access_probe_commands::*;
 use commands::lock_commands::*;
 use commands::mcp_commands::*;
@@ -691,6 +692,7 @@ fn main() {
             get_ai_config,
             update_ai_config,
             generate_ai_tags,
+            translate_clipboard_item,
             test_ai_connection,
             get_ai_models,
             get_default_ai_model,
@@ -740,6 +742,7 @@ fn main() {
             toggle_devtools,
             analyze_quick_action,
             open_external_url,
+            send_http_request,
             has_lock_password,
             verify_lock_password,
             set_lock_password,
