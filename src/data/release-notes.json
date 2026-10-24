@@ -2,6 +2,69 @@
   "changelogUrl": "https://qollect.zongqir.com/changelog",
   "releases": [
     {
+      "version": "0.6.6",
+      "publishedAt": "2026-10-24",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-6",
+      "summary": {
+        "zh-CN": "支持邮件内嵌图片直接渲染预览（RFC 2387 CID），优化邮件卡片与排版设计，并修复预览面板点击发邮件时工具栏布局跳动折叠缺陷。",
+        "en-US": "Added RFC 2387 CID inline image rendering for immediate email viewing with enhanced HTML template, and fixed preview toolbar layout shift on sending email."
+      },
+      "highlights": {
+        "zh-CN": [
+          "邮件图片内嵌直显 (CID)：遵循 RFC 2387 MIME 规范，将图片资产通过 cid:qollect_img_asset 直接内嵌至邮件正文中排版展示，开信即可直接查阅高清图片，同时完整保留原始附件便于一键另存。",
+          "精致自适应邮件模版：全新构建响应式 HTML 邮件卡片，集成来源应用、资产类型、条目备注、标签以及 OCR 文本识别高亮块，兼备纯文本 fallback 兼容。",
+          "预览工具栏布局防跳变：修复点击「发到邮箱」时按钮文案膨胀触发 ResizeObserver 导致底部工具栏意外折叠隐藏的视觉跳动缺陷，按钮状态平滑切换为旋转加载微动效。"
+        ],
+        "en-US": [
+          "RFC 2387 CID Inline Image Embedding: Embedded image assets directly into the HTML email body using standard Content-ID references, enabling immediate visual viewing upon opening while maintaining full attachment downloadability.",
+          "Responsive HTML Email Template: Built a modern card-based email template displaying source app, asset type, item notes, tags, and OCR text recognition blocks alongside plain text fallbacks.",
+          "Preview Toolbar Layout Stabilization: Prevented toolbar collapse and button jumping caused by label resizing during email dispatch, seamlessly swapping icons to an animated spinner while keeping toolbar dimensions stable."
+        ]
+      }
+    },
+    {
+      "version": "0.6.5",
+      "publishedAt": "2026-10-24",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-5",
+      "summary": {
+        "zh-CN": "修复集成设置保存及邮件中继切换时 useAppStore 未导入导致的运行时 ReferenceError 崩溃，确保邮件功能完整可达。",
+        "en-US": "Fixed runtime ReferenceError crash caused by unimported useAppStore when saving integration settings or toggling email relay, ensuring email dispatch availability."
+      },
+      "highlights": {
+        "zh-CN": [
+          "解决集成设置保存运行时崩溃：补齐 `useIntegrationsSettings` 中漏掉导入的 `useAppStore`，彻底消除点击「保存」或切换邮件中继开关时的 `ReferenceError: useAppStore is not defined` 阻断异常。",
+          "状态同步与邮件入口恢复：修复因保存抛错导致全局状态未更新的连锁反应，使邮件中继开启后能正确在卡片右键、预览抽屉及分享弹层中实时显现邮件发送入口。"
+        ],
+        "en-US": [
+          "Integration Settings Save Crash Fix: Added the missing `useAppStore` import in `useIntegrationsSettings`, eliminating the blocking `ReferenceError: useAppStore is not defined` when saving settings or toggling email relay.",
+          "State Synchronization & UI Availability: Restored proper state synchronization to prevent failed saves from hiding email dispatch triggers in card context menus, preview drawer, and share modal."
+        ]
+      }
+    },
+    {
+      "version": "0.6.4",
+      "publishedAt": "2026-10-24",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-4",
+      "summary": {
+        "zh-CN": "修复邮件中继配置持久化与保存门禁缺陷，上线全资产（文本/图片/文件）收集箱邮件分享与卡片右键分享联动。",
+        "en-US": "Fixed email relay persistence and validation gates, introducing universal collection asset sharing (text/image/file) via email and card context menu share actions."
+      },
+      "highlights": {
+        "zh-CN": [
+          "邮件中继配置持久化修复：彻底解决集成设置中邮件中继漏掉保存的严重缺陷，并放宽后端保存门禁，杜绝开关打开时因字段未填满被拒收而导致入口完全隐匿的现象。",
+          "全资产（文字/图片/文件）邮件分发：打通纯文本（正文/长文txt附件）、图片（原图附件+OCR正文）及本地文件（小文件自动打包附件）全类型邮件派发链路，不再局限于单一资产类型。",
+          "收集箱标准化邮件模版：规范化统一默认邮件主题（`[Qollect] 收集箱文字分享 | 文本摘要`、`[Qollect] 收集箱分享 | 图片资产_时间戳`）与结构化正文模版，自动呈现资产类型、条目备注与标签。",
+          "卡片右键快捷分享对齐：在历史流与收藏区卡片自定义右键菜单中正式新增「分享」入口，与「发到邮箱」对齐，提升多端分享触达效率。"
+        ],
+        "en-US": [
+          "Email Relay Persistence Fix: Resolved the critical bug where email relay settings were omitted during integration save, and eliminated restrictive backend validation gates on draft save to prevent UI menu disappearance.",
+          "Universal Multi-Asset Email Dispatch: Enabled seamless email sharing for plain text (in-body / .txt attachment for >1000 chars), images (lossless attachments + OCR text), and local files (automatic <=20MB attachment packaging).",
+          "Standardized Collection Email Template: Established clear default subject lines (`[Qollect] Collection Text Share | Snippet`, `[Qollect] Collection Share | Image Asset_Timestamp`) and structured body formats containing asset metadata, tags, and user notes.",
+          "Card Context Menu Share Alignment: Added direct \"Share\" action to the card context menu across history stream and collections, aligning with \"Send to Email\" for frictionless multi-channel sharing."
+        ]
+      }
+    },
+    {
       "version": "0.6.3",
       "publishedAt": "2026-10-24",
       "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-3",
