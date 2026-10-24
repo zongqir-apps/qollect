@@ -265,7 +265,21 @@
       "sky": "天青",
       "rose": "蔷薇",
       "violet": "柔紫"
-    }
+    },
+    "chunkSplitBanner": "长文本已安全分卷（共 {{count}} 卷 · {{totalChars}} 字）",
+    "chunkToggleTitle": "展开/收起深信服/跳板机安全分卷列表",
+    "chunkPart": "第 {{index}} / {{total}} 卷",
+    "chunkLines": "行 {{start}}~{{end}}",
+    "chunkChars": "{{count}} 字符",
+    "copyThisChunk": "复制本卷",
+    "chunkCopiedToast": "已复制第 {{index}}/{{total}} 卷（{{chars}} 字符，≤4096 安全）",
+    "sendToEmailTitle": "发到我企业邮箱 ({{email}})",
+    "sendToEmailBtn": "发到我邮箱",
+    "sendToEmailHint": "一键将当前资产发至 {{email}}，外网通过 Webmail 即可查收",
+    "sendingEmail": "投递中...",
+    "sentToEmailToast": "已成功投递至 {{email}}，登录 Webmail 即可查收",
+    "sendEmailFailed": "邮件投递失败: {{error}}",
+    "emailNotConfigured": "未配置发件人企业邮箱，请先前往功能模块设置"
   },
   "edit": {
     "content": "内容:",
@@ -416,6 +430,8 @@
       "copyOnSelectHint": "划选文字松开鼠标后自动复制到剪贴板（仅 Windows）",
       "copyOnSelectDoubleClick": "双击选词自动复制",
       "copyOnSelectDoubleClickHint": "双击选中单词或词语时也自动复制",
+      "copyOnSelectSmartReplace": "原地粘贴智能替换保护",
+      "copyOnSelectSmartReplaceHint": "选中文本后若直接按 Ctrl+V 粘贴，自动还原划选前的内容进行覆盖替换，防止原剪贴板被冲刷",
       "copyQollectSourceItems": "允许复制 Qollect 来源项",
       "copyQollectSourceItemsHint": "默认关闭。关闭时，来源为 Qollect / Quick Input / Quick Note 的内容会跳过复制动作。",
       "filterNoiseDigits": "过滤无意义微小文本与纯数字",
@@ -481,6 +497,23 @@
       "syncSuccess": "本次成功 {{uploaded}} 条，失败 {{failed}} 条，待上传 {{pending}} 条",
       "syncFailureReason": "{{message}}（{{count}} 条）",
       "syncFailed": "同步失败：{{error}}"
+    },
+    "emailRelay": {
+      "title": "内部邮件中继 (内网/外网资产中转)",
+      "desc": "利用企业内部邮件服务器或专用中继，一键将图片/资产发至个人内部邮箱，外网登录 Webmail 即可查收提取",
+      "configTitle": "内部邮件中继参数",
+      "smtpHost": "SMTP 服务器地址 (内网域名或IP)",
+      "smtpPort": "端口",
+      "encryption": "加密方式",
+      "encNone": "无加密 (内网端口25常用)",
+      "fromAddress": "你的企业发件邮箱",
+      "username": "账号 (可选)",
+      "usernamePlaceholder": "内网工号或企业邮箱",
+      "password": "密码 / 授权码 (可选)",
+      "passwordPlaceholder": "如内网免密可留空",
+      "sendToSelfDefault": "默认发给自己 (一键发到自己邮箱)",
+      "sendToSelfDesc": "开启后点击邮件发送将默认直接投递至发件人自己，免输入收件人",
+      "testBtn": "测试发送到当前邮箱"
     },
     "mcp": {
       "enabled": "启用 MCP 服务",

@@ -87,6 +87,7 @@ export const createBaseState = ({
   autoPasteOnDoubleClick: false,
   copyOnSelectEnabled: false,
   copyOnSelectDoubleClickEnabled: true,
+  copyOnSelectSmartReplaceEnabled: true,
   copyQollectSourceItems: false,
   filterNoiseDigitsEnabled: true,
   lastCopyWasAutoPaste: false,
@@ -128,5 +129,9 @@ export const createBaseState = ({
   sharePendingData: null,
   sharePendingProvider: null,
   shareConfig: null,
+
+  // ========== 邮件中继 ==========
+  emailRelayConfig: null,
+  emailRelayEnabled: false,
   });
 };

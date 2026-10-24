@@ -7,18 +7,21 @@ export const createLoadConfigsAction = ({
 }) => async (options = {}) => {
   const applyStartupView = options?.applyStartupView === true;
   try {
-    const [aiConfig, ocrConfig, generalConfig, hasLock, licenseInfo] = await Promise.all([
+    const [aiConfig, ocrConfig, generalConfig, hasLock, licenseInfo, emailRelayConfig] = await Promise.all([
       invoke('get_ai_config'),
       invoke('get_ocr_config'),
       invoke('get_general_config'),
       invoke('has_lock_password'),
       invoke('get_license_info'),
+      invoke('get_email_relay_config').catch(() => null),
     ]);
 
     const licenseStatus = licenseInfo?.status || 'Free';
     set((state) => ({
       aiEnabled: aiConfig?.enabled || false,
       ocrEnabled: ocrConfig?.enabled !== false,
+      emailRelayConfig: emailRelayConfig || null,
+      emailRelayEnabled: Boolean(emailRelayConfig?.enabled),
       licenseStatus,
       isProUser: licenseStatus === 'Active',
       hasPassword: Boolean(hasLock),
@@ -29,6 +32,7 @@ export const createLoadConfigsAction = ({
       copyOnSelectEnabled: supportsCopyOnSelect
         && Boolean(generalConfig?.copy_on_select_enabled),
       copyOnSelectDoubleClickEnabled: generalConfig?.copy_on_select_double_click_enabled !== false,
+      copyOnSelectSmartReplaceEnabled: generalConfig?.copy_on_select_smart_replace_enabled !== false,
       copyQollectSourceItems: Boolean(generalConfig?.copy_qollect_source_items),
       filterNoiseDigitsEnabled: generalConfig?.filter_noise_digits_enabled !== false,
       historyTagShortcutEnabled: generalConfig?.history_tag_shortcut_enabled !== false,
