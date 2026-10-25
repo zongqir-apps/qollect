@@ -4,13 +4,13 @@ import {
   CheckSquare,
   ClipboardPaste,
   Copy,
-  Eye,
   ExternalLink,
   FileText,
   FolderOpen,
   Mail,
   Pencil,
   Share2,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -61,7 +61,6 @@ function HistoryContextMenu({
   t,
   enableQuickPaste,
   emailRelayEnabled = false,
-  collectionHintsDismissed = false,
   onAction,
 }) {
   const item = state?.item;
@@ -120,7 +119,8 @@ function HistoryContextMenu({
     ];
 
     const openEntries = [
-      { key: 'editNote', label: t('item.editNoteAndTags'), icon: Pencil },
+      { key: 'tag', label: t('item.tagManagement'), icon: Tag, shortcut: 'T' },
+      { key: 'editNote', label: t('item.editNote'), icon: Pencil },
       canEditContent ? { key: 'editContent', label: t('item.editContent'), icon: FileText } : null,
       emailRelayEnabled ? { key: 'sendToEmail', label: t('item.sendToEmailBtn'), icon: Mail } : null,
       { key: 'share', label: t('share.title'), icon: Share2 },
@@ -139,28 +139,6 @@ function HistoryContextMenu({
       confirm: confirmDeleteFor === 'delete',
     };
 
-    if (isCollectionScope) {
-      const collectionEntries = [
-        ...(collectionHintsDismissed
-          ? [{
-            key: 'showCollectionHints',
-            label: t('collection.showHints'),
-            icon: Eye,
-            secondary: true,
-          }]
-          : []),
-      ];
-
-      return normalizeMenuEntries([
-        ...commonEntries,
-        { type: 'separator' },
-        ...openEntries,
-        ...(collectionEntries.length > 0 ? [{ type: 'separator' }, ...collectionEntries] : []),
-        { type: 'separator' },
-        deleteEntry,
-      ]);
-    }
-
     return normalizeMenuEntries([
       ...commonEntries,
       { type: 'separator' },
@@ -168,7 +146,7 @@ function HistoryContextMenu({
       { type: 'separator' },
       deleteEntry,
     ]);
-  }, [item, isMulti, isCollectionScope, confirmDeleteFor, modifierKey, t, enableQuickPaste, collectionHintsDismissed]);
+  }, [item, isMulti, confirmDeleteFor, modifierKey, t, enableQuickPaste, emailRelayEnabled]);
 
   const position = useMemo(() => {
     if (!item || typeof window === 'undefined') {

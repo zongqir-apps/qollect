@@ -8,6 +8,7 @@ import SearchBar from '../SearchBar';
 import CollectionBoard from '../CollectionBoard';
 import HistoryVirtualRow from './HistoryVirtualRow';
 import HistoryContextMenu from './HistoryContextMenu';
+import QuickTagPopover from '../shared/QuickTagPopover';
 import MultiSelectBar from './MultiSelectBar';
 import useHistoryEmptyDiagnostic from './hooks/useHistoryEmptyDiagnostic';
 import useHistoryBatchActions from './hooks/useHistoryBatchActions';
@@ -16,11 +17,6 @@ import useHistoryKeyboardNavigation from './hooks/useHistoryKeyboardNavigation';
 import useHistoryRowInteractions from './hooks/useHistoryRowInteractions';
 import { getTags, getSourceApp, buildSourceTag, buildTypeTag } from '../../utils/tagHelpers';
 import { QUICK_INPUT_SOURCE } from '../../utils/sourceConstants';
-import {
-  COLLECTION_HINTS_VISIBILITY_EVENT,
-  readCollectionHintsDismissed,
-  setCollectionHintsDismissed,
-} from '../../utils/collectionHints';
 import { openItemPreview } from '../../utils/previewInteractionPolicy';
 import { buildSearchRequest } from '../../utils/searchRequestBuilder';
 import { getUserTags, searchItems } from '../../services/clipboardService';
@@ -337,7 +333,9 @@ function HistoryStream({ style }) {
   const setSelectedItemIds = useAppStore(s => s.setSelectedItemIds);
   const clearSelection = useAppStore(s => s.clearSelection);
   const addTagToItem = useAppStore(s => s.addTagToItem);
+  const removeTagFromItem = useAppStore(s => s.removeTagFromItem);
   const addTagToSelectedItems = useAppStore(s => s.addTagToSelectedItems);
+  const [quickTagPopoverState, setQuickTagPopoverState] = useState(null);
   const deleteSelectedItems = useAppStore(s => s.deleteSelectedItems);
   const copySelectedItemsMerged = useAppStore(s => s.copySelectedItemsMerged);
   const mergeSelectedItemsToNote = useAppStore(s => s.mergeSelectedItemsToNote);
@@ -413,7 +411,6 @@ function HistoryStream({ style }) {
   const [quickAddMode, setQuickAddMode] = useState(null);
   const [quickAddUndoPending, setQuickAddUndoPending] = useState(false);
   const [collectionVisibleItems, setCollectionVisibleItems] = useState([]);
-  const [collectionHintsDismissed, setCollectionHintsDismissedState] = useState(() => readCollectionHintsDismissed());
 
   useEffect(() => {
     quickAddPendingRef.current = quickAddPending;
@@ -465,19 +462,6 @@ function HistoryStream({ style }) {
     return () => clearInterval(intervalId);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const syncDismissed = (event) => {
-      const dismissedFromEvent = event?.detail?.dismissed;
-      if (typeof dismissedFromEvent === 'boolean') {
-        setCollectionHintsDismissedState(dismissedFromEvent);
-        return;
-      }
-      setCollectionHintsDismissedState(readCollectionHintsDismissed());
-    };
-    window.addEventListener(COLLECTION_HINTS_VISIBILITY_EVENT, syncDismissed);
-    return () => window.removeEventListener(COLLECTION_HINTS_VISIBILITY_EVENT, syncDismissed);
-  }, []);
 
   useEffect(() => () => {
     if (compareFeedbackTimerRef.current) {
@@ -582,22 +566,13 @@ function HistoryStream({ style }) {
     };
   }, [debouncedTagSearchQuery, showFavoritesOnly, itemsRevision]);
 
-  const allTags = useMemo(() => {
+  const pureUserTags = useMemo(() => {
     const fallbackUserTags = new Set();
-    const sourceTags = new Set();
-    const typeTags = new Set();
-
     items.forEach(item => {
       const tags = getTags(item.tags);
       tags.forEach(tag => {
         if (!tag.startsWith('AI:')) fallbackUserTags.add(tag);
       });
-
-      const sourceTag = buildSourceTag(getSourceApp(item.metadata), t);
-      if (sourceTag) sourceTags.add(sourceTag);
-
-      const typeTag = buildTypeTag(item.type_, t);
-      if (typeTag) typeTags.add(typeTag);
     });
 
     const localFallbackList = Array.from(fallbackUserTags).sort();
@@ -610,16 +585,30 @@ function HistoryStream({ style }) {
       seenBackendTags.add(normalized);
       normalizedBackendTags.push(normalized);
     });
-    const userTagList = normalizedBackendTags.length > 0
+
+    return normalizedBackendTags.length > 0
       ? normalizedBackendTags
       : (!debouncedTagSearchQuery ? localFallbackList : []);
+  }, [items, backendUserTags, debouncedTagSearchQuery]);
+
+  const allTags = useMemo(() => {
+    const sourceTags = new Set();
+    const typeTags = new Set();
+
+    items.forEach(item => {
+      const sourceTag = buildSourceTag(getSourceApp(item.metadata), t);
+      if (sourceTag) sourceTags.add(sourceTag);
+
+      const typeTag = buildTypeTag(item.type_, t);
+      if (typeTag) typeTags.add(typeTag);
+    });
 
     return [
       ...Array.from(typeTags).sort(),
-      ...userTagList,
+      ...pureUserTags,
       ...Array.from(sourceTags).sort(),
     ];
-  }, [items, backendUserTags, debouncedTagSearchQuery, t, i18n.language]);
+  }, [items, pureUserTags, t, i18n.language]);
 
   const filteredTagsList = useMemo(() => {
     if (!tagSearchQuery.trim()) return allTags;
@@ -728,6 +717,27 @@ function HistoryStream({ style }) {
     setFocusedIndex,
   });
 
+  const handleOpenQuickTag = useCallback((targetItem, anchorPosition = null) => {
+    if (!targetItem?.id) return;
+    closeContextMenu();
+    let computedAnchor = anchorPosition;
+    if (!computedAnchor && typeof document !== 'undefined') {
+      const el = document.querySelector(`[data-item-id="${targetItem.id}"]`);
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        computedAnchor = {
+          top: rect.top,
+          left: rect.left,
+          bottom: rect.bottom,
+          right: rect.right,
+          width: rect.width,
+          height: rect.height,
+        };
+      }
+    }
+    setQuickTagPopoverState({ item: targetItem, anchorPosition: computedAnchor });
+  }, [closeContextMenu]);
+
   const handleCardContextMenu = useCallback((item, index, event, scope = 'history') => {
     openContextMenu(item, index, event, scope);
   }, [openContextMenu]);
@@ -813,8 +823,8 @@ function HistoryStream({ style }) {
           await toggleFavorite(currentItem);
           closeContextMenu();
           return;
-        case 'showCollectionHints':
-          setCollectionHintsDismissed(false);
+        case 'tag':
+          handleOpenQuickTag(currentItem, { x: contextMenuState.x, y: contextMenuState.y });
           closeContextMenu();
           return;
         case 'editNote':
@@ -893,7 +903,6 @@ function HistoryStream({ style }) {
     handleCopyPlainText,
     handleCopyAndAutoPaste,
     toggleFavorite,
-    setCollectionHintsDismissed,
     showQuickAddFeedback,
     openEditModal,
     t,
@@ -1323,6 +1332,7 @@ function HistoryStream({ style }) {
     historyGrouping,
     virtuosoRef,
     onSearchArrowDownNoResults: focusAddFromSearchButton,
+    onQuickTag: handleOpenQuickTag,
   });
 
   const rowGap = isMiniMode ? 2 : 4;
@@ -1942,9 +1952,20 @@ function HistoryStream({ style }) {
         t={t}
         enableQuickPaste={autoPasteOnDoubleClick}
         emailRelayEnabled={emailRelayEnabled}
-        collectionHintsDismissed={collectionHintsDismissed}
         onAction={handleContextMenuAction}
       />
+
+      {quickTagPopoverState && (
+        <QuickTagPopover
+          item={quickTagPopoverState.item}
+          anchorPosition={quickTagPopoverState.anchorPosition}
+          availableUserTags={pureUserTags}
+          isMiniMode={isMiniMode}
+          onClose={() => setQuickTagPopoverState(null)}
+          onAddTag={addTagToItem}
+          onRemoveTag={removeTagFromItem}
+        />
+      )}
 
       {shouldShowBottomHelper && (
         <div className={`history-stream-helper-text ${isCalmPresetActive ? 'history-stream-helper-text-action' : ''} ${showFavoritesOnly && !isCalmPresetActive ? 'history-stream-helper-text--collection-only' : ''}`.trim()}>

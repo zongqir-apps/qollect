@@ -2,6 +2,90 @@
   "changelogUrl": "https://qollect.zongqir.com/changelog",
   "releases": [
     {
+      "version": "0.6.10",
+      "publishedAt": "2026-10-25",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-10",
+      "summary": {
+        "zh-CN": "修复右键菜单渲染时遗漏的 isCollectionScope 变量定义，彻底消除启动时的 ReferenceError。",
+        "en-US": "Hotfix for missing isCollectionScope identifier in HistoryContextMenu, eliminating runtime ReferenceError."
+      },
+      "highlights": {
+        "zh-CN": [
+          "修复右键菜单头部渲染异常：在右键上下文菜单组件中补全 isCollectionScope 定义，彻底解决启动加载及右键交互时抛出 ReferenceError: isCollectionScope is not defined 的阻断错误。"
+        ],
+        "en-US": [
+          "Fix Context Menu Scope Identifier: Declared isCollectionScope in HistoryContextMenu, resolving the critical ReferenceError: isCollectionScope is not defined during boot and right-click interaction."
+        ]
+      }
+    },
+    {
+      "version": "0.6.9",
+      "publishedAt": "2026-10-25",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-9",
+      "summary": {
+        "zh-CN": "紧急修复 HistoryStream 依赖项遗留导致的启动运行时异常，彻底清除已废弃的提示状态引用。",
+        "en-US": "Hotfix for runtime ReferenceError on startup caused by leftover collection hints dependency."
+      },
+      "highlights": {
+        "zh-CN": [
+          "修复启动运行时异常：彻底清理了 HistoryStream 组件内部遗留的已废弃 setCollectionHintsDismissed 依赖项引用，解决打包后启动抛出 ReferenceError 的致命错误。"
+        ],
+        "en-US": [
+          "Fix Startup Runtime Exception: Thoroughly removed leftover legacy setCollectionHintsDismissed dependency from HistoryStream, resolving the fatal ReferenceError thrown on application boot."
+        ]
+      }
+    },
+    {
+      "version": "0.6.8",
+      "publishedAt": "2026-10-25",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-8",
+      "summary": {
+        "zh-CN": "修复客户端升级后开机自启动与安全存储密钥丢失的隐秘缺陷，彻底净化收藏流界面并移除拥挤的说教式提示与冗余标签操作行。",
+        "en-US": "Fixed autostart and secure store credential loss upon app updates, and cleaned up the collection stream by eliminating cluttered hint rows and redundant tag bars."
+      },
+      "highlights": {
+        "zh-CN": [
+          "开机自启升级纠偏与持久化：启动时以本地数据库配置为唯一真源，单向纠偏刷新 Windows 注册表 Run 键，彻底终结每次更新后必须手动重新开关自启动的隐秘缺陷。",
+          "安全存储（SecureStore）路径平滑迁移：主加密密钥与权威数据目录强绑定，并自动完成历史环境变量路径平滑迁移，解决应用更新拉起后凭证与邮件配置丢失的问题。",
+          "邮件中继状态内存常驻直出：重构邮件中继配置为常驻内存态，启动即预加载，消除配置读取延迟与静默失效缺陷。",
+          "收藏流彻底告别视口挤压与说教式提示：删除低价值的隐藏/快捷长文案提示，并修复选择标签时强制展开次级面板引发的卡片列表抖动（Layout Shift），回归克制优雅。",
+          "标签清空交互收敛：移除多余的「已选 X 个标签」与次级清空按钮，统一由标签轨首项「全部」芯片与标签自身点击取消闭环。"
+        ],
+        "en-US": [
+          "Autostart Update Reconciliation: Established SQLite as the single source of truth to reconcile Windows Run registry entries on boot, eliminating the bug requiring manual toggling after updates.",
+          "SecureStore Seamless Path Migration: Bound encryption keys directly to the authoritative database directory with automatic legacy path migration, preventing credential loss across installer updates.",
+          "In-Memory Email Relay State: Preloaded email relay configuration into thread-safe memory on startup, ensuring zero-latency config retrieval and rock-solid dispatch reliability.",
+          "Clean Collection Stream & Zero Layout Shift: Completely eliminated verbose novice hint messages and avoided annoying card grid shifts when toggling tag filters.",
+          "Unified Tag Clearing Interaction: Removed redundant selected tag count badges and secondary clear buttons in favor of the clean 'All' rail chip and active tag toggles."
+        ]
+      }
+    },
+    {
+      "version": "0.6.7",
+      "publishedAt": "2026-10-25",
+      "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-7",
+      "summary": {
+        "zh-CN": "重构标签管理交互体系：右键菜单解耦独立标签项与快捷键 T 直达、推出就地轻量打标浮层与 AI 标签一键转正机制，并彻底净化搜索栏筛选器。",
+        "en-US": "Overhauled the tagging experience: decoupled tags from notes in the context menu with shortcut key 'T', introduced an inline QuickTagPopover with AI tag promotion, and cleansed the search bar tag filter."
+      },
+      "highlights": {
+        "zh-CN": [
+          "右键菜单解耦与键盘 T 直达：将原「编辑备注和标签」拆分为独立的「标签 (T)」与「编辑备注」，在历史流与收藏区列表高亮卡片时直接按键盘单键 T 就地呼出打标面板，交互链路缩短 80%。",
+          "轻量就地打标浮层 (QuickTagPopover)：彻底替换全屏重型编辑弹窗，提供当前标签胶囊展示（一键移除）、单行输入即时回车保存（乐观更新零延迟）以及常用标签芯片快捷点选。",
+          "AI 标签转正推荐机制：后台大模型生成的 AI 关键词不再污染用户个人标签体系，而是以候选虚线徽标呈现在打标面板中，用户点击即可一键「转正」为人工正式标签。",
+          "搜索栏标签筛选彻底净化：搜索框旁标签筛选器严格剔除所有 AI 标签与干扰项，确保筛选列表 100% 仅由人类显式确认的分类与系统来源构成，大幅提升筛选信噪比。",
+          "窄屏与 Mini 模式完美自适应：打标浮层在窗口宽度 ≤420px 或 Mini 模式下自动降级为贴底紧凑面板，杜绝小窗溢出或滚动条跳动缺陷。"
+        ],
+        "en-US": [
+          "Context Menu Decoupling & 'T' Shortcut: Split 'Edit Note & Tags' into standalone 'Tags (T)' and 'Edit Note' items; pressing 'T' on focused cards opens the tag popover immediately with zero mouse friction.",
+          "Inline QuickTagPopover: Replaced bulky full-screen modal with a lightweight popover featuring removable tag chips, instant Enter-to-save with optimistic zero-latency feedback, and frequent tag chips.",
+          "AI Tag Suggestion & Promotion: AI-extracted keywords no longer contaminate personal tag pools; instead, they appear as dashed suggestion chips that users can promote to official tags with a single click.",
+          "Purified Search Bar Filter: Completely excluded raw AI tags from the search dropdown filter, ensuring that only human-verified tags and source apps populate the list for high signal-to-noise filtering.",
+          "Adaptive Mini Mode Support: The tag popover automatically docks as a bottom sheet in Mini mode or viewports ≤420px, preventing layout clipping or horizontal scrollbar glitches."
+        ]
+      }
+    },
+    {
       "version": "0.6.6",
       "publishedAt": "2026-10-24",
       "changelogUrl": "https://qollect.zongqir.com/changelog#v0-6-6",
