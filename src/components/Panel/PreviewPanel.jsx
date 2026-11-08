@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowLeft, Inbox, Star, Sparkles, Search, StickyNote,
-  ExternalLink, Check, FileText, Copy, Download, Trash2, FolderOpen, Braces, Share2, Edit2, Clock3, Palette, Bot, Lock, MoreHorizontal, Maximize2, Languages, Mail, RefreshCw, ScanText
+  ExternalLink, Check, FileText, Copy, Download, Trash2, FolderOpen, Braces, Share2, Edit2, Clock3, Palette, Bot, Lock, MoreHorizontal, Maximize2, Languages, Mail, RefreshCw, ScanText, X
 } from 'lucide-react';
 import useAppStore from '../../store/useAppStore';
 import { buildItemDerivations } from '../../store/modules/itemsIndex';
@@ -24,7 +24,7 @@ import { getTags, getSourceApp } from '../../utils/tagHelpers';
 import { getUserTags as getUserTagsSvc } from '../../services/clipboardService';
 import { getTranslationFromMetadata } from '../../utils/translationHelpers';
 import { getAiRetrievalFromMetadata } from '../../utils/filenameNaming';
-import AIAssistantPanel from '../../features/ai-assistant/components/AIAssistantPanel';
+import AIAssistantWorkspace from '../../features/ai-assistant/components/AIAssistantWorkspace';
 import ItemTags from '../ItemCard/ItemTags';
 import NoteDisplay from '../ItemCard/NoteDisplay';
 import FilePreviewItem from './FilePreview';
@@ -898,9 +898,28 @@ function PreviewPanel() {
             <span className="preview-image-inline-hint">{t('item.imageLightboxHint')}</span>
           </div>
           {item.ocr_text && (
-            <div className="preview-ocr">
-              <div className="ocr-label">{t('item.recognizedText')}</div>
-              <div className="ocr-content">{item.ocr_text}</div>
+            <div className="preview-ocr-card">
+              <div className="preview-ocr-header">
+                <div className="preview-ocr-title">
+                  <ScanText size={14} />
+                  <span>{t('item.recognizedText')}</span>
+                </div>
+                <button
+                  type="button"
+                  className="preview-ocr-copy-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    navigator.clipboard.writeText(item.ocr_text);
+                    showPreviewToast(t('item.ocrCopied', '识别文本已复制'));
+                  }}
+                  title={t('item.copyRecognizedText', '复制识别文本')}
+                  aria-label={t('item.copyRecognizedText', '复制识别文本')}
+                >
+                  <Copy size={12} />
+                  <span>{t('common.copy', '复制')}</span>
+                </button>
+              </div>
+              <div className="preview-ocr-content">{item.ocr_text}</div>
             </div>
           )}
         </div>
@@ -1059,9 +1078,33 @@ function PreviewPanel() {
   }, [item?.id]);
 
   return (
-    <div className={`preview-panel ${previewTypeClass}`} ref={panelRef}>
+    <div className={`preview-panel ${previewTypeClass} ${showAIAssistant ? 'ai-workspace-active' : ''}`} ref={panelRef}>
       {lightboxSrc && <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />}
-      <div className="preview-nav">
+      {showAIAssistant ? (
+        <AIAssistantWorkspace
+          item={item}
+          sourceText={assistantSourceText}
+          sourceType={item.type_}
+          onClose={() => setShowAIAssistant(false)}
+          onItemUpdated={(updatedItem) => {
+            useAppStore.setState((state) => {
+              const nextItems = state.items.map((candidate) => (
+                candidate.id === updatedItem.id ? { ...candidate, ...updatedItem } : candidate
+              ));
+              return {
+                items: nextItems,
+                ...buildItemDerivations(nextItems),
+                previewItem: state.previewItem?.id === updatedItem.id
+                  ? { ...state.previewItem, ...updatedItem }
+                  : state.previewItem,
+              };
+            });
+          }}
+          onFeedback={showPreviewToast}
+        />
+      ) : (
+        <>
+          <div className="preview-nav">
         <div className="preview-nav-main">
           <button
             type="button"
@@ -1156,13 +1199,7 @@ function PreviewPanel() {
               {previewToast}
             </div>
           )}
-          <AIAssistantPanel
-            open={showAIAssistant}
-            sourceText={assistantSourceText}
-            sourceType={item.type_}
-            onClose={() => setShowAIAssistant(false)}
-          />
-          {!showAIAssistant && !isEditingContent && pureColorPreview && (
+          {!isEditingContent && pureColorPreview && (
             <div className="preview-color-card">
               <div
                 className="preview-color-card-swatch"
@@ -1191,7 +1228,7 @@ function PreviewPanel() {
         </div>
 
         {/* 备注区 - 内容下方，作为批注 */}
-        {!showAIAssistant && !isEditingContent && (
+        {!showAIAssistant && !isEditingContent && (item.user_note || isNoteEditing) && (
           <div
             ref={noteSectionRef}
             className={`preview-note-section ${isNoteEditing ? 'is-editing' : ''} ${item.user_note ? 'has-note' : ''}`}
@@ -1202,7 +1239,21 @@ function PreviewPanel() {
                   <StickyNote size={14} />
                   <span>{item.user_note ? t('item.editNote') : t('item.addNote')}</span>
                 </div>
-                <span className="preview-note-header-hint">{t('edit.noteScrollHint', '往上滚动可查看原文')}</span>
+                <div className="preview-note-header-actions">
+                  <span className="preview-note-header-hint">{t('edit.noteScrollHint', '往上滚动可查看原文')}</span>
+                  <button
+                    type="button"
+                    className="preview-note-close-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      cancelNoteEdit();
+                    }}
+                    title={t('common.cancel')}
+                    aria-label={t('common.cancel')}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
               </div>
             )}
             <NoteDisplay
@@ -1215,24 +1266,11 @@ function PreviewPanel() {
               onCancelNoteEdit={cancelNoteEdit}
               variant="preview"
             />
-            {!item.user_note && editingNoteId !== item.id && (
-              <button
-                type="button"
-                className="preview-add-note-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startEditNote(item);
-                }}
-              >
-                <StickyNote size={12} />
-                <span>{t('item.addNote')}</span>
-              </button>
-            )}
           </div>
         )}
 
         {/* 元信息 - 底部参考 */}
-        {!showAIAssistant && !isEditingContent && (
+        {!showAIAssistant && !isEditingContent && !isNoteEditing && (
           <div className="preview-meta">
             {pureColorPreview && (
               <span className="preview-meta-color">
@@ -1255,7 +1293,8 @@ function PreviewPanel() {
                 className="preview-meta-ai-summary"
                 title={aiRetrieval.queries?.length ? aiRetrieval.queries.join(' | ') : aiRetrieval.summary}
               >
-                💡 {aiRetrieval.summary}
+                <Sparkles size={11} className="preview-meta-ai-icon" />
+                <span className="preview-meta-ai-summary-text">{aiRetrieval.summary}</span>
               </span>
             )}
           </div>
@@ -1477,6 +1516,8 @@ function PreviewPanel() {
             </>
           )}
         </div>
+        </>
+      )}
     </div>
   );
 }

@@ -131,13 +131,35 @@
 .preview-meta-ai-summary {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  color: var(--primary-color);
-  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--primary-color) 25%, transparent);
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  max-width: 240px;
+  gap: 5px;
+  color: var(--tag-ai-fg);
+  background: var(--tag-ai-bg);
+  border: none;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  max-width: min(260px, 100%);
+  box-shadow: 0 1px 2px var(--shadow-sm);
+  user-select: none;
+  cursor: default;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+              transform var(--motion-fast) var(--ease-standard);
+}
+
+.preview-meta-ai-summary:hover {
+  background: var(--tag-ai-bg-hover);
+  transform: translateY(-0.5px);
+}
+
+.preview-meta-ai-icon {
+  flex-shrink: 0;
+  color: var(--tag-ai-fg);
+  opacity: 0.92;
+}
+
+.preview-meta-ai-summary-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -424,10 +446,64 @@
   pointer-events: none;
 }
 
-.preview-ocr {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--border-light);
+/* OCR 识别结果卡片 */
+.preview-ocr-card {
+  width: 100%;
+  max-width: 84ch;
+  margin: 8px auto 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-muted) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-light) 80%, transparent);
+  box-sizing: border-box;
+}
+
+.preview-ocr-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-light) 50%, transparent);
+}
+
+.preview-ocr-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.preview-ocr-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--control-button-border);
+  background: var(--control-button-bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--motion-fast) var(--ease-standard);
+}
+
+.preview-ocr-copy-btn:hover {
+  background: var(--control-button-hover-bg);
+  color: var(--text-primary);
+  border-color: var(--control-button-hover-border);
+}
+
+.preview-ocr-content {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
 }
 
 .preview-file-content {
@@ -612,40 +688,28 @@
   min-width: 60px;
 }
 
-.preview-add-note-btn {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border: 1px dashed var(--control-button-border);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-tertiary);
-  font-size: 12px;
-  cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-standard);
-}
-
-.preview-add-note-btn:hover {
-  border-color: var(--control-button-active-border);
-  color: var(--control-button-active-fg);
-  background: var(--control-button-active-bg);
-}
 
 
-/* ========== Scheme C Overrides (moved from workspace.css) ========== */
-.preview-panel {
-  padding: 8px;
-  gap: 8px;
-}
-
-.preview-nav {
-  min-height: 46px;
-  padding: 7px 10px;
-  border: 1px solid var(--control-panel-border);
-  border-radius: 12px;
+/* ========== 现代化一体化画卷重塑 (Unified Preview Canvas) ========== */
+.preview-panel,
+.density-compact .preview-panel,
+.density-cozy .preview-panel {
+  padding: 0;
+  gap: 0;
   background: var(--control-panel-bg);
-  box-shadow: var(--control-panel-shadow);
+}
+
+.preview-nav,
+.density-compact .preview-nav,
+.density-cozy .preview-nav {
+  min-height: 44px;
+  padding: 6px 14px;
+  border: none;
+  border-bottom: 1px solid var(--border-light);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--control-panel-bg) 95%, var(--surface-elevated) 5%);
+  box-shadow: none;
+  flex-shrink: 0;
 }
 
 .preview-nav-main {
@@ -696,9 +760,9 @@
 }
 
 .preview-back-btn {
-  width: 31px;
-  height: 31px;
-  border-radius: 9px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
 }
 
 .preview-nav-actions {
@@ -706,54 +770,75 @@
 }
 
 .preview-action-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
 }
 
 .preview-action-btn:hover {
   transform: translateY(-1px);
   border-color: var(--control-button-hover-border);
-  box-shadow: 0 5px 14px color-mix(in srgb, var(--shadow-sm) 60%, transparent);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--shadow-sm) 50%, transparent);
 }
 
+/* 标签区：融入正文流顶部，取消独立浮动卡片与描边 */
 .preview-tags-section,
-.preview-note-section,
-.preview-meta,
-.preview-toolbar {
-  border: 1px solid var(--control-panel-border);
-  border-radius: 12px;
-  background: var(--control-panel-bg);
+.density-compact .preview-tags-section,
+.density-cozy .preview-tags-section {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-light) 65%, transparent);
+  border-radius: 0;
+  background: transparent;
 }
 
-.preview-tags-section {
-  padding: 7px 12px;
+/* 正文流与滚动区：无界自然排版 */
+.preview-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0;
+  position: relative;
+  scroll-behavior: smooth;
 }
 
-.preview-content-area {
-  border: 1px solid var(--control-panel-border);
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--control-panel-bg) 78%, var(--surface-elevated) 22%);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--surface-glow) 36%, transparent);
-  padding: 16px 18px;
+.preview-content-area,
+.density-compact .preview-content-area,
+.density-cozy .preview-content-area {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 16px 20px 8px;
+}
+
+.preview-content-area:not(.editing):focus-within {
+  box-shadow: none;
+  border-color: transparent;
 }
 
 .preview-panel.type-image .preview-content-area {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  padding: 16px 20px 12px;
 }
 
 .preview-panel.type-image .preview-image-content {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  justify-content: center;
-  gap: 10px;
+  justify-content: flex-start;
+  gap: 12px;
   width: 100%;
-  min-height: 100%;
 }
 
 .preview-content-area.ai-assistant-mode {
@@ -792,16 +877,16 @@
 }
 
 .preview-note-section {
-  padding: 6px 12px;
-  min-height: 36px;
+  padding: 8px 12px;
+  margin: 0 20px 8px;
+  min-height: auto;
   display: flex;
   flex-direction: column;
   justify-content: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-muted) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-light) 75%, transparent);
   transition: min-height var(--motion-base) var(--ease-standard), padding var(--motion-base) var(--ease-standard);
-}
-
-.preview-note-section:not(.has-note):not(.is-editing) {
-  align-items: flex-end;
 }
 
 .preview-note-section.has-note {
@@ -810,10 +895,11 @@
 
 .preview-note-section.is-editing {
   align-items: stretch;
-  min-height: calc(100% - 8px);
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
+  min-height: calc(100% - 16px);
+  padding: 12px 14px 10px;
+  margin: 0 16px 8px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent-color) 35%, var(--border-light));
   background: var(--control-panel-bg);
   box-shadow: 0 4px 18px color-mix(in srgb, var(--shadow-sm) 80%, transparent);
 }
@@ -824,7 +910,7 @@
   justify-content: space-between;
   gap: 8px;
   padding-bottom: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   border-bottom: 1px solid color-mix(in srgb, var(--control-panel-border) 80%, transparent);
 }
 
@@ -837,10 +923,36 @@
   color: var(--text-primary);
 }
 
+.preview-note-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .preview-note-header-hint {
   font-size: 11px;
   color: var(--text-tertiary);
   user-select: none;
+}
+
+.preview-note-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: all var(--motion-fast) var(--ease-standard);
+}
+
+.preview-note-close-btn:hover {
+  background: var(--control-button-hover-bg);
+  color: var(--text-primary);
 }
 
 .preview-note-section .note-display-bar--preview {
@@ -874,21 +986,23 @@
   min-height: 180px;
   max-height: none;
   width: 100%;
-  padding: 10px 12px;
+  padding: 8px 2px;
   font-size: 13px;
   line-height: 1.6;
-  border: 1px solid var(--control-button-border);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--control-panel-bg) 50%, var(--surface-card) 50%);
+  border: none;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-primary);
-  resize: vertical;
+  resize: none;
   box-sizing: border-box;
+  outline: none;
+  box-shadow: none;
 }
 
 .preview-note-section.is-editing .note-edit-input:focus {
-  border-color: var(--accent-color);
+  border: none;
   outline: none;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 20%, transparent);
+  box-shadow: none;
 }
 
 .preview-note-section .note-edit-footer {
@@ -896,15 +1010,71 @@
 }
 
 .preview-note-section.is-editing .note-edit-footer {
-  padding: 8px 2px 2px;
+  padding: 8px 0 2px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  border-top: 1px solid color-mix(in srgb, var(--border-light) 40%, transparent);
+  margin-top: 4px;
+}
+
+.preview-note-section .note-btn-cancel--preview {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--control-button-border);
+  border-radius: 6px;
+  background: var(--control-button-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: all var(--motion-fast) var(--ease-standard);
+}
+
+.preview-note-section .note-btn-cancel--preview:hover {
+  background: var(--control-button-hover-bg);
+  color: var(--text-primary);
+  border-color: var(--control-button-hover-border);
+}
+
+.preview-note-section .note-btn-save--preview {
+  height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent-color);
+  color: var(--text-on-accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--accent-color) 25%, transparent);
+  transition: all var(--motion-fast) var(--ease-standard);
+}
+
+.preview-note-section .note-btn-save--preview:hover {
+  background: var(--accent-hover);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent-color) 35%, transparent);
+  transform: translateY(-0.5px);
 }
 
 @container preview-panel (max-width: 380px) {
   .preview-note-header-hint {
     display: none;
+  }
+
+  .preview-note-section.is-editing .note-edit-hint {
+    display: none;
+  }
+
+  .preview-note-section.is-editing .note-edit-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .preview-note-section.is-editing .note-edit-input {
@@ -913,17 +1083,35 @@
   }
 }
 
-.preview-meta {
-  padding: 8px 12px;
-  gap: 10px;
+/* 元信息：作为文档底部的自然注脚 */
+.preview-meta,
+.density-compact .preview-meta,
+.density-cozy .preview-meta {
+  margin: auto 20px 8px;
+  padding: 8px 0 4px;
+  border: none;
+  border-top: 1px solid color-mix(in srgb, var(--border-light) 50%, transparent);
+  border-radius: 0;
+  background: transparent;
+  gap: 12px;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
 }
 
-.preview-toolbar {
-  border-top: 1px solid var(--control-panel-border);
-  padding: 8px 10px;
+/* 底部动作工具栏：贴底贯通 Dock 栏 */
+.preview-toolbar,
+.density-compact .preview-toolbar,
+.density-cozy .preview-toolbar {
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: 7px 14px;
+  border: none;
+  border-top: 1px solid var(--border-light);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--control-panel-bg) 95%, var(--surface-elevated) 5%);
   gap: 6px;
+  box-shadow: none;
 }
 
 .preview-toolbar-hint {
@@ -1012,8 +1200,32 @@
 }
 
 @container (max-width: 560px) {
+  .preview-nav {
+    padding: 6px 10px;
+    min-height: 40px;
+  }
+
+  .preview-tags-section {
+    padding: 4px 10px;
+  }
+
   .preview-content-area {
-    padding: 12px;
+    padding: 12px 14px 6px;
+  }
+
+  .preview-note-section {
+    margin: 0 12px 6px;
+  }
+
+  .preview-meta {
+    margin: auto 12px 6px;
+    padding: 6px 0 2px;
+    font-size: 10px;
+  }
+
+  .preview-toolbar {
+    padding: 6px 10px;
+    min-height: 40px;
   }
 
   .preview-panel.type-image .preview-content-area {
