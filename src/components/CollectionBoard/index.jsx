@@ -171,6 +171,7 @@ function CollectionBoard({
   onOpenContextMenu,
   onVisibleItemsChange,
   onAddTagToItem,
+  onOpenQuickNote,
   onCopy,
   onCopyAndAutoPaste,
   onSetSelectedItemIds,
@@ -557,7 +558,14 @@ function CollectionBoard({
     return (
       <div className="collection-card-footer panel-card-footer">
         {userNote && (
-          <div className="collection-card-note panel-card-note" title={userNote}>
+          <div
+            className="collection-card-note panel-card-note"
+            title={`${userNote} (${t('item.editNote')} F2)`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenQuickNote?.(item);
+            }}
+          >
             {userNote}
           </div>
         )}
@@ -976,6 +984,20 @@ function CollectionBoard({
       onOpenPreview?.(item);
       return;
     }
+    if (event.key === 'F2') {
+      event.preventDefault();
+      const rect = event.currentTarget?.getBoundingClientRect?.();
+      const anchorPosition = rect ? {
+        top: rect.top,
+        left: rect.left,
+        bottom: rect.bottom,
+        right: rect.right,
+        width: rect.width,
+        height: rect.height,
+      } : null;
+      onOpenQuickNote?.(item, anchorPosition);
+      return;
+    }
     if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
       event.preventDefault();
       handleOpenContextMenuFromKeyboard(item, index, event);
@@ -987,6 +1009,7 @@ function CollectionBoard({
     onCopy,
     onCopyAndAutoPaste,
     onOpenPreview,
+    onOpenQuickNote,
   ]);
 
   useEffect(() => (
@@ -1209,7 +1232,14 @@ function CollectionBoard({
     return (
       <div className="collection-card-text panel-card-content-text">
         {userNote && (
-          <div className="compact-card-alias-header" title={userNote}>
+          <div
+            className="compact-card-alias-header"
+            title={`${userNote} (${t('item.editNote')} F2)`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenQuickNote?.(item);
+            }}
+          >
             <span className="compact-card-alias-tag">{userNote}</span>
           </div>
         )}
@@ -1237,6 +1267,7 @@ function CollectionBoard({
     return (
       <article
         ref={(node) => setCollectionCardRef(item.id, node)}
+        data-item-id={item.id}
         className={`
           collection-card
           panel-card-shell

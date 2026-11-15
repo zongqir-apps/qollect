@@ -9,6 +9,7 @@ import CollectionBoard from '../CollectionBoard';
 import HistoryVirtualRow from './HistoryVirtualRow';
 import HistoryContextMenu from './HistoryContextMenu';
 import QuickTagPopover from '../shared/QuickTagPopover';
+import QuickNotePopover from '../shared/QuickNotePopover';
 import MultiSelectBar from './MultiSelectBar';
 import useHistoryEmptyDiagnostic from './hooks/useHistoryEmptyDiagnostic';
 import useHistoryBatchActions from './hooks/useHistoryBatchActions';
@@ -381,8 +382,10 @@ function HistoryStream({ style }) {
   const addTagToItem = useAppStore(s => s.addTagToItem);
   const removeTagFromItem = useAppStore(s => s.removeTagFromItem);
   const updateItemTags = useAppStore(s => s.updateItemTags);
+  const updateItemNote = useAppStore(s => s.updateItemNote);
   const addTagToSelectedItems = useAppStore(s => s.addTagToSelectedItems);
   const [quickTagPopoverState, setQuickTagPopoverState] = useState(null);
+  const [quickNotePopoverState, setQuickNotePopoverState] = useState(null);
   const deleteSelectedItems = useAppStore(s => s.deleteSelectedItems);
   const copySelectedItemsMerged = useAppStore(s => s.copySelectedItemsMerged);
   const mergeSelectedItemsToNote = useAppStore(s => s.mergeSelectedItemsToNote);
@@ -726,8 +729,20 @@ function HistoryStream({ style }) {
       }
 
       const combined = pinyinSupplemental.length > 0 ? [...baseItems, ...pinyinSupplemental] : [...baseItems];
-      // When searching, strictly prioritize matching favorites at the top for instant quick snippet usage
+      const getNoteScore = (item) => {
+        const note = (item?.user_note || '').trim().toLowerCase();
+        if (!note || !normalizedQuery) return 0;
+        if (note === normalizedQuery) return 3;
+        if (note.startsWith(normalizedQuery)) return 2;
+        if (note.includes(normalizedQuery)) return 1;
+        return 0;
+      };
+
+      // Prioritize exact/prefix note (alias) matches first, then favorites, then updated_at
       combined.sort((a, b) => {
+        const scoreA = getNoteScore(a);
+        const scoreB = getNoteScore(b);
+        if (scoreA !== scoreB) return scoreB - scoreA;
         const favA = a.is_favorite ? 1 : 0;
         const favB = b.is_favorite ? 1 : 0;
         if (favA !== favB) return favB - favA;
@@ -812,6 +827,45 @@ function HistoryStream({ style }) {
     }
     setQuickTagPopoverState({ item: targetItem, anchorPosition: computedAnchor });
   }, [closeContextMenu]);
+
+  const handleOpenQuickNote = useCallback((targetItem, anchorPosition = null) => {
+    if (!targetItem?.id) return;
+    closeContextMenu();
+    let computedAnchor = anchorPosition;
+    if (!computedAnchor && typeof document !== 'undefined') {
+      const el = document.querySelector(`[data-item-id="${targetItem.id}"]`);
+      if (el) {
+        el.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+        const rect = el.getBoundingClientRect();
+        computedAnchor = {
+          top: rect.top,
+          left: rect.left,
+          bottom: rect.bottom,
+          right: rect.right,
+          width: rect.width,
+          height: rect.height,
+        };
+      }
+    }
+    setQuickNotePopoverState({ item: targetItem, anchorPosition: computedAnchor });
+  }, [closeContextMenu]);
+
+  const handleCloseQuickNote = useCallback(() => {
+    setQuickNotePopoverState(null);
+    const searchInput = document.getElementById('search-input');
+    if (searchInput) {
+      searchInput.focus();
+    }
+  }, []);
+
+  const handleSaveQuickNote = useCallback(async (item, note) => {
+    if (!item?.id) return;
+    await updateItemNote(item, note);
+  }, [updateItemNote]);
+
+  const handleToggleFavoritesOnly = useCallback(() => {
+    setShowFavoritesOnly(!showFavoritesOnly);
+  }, [setShowFavoritesOnly, showFavoritesOnly]);
 
   const handleCardContextMenu = useCallback((item, index, event, scope = 'history') => {
     openContextMenu(item, index, event, scope);
@@ -923,7 +977,7 @@ function HistoryStream({ style }) {
           closeContextMenu();
           return;
         case 'editNote':
-          openEditModal(currentItem, { initialFocus: 'note' });
+          handleOpenQuickNote(currentItem, { x: contextMenuState.x, y: contextMenuState.y });
           closeContextMenu();
           return;
         case 'editContent':
@@ -1406,8 +1460,17 @@ function HistoryStream({ style }) {
     switchToWorkbench,
   });
 
+  const activeNavigationItems = useMemo(
+    () => (
+      isCollectionMode
+        ? (collectionVisibleItems.length > 0 ? collectionVisibleItems : filteredItems)
+        : filteredItems
+    ),
+    [isCollectionMode, collectionVisibleItems, filteredItems],
+  );
+
   const { handleSearchInputKeyDown } = useHistoryKeyboardNavigation({
-    filteredItems,
+    filteredItems: activeNavigationItems,
     bulkSelectableItems: contextMenuItems,
     focusedIndex,
     setFocusedIndex,
@@ -1429,6 +1492,8 @@ function HistoryStream({ style }) {
     virtuosoRef,
     onSearchArrowDownNoResults: focusAddFromSearchButton,
     onQuickTag: handleOpenQuickTag,
+    onQuickNote: handleOpenQuickNote,
+    onToggleFavorites: handleToggleFavoritesOnly,
   });
 
   const rowGap = isMiniMode ? 2 : 4;
@@ -1530,6 +1595,7 @@ function HistoryStream({ style }) {
     onTagClick: handleTagClick,
     onToggleMultiSelect: handleToggleMultiSelect,
     onCardContextMenu: handleCardContextMenu,
+    onOpenQuickNote: handleOpenQuickNote,
   }), [
     rowGap,
     copiedItemId,
@@ -1543,6 +1609,7 @@ function HistoryStream({ style }) {
     handleTagClick,
     handleToggleMultiSelect,
     handleCardContextMenu,
+    handleOpenQuickNote,
   ]);
 
   const renderVirtualRow = useCallback((index) => {
@@ -1562,10 +1629,6 @@ function HistoryStream({ style }) {
     handleCardClick,
     handleCardDoubleClick,
   ]);
-
-  const handleToggleFavoritesOnly = useCallback(() => {
-    setShowFavoritesOnly(!showFavoritesOnly);
-  }, [setShowFavoritesOnly, showFavoritesOnly]);
 
   const handleClearSelectedTags = useCallback(() => {
     setSelectedTags([]);
@@ -1937,6 +2000,7 @@ function HistoryStream({ style }) {
             onOpenContextMenu={handleCardContextMenu}
             onVisibleItemsChange={setCollectionVisibleItems}
             onAddTagToItem={addTagToItem}
+            onOpenQuickNote={handleOpenQuickNote}
             onCopy={handleCopy}
             onCopyAndAutoPaste={handleCopyAndAutoPaste}
             onSetSelectedItemIds={setSelectedItemIds}
@@ -2088,6 +2152,16 @@ function HistoryStream({ style }) {
           onUpdateTags={updateItemTags}
           onAddTag={addTagToItem}
           onRemoveTag={removeTagFromItem}
+        />
+      )}
+
+      {quickNotePopoverState && (
+        <QuickNotePopover
+          item={quickNotePopoverState.item}
+          anchorPosition={quickNotePopoverState.anchorPosition}
+          isMiniMode={isMiniMode}
+          onClose={handleCloseQuickNote}
+          onSaveNote={handleSaveQuickNote}
         />
       )}
 

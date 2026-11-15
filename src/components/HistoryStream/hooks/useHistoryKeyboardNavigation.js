@@ -24,6 +24,8 @@ export default function useHistoryKeyboardNavigation({
   searchInputId = 'history-search-input',
   onSearchArrowDownNoResults,
   onQuickTag,
+  onQuickNote,
+  onToggleFavorites,
 }) {
   const moveFocusedSelection = useCallback((dir) => {
     const total = filteredItems.length;
@@ -75,10 +77,42 @@ export default function useHistoryKeyboardNavigation({
       return;
     }
 
-    if (e.key === 'Enter' && submitFocusedSelection()) {
+    if (e.key === 'F2') {
       e.preventDefault();
+      const targetItem = (focusedIndex >= 0 && focusedIndex < filteredItems.length)
+        ? filteredItems[focusedIndex]
+        : (filteredItems.length > 0 ? filteredItems[0] : null);
+      if (targetItem && onQuickNote) {
+        onQuickNote(targetItem);
+      }
+      return;
     }
-  }, [filteredItems.length, moveFocusedSelection, onSearchArrowDownNoResults, submitFocusedSelection]);
+
+    if (e.key === 'Enter') {
+      if (submitFocusedSelection()) {
+        e.preventDefault();
+        return;
+      }
+      if (filteredItems.length > 0) {
+        e.preventDefault();
+        const topItem = filteredItems[0];
+        if (topItem.type_ === 'image' || topItem.type_ === 'file') {
+          handleCopy(topItem, 'history');
+        } else {
+          handleCopyAndAutoPaste(topItem, 'history');
+        }
+      }
+    }
+  }, [
+    filteredItems,
+    focusedIndex,
+    handleCopy,
+    handleCopyAndAutoPaste,
+    moveFocusedSelection,
+    onQuickNote,
+    onSearchArrowDownNoResults,
+    submitFocusedSelection,
+  ]);
 
   const focusSearchInput = useCallback(() => {
     const input = document.getElementById(searchInputId);
@@ -170,6 +204,26 @@ export default function useHistoryKeyboardNavigation({
         }
       }
 
+      if (e.key === 'F2') {
+        const focusedItem = (focusedIndex >= 0 && focusedIndex < filteredItems.length)
+          ? filteredItems[focusedIndex]
+          : (filteredItems.length > 0 ? filteredItems[0] : null);
+        if (focusedItem && onQuickNote) {
+          e.preventDefault();
+          onQuickNote(focusedItem);
+          return;
+        }
+      }
+
+      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (onToggleFavorites) {
+          e.preventDefault();
+          onToggleFavorites();
+          focusSearchInput();
+          return;
+        }
+      }
+
       if (selectedItemIds.length === 0 && focusedIndex < 0) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
@@ -205,6 +259,9 @@ export default function useHistoryKeyboardNavigation({
     historyGrouping,
     selectionAnchorIndexRef,
     virtuosoRef,
+    onQuickTag,
+    onQuickNote,
+    onToggleFavorites,
   ]);
 
   return {
