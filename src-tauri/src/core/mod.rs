@@ -1,11 +1,15 @@
+pub mod app_lock;
 pub mod chunk_protocol;
 pub mod circuit_breaker;
 pub mod clipboard_manager;
+pub mod code_language;
 pub mod content_policy;
 pub mod db_obfuscate;
+pub mod item_metadata;
 pub mod link_preview;
 pub mod models;
 pub mod prompt_assistant;
+pub mod safe_open;
 pub mod thumbnail;
 pub mod tokenizer;
 pub mod translation_guard;

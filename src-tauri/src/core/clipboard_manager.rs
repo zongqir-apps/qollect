@@ -5,7 +5,9 @@ pub use crate::core::chunk_protocol::{
 };
 use crate::core::chunk_protocol::{parse_qollect_chunk_frame, ChunkSession};
 use crate::core::circuit_breaker::CircuitBreaker;
+use crate::core::code_language;
 use crate::core::content_policy;
+use crate::core::item_metadata;
 use crate::core::link_preview;
 use crate::core::models::{ClipboardContent, ClipboardItem, WindowMetadata, Workbench};
 use crate::ocr::OcrService;
@@ -23,9 +25,6 @@ use tokio::sync::{Mutex as TokioMutex, Semaphore};
 
 const APP_NAME: &str = "Qollect";
 const CLIPBOARD_ROLLBACK_SUPPRESSION_WINDOW_MS: u128 = 900;
-const MAX_AI_FILENAME_STEM_CHARS: usize = 64;
-const LOCAL_CODE_DETECT_MIN_CHARS: usize = 12;
-const LOCAL_CODE_DETECT_MAX_CHARS: usize = 20_000;
 
 #[derive(Default)]
 struct ClipboardTransitionState {
@@ -65,7 +64,14 @@ impl ClipboardManager {
         app_handle: AppHandle,
     ) -> Self {
         let image_dir = app_dir.join("images");
-        std::fs::create_dir_all(&image_dir).expect("Failed to create images directory");
+        if let Err(err) = std::fs::create_dir_all(&image_dir) {
+            eprintln!("[ClipboardManager] Failed to create images directory: {}", err);
+            crate::crash_log::log_runtime(
+                "ERROR",
+                "clipboard",
+                &format!("failed to create images directory: {}", err),
+            );
+        }
 
         Self {
             platform,
@@ -1230,89 +1236,8 @@ impl ClipboardManager {
         link_preview::merge_link_preview_metadata(metadata_json, title, url)
     }
 
-    fn sanitize_ai_filename_stem(raw: &str) -> Option<String> {
-        let mut stem: String = raw
-            .trim()
-            .chars()
-            .map(|ch| {
-                if ch.is_control()
-                    || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                {
-                    '_'
-                } else {
-                    ch
-                }
-            })
-            .collect();
-
-        stem = stem.split_whitespace().collect::<Vec<_>>().join(" ");
-        stem = stem
-            .trim_matches(|c: char| c == ' ' || c == '.')
-            .to_string();
-        while stem.starts_with('.') {
-            stem.remove(0);
-        }
-
-        if stem.is_empty() {
-            return None;
-        }
-
-        stem = stem
-            .chars()
-            .take(MAX_AI_FILENAME_STEM_CHARS)
-            .collect::<String>();
-        stem = stem
-            .trim_matches(|c: char| c == ' ' || c == '.')
-            .to_string();
-
-        if stem.is_empty() {
-            return None;
-        }
-
-        let reserved = [
-            "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
-            "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-        ];
-        if reserved.contains(&stem.to_ascii_lowercase().as_str()) {
-            stem.push_str("_file");
-        }
-
-        Some(stem)
-    }
-
     fn merge_ai_naming_metadata(metadata_json: Option<&str>, title: &str) -> Option<String> {
-        let trimmed_title = title.trim();
-        if trimmed_title.is_empty() {
-            return None;
-        }
-        let filename_stem = Self::sanitize_ai_filename_stem(trimmed_title)?;
-
-        let mut value = metadata_json
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-
-        let object = value.as_object_mut()?;
-        let mut naming = object
-            .get("naming")
-            .and_then(|v| v.as_object())
-            .cloned()
-            .unwrap_or_default();
-
-        naming.insert(
-            "title".to_string(),
-            serde_json::Value::String(trimmed_title.to_string()),
-        );
-        naming.insert(
-            "filename_stem".to_string(),
-            serde_json::Value::String(filename_stem),
-        );
-        naming.insert(
-            "source".to_string(),
-            serde_json::Value::String("ai".to_string()),
-        );
-
-        object.insert("naming".to_string(), serde_json::Value::Object(naming));
-        Some(value.to_string())
+        item_metadata::merge_ai_naming_metadata(metadata_json, title)
     }
 
     fn merge_ai_retrieval_metadata(
@@ -1320,41 +1245,7 @@ impl ClipboardManager {
         summary: Option<&str>,
         queries: &[String],
     ) -> Option<String> {
-        let valid_summary = summary.map(str::trim).filter(|s| !s.is_empty());
-        let valid_queries: Vec<String> = queries
-            .iter()
-            .map(|q| q.trim().to_string())
-            .filter(|q| !q.is_empty() && !q.eq_ignore_ascii_case("none"))
-            .collect();
-
-        if valid_summary.is_none() && valid_queries.is_empty() {
-            return None;
-        }
-
-        let mut value = metadata_json
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-
-        let object = value.as_object_mut()?;
-        let mut retrieval = object
-            .get("ai_retrieval")
-            .and_then(|v| v.as_object())
-            .cloned()
-            .unwrap_or_default();
-
-        if let Some(s) = valid_summary {
-            retrieval.insert("summary".to_string(), serde_json::Value::String(s.to_string()));
-        }
-
-        if !valid_queries.is_empty() {
-            retrieval.insert("queries".to_string(), serde_json::json!(valid_queries));
-        }
-
-        object.insert(
-            "ai_retrieval".to_string(),
-            serde_json::Value::Object(retrieval),
-        );
-        Some(value.to_string())
+        item_metadata::merge_ai_retrieval_metadata(metadata_json, summary, queries)
     }
 
     pub fn merge_translation_metadata(
@@ -1364,26 +1255,13 @@ impl ClipboardManager {
         translated_text: &str,
         model: &str,
     ) -> Option<String> {
-        let trimmed_text = translated_text.trim();
-        if trimmed_text.is_empty() {
-            return None;
-        }
-
-        let mut value = metadata_json
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-
-        let object = value.as_object_mut()?;
-        let translation = serde_json::json!({
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-            "text": trimmed_text,
-            "model": model,
-            "updated_at": chrono::Utc::now().timestamp(),
-        });
-
-        object.insert("translation".to_string(), translation);
-        Some(value.to_string())
+        item_metadata::merge_translation_metadata(
+            metadata_json,
+            source_lang,
+            target_lang,
+            translated_text,
+            model,
+        )
     }
 
     async fn fetch_link_title(url: &str) -> Option<String> {
@@ -1434,7 +1312,7 @@ impl ClipboardManager {
     pub async fn run_cleanup(
         repo: Arc<TokioMutex<ClipboardRepository>>,
         config_repo: Arc<ConfigRepository>,
-        _image_dir: PathBuf,
+        image_dir: PathBuf,
         last_cleanup_at: Arc<AtomicI64>,
     ) -> usize {
         let now = chrono::Utc::now().timestamp();
@@ -1475,7 +1353,7 @@ impl ClipboardManager {
 
         // Delete image files for image-type items
         for target in &targets {
-            Self::cleanup_image_files(&target.type_, target.image_paths.as_deref());
+            Self::cleanup_image_files(&image_dir, &target.type_, target.image_paths.as_deref());
             // file type: never touch disk files
         }
 
@@ -1717,14 +1595,32 @@ impl ClipboardManager {
         repo.update(item).await
     }
 
-    pub async fn delete_item(&self, id: &str) -> Result<(), sqlx::Error> {
+    pub async fn update_item_code_language(
+        &self,
+        id: &str,
+        code_language: &str,
+    ) -> Result<(), sqlx::Error> {
         let repo = self.repository.lock().await;
-        // Fetch item before deletion to get image paths
-        if let Ok(Some(item)) = repo.find_by_id(id).await {
-            Self::cleanup_image_files(&item.type_, item.image_paths.as_deref());
+        repo.update_code_language(id, code_language).await
+    }
+
+    pub async fn delete_item(&self, id: &str) -> Result<(), sqlx::Error> {
+        let image_info = {
+            let repo = self.repository.lock().await;
+            let info = repo
+                .find_by_id(id)
+                .await
+                .ok()
+                .flatten()
+                .map(|item| (item.type_, item.image_paths));
+            repo.delete(id).await?;
+            let _ = repo.delete_raw_formats(id).await;
+            info
+        };
+        // Delete image files only AFTER DB deletion succeeds and repository lock is released.
+        if let Some((item_type, image_paths)) = image_info {
+            Self::cleanup_image_files(&self.image_dir, &item_type, image_paths.as_deref());
         }
-        repo.delete(id).await?;
-        let _ = repo.delete_raw_formats(id).await;
         Ok(())
     }
 
@@ -2084,25 +1980,9 @@ impl ClipboardManager {
         }))
     }
 
-    /// Clear all clipboard data.
-    pub async fn clear_all_items(&self) -> Result<(), sqlx::Error> {
-        let repo = self.repository.lock().await;
-        // Fetch all image items and delete their files before clearing DB
-        let image_items: Vec<ClipboardItem> = sqlx::query_as::<_, ClipboardItem>(
-            "SELECT * FROM clipboard_items WHERE type = 'image'",
-        )
-        .fetch_all(repo.pool())
-        .await
-        .unwrap_or_default();
-        for item in &image_items {
-            Self::cleanup_image_files(&item.type_, item.image_paths.as_deref());
-        }
-        sqlx::query("DELETE FROM clipboard_items")
-            .execute(repo.pool())
-            .await?;
-        let _ = repo.clear_user_tag_index().await;
-        let _ = repo.delete_all_raw_formats().await;
-        Ok(())
+    /// Clear all clipboard data (delegates to unified transactional `clear_all_data`).
+    pub async fn clear_all_items(&self) -> Result<(), String> {
+        self.clear_all_data().await
     }
 
     /// Get all non-deleted items (for export).
@@ -2133,188 +2013,37 @@ impl ClipboardManager {
     }
 
     fn populate_local_code_language(item: &mut ClipboardItem) {
-        if item.type_ != "text" || item.code_language.is_some() {
-            return;
-        }
-        let Some(content) = item.content.as_deref() else {
-            return;
-        };
-        item.code_language = Self::detect_local_code_language(content);
+        code_language::populate_local_code_language(item);
     }
 
-    fn detect_local_code_language(content: &str) -> Option<String> {
-        let trimmed = content.trim();
-        if trimmed.len() < LOCAL_CODE_DETECT_MIN_CHARS
-            || trimmed.len() > LOCAL_CODE_DETECT_MAX_CHARS
-        {
-            return None;
-        }
-
-        let ascii_bytes = trimmed.as_bytes().iter().filter(|b| b.is_ascii()).count();
-        if ascii_bytes == 0 {
-            return None;
-        }
-        let non_ascii_ratio = 1.0f32 - (ascii_bytes as f32 / trimmed.len() as f32);
-        if non_ascii_ratio > 0.35 {
-            return None;
-        }
-
-        if !Self::looks_like_code_fast(trimmed) {
-            return None;
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-        let upper = trimmed.to_ascii_uppercase();
-
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
-        {
-            return Some("json".to_string());
-        }
-
-        if Self::looks_like_yaml(trimmed) {
-            return Some("yaml".to_string());
-        }
-
-        if (upper.contains("SELECT ") && upper.contains(" FROM "))
-            || upper.contains("INSERT INTO ")
-            || upper.contains("UPDATE ")
-            || upper.contains("DELETE FROM ")
-            || upper.contains("CREATE TABLE ")
-            || upper.contains("ALTER TABLE ")
-        {
-            return Some("sql".to_string());
-        }
-
-        if lower.contains("#!/bin/bash")
-            || lower.contains("#!/usr/bin/env bash")
-            || (lower.contains("echo ") && (lower.contains("$(") || lower.contains("fi\n")))
-        {
-            return Some("bash".to_string());
-        }
-
-        if lower.contains("<?xml")
-            || lower.contains("<!doctype html")
-            || lower.contains("<html")
-            || (lower.contains("</") && lower.contains('>') && lower.contains('<'))
-        {
-            return Some("html".to_string());
-        }
-
-        if lower.contains("fn ")
-            && (lower.contains("let ")
-                || lower.contains("impl ")
-                || lower.contains("pub ")
-                || lower.contains("::"))
-        {
-            return Some("rust".to_string());
-        }
-
-        if lower.contains("package main") && lower.contains("func ") {
-            return Some("go".to_string());
-        }
-
-        if lower.contains("def ")
-            || (lower.contains("import ") && lower.contains(":\n") && lower.contains("\n    "))
-        {
-            return Some("python".to_string());
-        }
-
-        if lower.contains("interface ")
-            || lower.contains("type ")
-            || lower.contains(": string")
-            || lower.contains(": number")
-            || lower.contains(": boolean")
-        {
-            return Some("typescript".to_string());
-        }
-
-        if lower.contains("#include") || lower.contains("std::") || lower.contains("cout <<") {
-            return Some("cpp".to_string());
-        }
-
-        if lower.contains("public class ")
-            || lower.contains("private static ")
-            || lower.contains("system.out.println(")
-        {
-            return Some("java".to_string());
-        }
-
-        if lower.contains("function ")
-            || lower.contains("=>")
-            || ((lower.contains("const ") || lower.contains("let ") || lower.contains("var "))
-                && (lower.contains('=') || lower.contains(';')))
-        {
-            return Some("javascript".to_string());
-        }
-
-        None
-    }
-
-    fn looks_like_yaml(text: &str) -> bool {
-        // 排除被 JSON 包裹的内容
-        if (text.starts_with('{') && text.ends_with('}'))
-            || (text.starts_with('[') && text.ends_with(']'))
-        {
-            return false;
-        }
-
-        // 排除含明显 HTML/XML 闭合标签的内容
-        if text.contains("</") || text.contains("<!DOCTYPE") || text.contains("<html") {
-            return false;
-        }
-
-        let lines: Vec<&str> = text
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.len() < 2 {
-            return false;
-        }
-
-        let mut yaml_structural_lines = 0;
-        for line in &lines {
-            if *line == "---"
-                || line.starts_with("#")
-                || line.starts_with("- ")
-                || (line.contains(':') && !line.starts_with("http://") && !line.starts_with("https://"))
-            {
-                yaml_structural_lines += 1;
-            }
-        }
-
-        // 绝大部分有效行具备 YAML 结构特征（键值对、列表项、注释、---）
-        let ratio = yaml_structural_lines as f32 / lines.len() as f32;
-        ratio >= 0.7 && lines.iter().any(|l| l.contains(':') || l.starts_with("- "))
-    }
-
-    fn looks_like_code_fast(text: &str) -> bool {
-        content_policy::looks_like_code_fast(text)
-    }
-
-    /// Resolve image storage paths.
-    /// Delete image files (original + thumbnail) using type and stored path payload.
-    fn cleanup_image_files(item_type: &str, image_paths: Option<&str>) {
+    /// Delete image files (original + thumbnail) strictly confined inside `image_dir`.
+    fn cleanup_image_files(image_dir: &Path, item_type: &str, image_paths: Option<&str>) {
         if item_type != "image" {
             return;
         }
+        let remove_if_contained = |candidate: &str| {
+            let path = Path::new(candidate);
+            if !crate::core::safe_open::is_path_within_dir(path, image_dir) {
+                return;
+            }
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[Delete] failed to delete {}: {}", candidate, e);
+                }
+            }
+        };
         if let Some(paths_str) = image_paths {
             if let Ok(paths) = serde_json::from_str::<serde_json::Value>(paths_str) {
                 for key in &["original", "thumbnail"] {
                     if let Some(p) = paths[key].as_str() {
-                        if let Err(e) = std::fs::remove_file(p) {
-                            if e.kind() != std::io::ErrorKind::NotFound {
-                                eprintln!("[Delete] failed to delete {}: {}", p, e);
-                            }
-                        }
+                        remove_if_contained(p);
                     }
                 }
             } else {
                 // Legacy single-path format
-                let _ = std::fs::remove_file(paths_str);
+                remove_if_contained(paths_str);
                 let thumb = paths_str.replace(".png", "_thumb.png");
-                let _ = std::fs::remove_file(&thumb);
+                remove_if_contained(&thumb);
             }
         }
     }
@@ -2510,43 +2239,86 @@ impl ClipboardManager {
         repo.insert_raw_formats(item_id, formats).await
     }
 
-    /// Clear all clipboard data (items and images).
+    /// Clear all clipboard data (all history/FTS/tags/raw formats/collector/sync tables,
+    /// SQLite freelist/WAL pages via VACUUM, saved images, and pre-migration `.bak` snapshots).
     pub async fn clear_all_data(&self) -> Result<(), String> {
         let repo = self.repository.lock().await;
+        let pool = repo.pool().clone();
 
-        // Delete all items from database
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| format!("Failed to start clear transaction: {}", e))?;
+
         sqlx::query("DELETE FROM clipboard_items")
-            .execute(repo.pool())
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Failed to delete items: {}", e))?;
-        let _ = repo
-            .clear_user_tag_index()
+
+        sqlx::query("DELETE FROM clipboard_fts")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to delete FTS index: {}", e))?;
+
+        sqlx::query("DELETE FROM user_tag_index")
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Failed to clear user tags: {}", e))?;
 
-        // Delete all raw formats
         sqlx::query("DELETE FROM clipboard_raw_formats")
-            .execute(repo.pool())
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Failed to delete raw formats: {}", e))?;
 
+        sqlx::query("DELETE FROM collector_uploads")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to delete collector uploads: {}", e))?;
+
         sqlx::query("DELETE FROM sync_latest_slot")
-            .execute(repo.pool())
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Failed to delete sync latest slot: {}", e))?;
 
         sqlx::query("DELETE FROM sync_paired_devices")
-            .execute(repo.pool())
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Failed to delete paired sync devices: {}", e))?;
 
-        // Delete all image files
-        if self.image_dir.exists() {
-            std::fs::remove_dir_all(&self.image_dir)
-                .map_err(|e| format!("Failed to delete images: {}", e))?;
-            std::fs::create_dir_all(&self.image_dir)
-                .map_err(|e| format!("Failed to recreate image directory: {}", e))?;
-        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("Failed to commit clear transaction: {}", e))?;
+
+        // Reclaim freed pages & truncate WAL so cleared plaintext cannot linger in SQLite files.
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("VACUUM").execute(&pool).await;
+        drop(repo);
+
+        // Delete all saved image files and pre-migration DB backups off the async worker.
+        let image_dir = self.image_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if image_dir.exists() {
+                std::fs::remove_dir_all(&image_dir)
+                    .map_err(|e| format!("Failed to delete images: {}", e))?;
+                std::fs::create_dir_all(&image_dir)
+                    .map_err(|e| format!("Failed to recreate image directory: {}", e))?;
+            }
+            if let Some(app_dir) = image_dir.parent() {
+                if let Ok(entries) = std::fs::read_dir(app_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with("qollect.db.pre-v") && name.ends_with(".bak") {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Failed to run file cleanup task: {}", e))??;
 
         Ok(())
     }
@@ -2565,7 +2337,7 @@ impl ClipboardManager {
         drop(repo);
 
         for target in &targets {
-            Self::cleanup_image_files(&target.type_, target.image_paths.as_deref());
+            Self::cleanup_image_files(&self.image_dir, &target.type_, target.image_paths.as_deref());
         }
 
         Ok(targets.len())

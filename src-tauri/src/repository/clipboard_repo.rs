@@ -202,6 +202,7 @@ impl ClipboardRepository {
                 COALESCE(SUM(CASE WHEN is_pinned = 1 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0)
             FROM clipboard_items
+            WHERE is_deleted = 0
             "#,
         )
         .fetch_one(&self.pool)
@@ -854,10 +855,11 @@ impl ClipboardRepository {
     }
 
     pub async fn get_recent(&self, limit: i32) -> Result<Vec<ClipboardItem>, sqlx::Error> {
+        let safe_limit = limit.clamp(1, 5000);
         let items = sqlx::query_as::<_, ClipboardItem>(
             "SELECT * FROM clipboard_items WHERE is_deleted = 0 ORDER BY updated_at DESC LIMIT ?",
         )
-        .bind(limit)
+        .bind(safe_limit)
         .fetch_all(&self.pool)
         .await?;
 
@@ -1470,7 +1472,7 @@ impl ClipboardRepository {
             r#"
             UPDATE clipboard_items SET
                 content = ?, original_content = ?, content_hash = ?, metadata = ?,
-                content_updated = 1, updated_at = ?
+                updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -1506,7 +1508,7 @@ impl ClipboardRepository {
         sqlx::query(
             r#"
             UPDATE clipboard_items SET
-                content = ?, original_content = ?, content_updated = 1, updated_at = ?
+                content = ?, original_content = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
@@ -1532,12 +1534,25 @@ impl ClipboardRepository {
                 .await?
                 .flatten();
 
-        sqlx::query("UPDATE clipboard_items SET is_deleted = 1 WHERE id = ?")
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM clipboard_fts WHERE item_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM clipboard_items WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
 
-        self.delete_fts(id).await;
         let affected_user_tags = parse_user_tags(existing_tags.as_deref());
         self.sync_user_tag_index_for_tags(&affected_user_tags)
             .await?;
@@ -1632,15 +1647,16 @@ impl ClipboardRepository {
         id: &str,
         code_language: &str,
     ) -> Result<(), sqlx::Error> {
+        // Update ONLY code_language without touching updated_at/tags/notes/favorite/pin
+        // so background syntax detection never reorders history or clobbers user edits.
         sqlx::query(
             r#"
             UPDATE clipboard_items SET
-                code_language = ?, updated_at = ?
-            WHERE id = ?
+                code_language = ?
+            WHERE id = ? AND is_deleted = 0
             "#,
         )
         .bind(code_language)
-        .bind(chrono::Utc::now().timestamp())
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -2781,6 +2797,26 @@ mod tests {
             .unwrap();
         assert_eq!(tag_hits.len(), 1);
         assert_eq!(tag_hits[0].id, wildcard_item.id);
+
+        // Regression test: update_input_snapshot & update_duplicate_text_content must execute cleanly
+        // (previously failed with SQLite "no such column: content_updated").
+        repo.update_duplicate_text_content(&wildcard_item.id, "cleaned duplicate content")
+            .await
+            .expect("update_duplicate_text_content should succeed");
+        let after_dup = repo.find_by_id(&wildcard_item.id).await.unwrap().unwrap();
+        assert_eq!(after_dup.content.as_deref(), Some("cleaned duplicate content"));
+
+        repo.update_input_snapshot(
+            &wildcard_item.id,
+            "final IME text",
+            &ClipboardItem::calculate_text_hash("final IME text"),
+            &serde_json::to_string(&test_metadata("WeChat.exe")).unwrap(),
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .expect("update_input_snapshot should succeed");
+        let after_ime = repo.find_by_id(&wildcard_item.id).await.unwrap().unwrap();
+        assert_eq!(after_ime.content.as_deref(), Some("final IME text"));
 
         // Clean shutdown checkpoints WAL and closes pool
         repo.close().await;
