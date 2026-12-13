@@ -22,12 +22,21 @@ import { buildSearchRequest } from '../../utils/searchRequestBuilder';
 import { getUserTags, searchItems } from '../../services/clipboardService';
 import { hydrateItemIfNeeded } from '../../store/modules/itemHydration';
 import { sendClipboardItemViaEmail } from '../../services/emailRelayService';
-import { getAiRetrievalFromMetadata } from '../../utils/filenameNaming';
 import { getTransformRule } from '../../utils/transforms/index.js';
+import {
+  createSearchExplainCache,
+  isPinyinEligibleTerm,
+  PINYIN_SCAN_CHAR_LIMIT,
+  tokenizeSearchQuery,
+} from '../../utils/searchExplain.js';
 import PinyinMatch from 'pinyin-match';
 
 const CollectionBoard = lazy(() => import('../CollectionBoard'));
 const MEMORY_PROBE_PREFIX = '[MemoryProbe]';
+const HISTORY_SEARCH_DEBOUNCE_MS = 150;
+const HISTORY_RECENT_SEARCH_COMMIT_MS = 650;
+const HISTORY_SEARCH_PAGE_SIZE = 200;
+const HISTORY_SEARCH_MAX_LIMIT = 2000;
 const toLen = (value) => (typeof value === 'string' ? value.length : 0);
 
 const VirtuosoScroller = forwardRef(function VirtuosoScroller(props, ref) {
@@ -52,142 +61,6 @@ function detectClientPlatform() {
 const SUPPORTS_NATIVE_EXTERNAL_DRAG = ['windows', 'macos'].includes(detectClientPlatform());
 const VIRTUOSO_INCREASE_VIEWPORT = { top: 200, bottom: 400 };
 const normalizeText = (value) => (typeof value === 'string' ? value : '');
-const tokenizeSearchQuery = (query) => normalizeText(query).toLowerCase().trim().split(/\s+/).filter(Boolean).slice(0, 6);
-
-const findFirstMatch = (text, terms) => {
-  const normalized = normalizeText(text);
-  if (!normalized || !Array.isArray(terms) || terms.length === 0) return null;
-  const normalizedLower = normalized.toLowerCase();
-  let best = null;
-  terms.forEach((term) => {
-    if (!term) return;
-    let index = normalizedLower.indexOf(term);
-    let matchedLength = term.length;
-    if (index < 0) {
-      const pinyinResult = PinyinMatch.match(normalized, term);
-      if (Array.isArray(pinyinResult) && pinyinResult.length >= 2) {
-        index = pinyinResult[0];
-        matchedLength = pinyinResult[1] - pinyinResult[0] + 1;
-      }
-    }
-    if (index < 0) return;
-    if (!best || index < best.index) {
-      best = { term: normalized.slice(index, index + matchedLength), index };
-    }
-  });
-  return best;
-};
-
-const buildSnippet = (text, match, radius = 46) => {
-  const rawText = normalizeText(text).replace(/\s+/g, ' ').trim();
-  if (!rawText) return '';
-  if (!match || typeof match.index !== 'number' || !match.term) {
-    return rawText.slice(0, 120);
-  }
-  const start = Math.max(0, match.index - radius);
-  const end = Math.min(rawText.length, match.index + match.term.length + radius);
-  const prefix = start > 0 ? '...' : '';
-  const suffix = end < rawText.length ? '...' : '';
-  return `${prefix}${rawText.slice(start, end)}${suffix}`;
-};
-
-const buildSearchExplain = (item, searchTerms, t) => {
-  if (!item?.id || !Array.isArray(searchTerms) || searchTerms.length === 0) return null;
-
-  const matchedSources = [];
-  let snippet = '';
-  let highlightTerm = searchTerms[0];
-
-  const assignSnippet = (text, match) => {
-    if (snippet || !match) return;
-    snippet = buildSnippet(text, match);
-    highlightTerm = match.term;
-  };
-
-  const contentMatch = findFirstMatch(item.content, searchTerms);
-  if (contentMatch) {
-    matchedSources.push('content');
-    assignSnippet(item.content, contentMatch);
-  }
-
-  const noteMatch = findFirstMatch(item.user_note, searchTerms);
-  if (noteMatch) {
-    matchedSources.push('note');
-    assignSnippet(item.user_note, noteMatch);
-  }
-
-  const ocrMatch = findFirstMatch(item.ocr_text, searchTerms);
-  if (ocrMatch) {
-    matchedSources.push('ocr');
-    assignSnippet(item.ocr_text, ocrMatch);
-  }
-
-  const tags = getTags(item.tags);
-  const matchedTag = tags.find((tag) => findFirstMatch(tag, searchTerms));
-  if (matchedTag) {
-    matchedSources.push('tag');
-    assignSnippet(matchedTag, findFirstMatch(matchedTag, searchTerms));
-  }
-
-  const sourceApp = getSourceApp(item.metadata);
-  const sourceMatch = findFirstMatch(sourceApp, searchTerms);
-  if (sourceMatch) {
-    matchedSources.push('source');
-    assignSnippet(sourceApp, sourceMatch);
-  }
-
-  const typeLabel = item.code_language
-    ? t('search.typeFilter.code')
-    : t(`search.typeFilter.${item.type_ || 'text'}`);
-  const typeMatch = findFirstMatch(typeLabel, searchTerms);
-  if (typeMatch) {
-    matchedSources.push('type');
-    assignSnippet(typeLabel, typeMatch);
-  }
-
-  const retrieval = getAiRetrievalFromMetadata(item.metadata);
-  if (retrieval?.summary) {
-    const summaryMatch = findFirstMatch(retrieval.summary, searchTerms);
-    if (summaryMatch) {
-      matchedSources.push('aiSummary');
-      assignSnippet(retrieval.summary, summaryMatch);
-    }
-  }
-
-  if (Array.isArray(retrieval?.queries) && retrieval.queries.length > 0) {
-    const matchedQuery = retrieval.queries.find((q) => findFirstMatch(q, searchTerms));
-    if (matchedQuery) {
-      matchedSources.push('aiIntent');
-      assignSnippet(matchedQuery, findFirstMatch(matchedQuery, searchTerms));
-    }
-  }
-
-  let windowTitle = '';
-  try {
-    const parsed = typeof item.metadata === 'string' ? JSON.parse(item.metadata) : item.metadata;
-    if (parsed && typeof parsed.window_title === 'string') {
-      windowTitle = parsed.window_title;
-    }
-  } catch (_) {}
-
-  if (windowTitle) {
-    const winMatch = findFirstMatch(windowTitle, searchTerms);
-    if (winMatch) {
-      matchedSources.push('windowTitle');
-      assignSnippet(windowTitle, winMatch);
-    }
-  }
-
-  if (matchedSources.length === 0) {
-    matchedSources.push('content');
-  }
-
-  return {
-    sources: matchedSources.slice(0, 4),
-    snippet: snippet || buildSnippet(item.content || item.user_note || item.ocr_text, null),
-    highlightTerm,
-  };
-};
 
 const buildDayBoundaries = (nowMs) => {
   const now = new Date(typeof nowMs === 'number' ? nowMs : Date.now());
@@ -405,27 +278,34 @@ function HistoryStream({ style }) {
   const activeTopRecentSearches = isCollectionMode ? collectionRecentSearches : historyRecentSearches;
 
   const virtuosoRef = useRef(null);
+  const searchExplainCacheRef = useRef(null);
+  if (!searchExplainCacheRef.current) {
+    searchExplainCacheRef.current = createSearchExplainCache(240);
+  }
 
   const setDebouncedSearchQuery = useAppStore(s => s.setDebouncedSearchQuery);
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearchQuery(searchQuery);
-    }, 300);
+    }, HISTORY_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [searchQuery, setDebouncedSearchQuery]);
 
   useEffect(() => {
     const normalizedQuery = typeof debouncedSearchQuery === 'string' ? debouncedSearchQuery.trim() : '';
-    if (!normalizedQuery) return;
-    addHistoryRecentSearch(normalizedQuery);
+    if (!normalizedQuery) return undefined;
+    const timer = window.setTimeout(() => {
+      addHistoryRecentSearch(normalizedQuery);
+    }, HISTORY_RECENT_SEARCH_COMMIT_MS);
+    return () => window.clearTimeout(timer);
   }, [addHistoryRecentSearch, debouncedSearchQuery]);
 
   useEffect(() => {
     const normalizedCollectionQuery = typeof collectionSearchQuery === 'string' ? collectionSearchQuery.trim() : '';
-    if (!isCollectionMode || !normalizedCollectionQuery) return;
+    if (!isCollectionMode || !normalizedCollectionQuery) return undefined;
     const timer = window.setTimeout(() => {
       addCollectionRecentSearch(normalizedCollectionQuery);
-    }, 300);
+    }, HISTORY_RECENT_SEARCH_COMMIT_MS);
     return () => window.clearTimeout(timer);
   }, [addCollectionRecentSearch, collectionSearchQuery, isCollectionMode]);
 
@@ -451,6 +331,7 @@ function HistoryStream({ style }) {
   const [backendSearchResults, setBackendSearchResults] = useState(null);
   const [backendSearchError, setBackendSearchError] = useState('');
   const [backendSearchRefreshNonce, setBackendSearchRefreshNonce] = useState(0);
+  const [searchResultLimit, setSearchResultLimit] = useState(HISTORY_SEARCH_PAGE_SIZE);
   const [isSearching, setIsSearching] = useState(false);
   const [backendUserTags, setBackendUserTags] = useState([]);
   const [debouncedTagSearchQuery, setDebouncedTagSearchQuery] = useState('');
@@ -554,6 +435,10 @@ function HistoryStream({ style }) {
   ]);
 
   useEffect(() => {
+    setSearchResultLimit(HISTORY_SEARCH_PAGE_SIZE);
+  }, [backendSearchRequest]);
+
+  useEffect(() => {
     // CollectionBoard owns its own decoupled backend filter query; skip duplicate query in collection mode.
     if (showFavoritesOnly || !backendSearchRequest.shouldQueryBackend) {
       setBackendSearchResults(null);
@@ -563,8 +448,7 @@ function HistoryStream({ style }) {
     }
     let cancelled = false;
     setIsSearching(true);
-    const limit = 2000;
-    searchItems(backendSearchRequest.query, limit, backendSearchRequest.filters)
+    searchItems(backendSearchRequest.query, searchResultLimit, backendSearchRequest.filters)
       .then((results) => {
         if (!cancelled) {
           setBackendSearchResults(Array.isArray(results) ? results : []);
@@ -583,7 +467,7 @@ function HistoryStream({ style }) {
         if (!cancelled) setIsSearching(false);
       });
     return () => { cancelled = true; };
-  }, [showFavoritesOnly, backendSearchRequest, itemsRevision, backendSearchRefreshNonce, t]);
+  }, [showFavoritesOnly, backendSearchRequest, searchResultLimit, itemsRevision, backendSearchRefreshNonce, t]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -595,7 +479,10 @@ function HistoryStream({ style }) {
   useEffect(() => {
     if (showFavoritesOnly) {
       setBackendUserTags([]);
-      return;
+      return undefined;
+    }
+    if (!showTagFilter && !quickTagPopoverState) {
+      return undefined;
     }
 
     let cancelled = false;
@@ -616,7 +503,7 @@ function HistoryStream({ style }) {
     return () => {
       cancelled = true;
     };
-  }, [debouncedTagSearchQuery, showFavoritesOnly, itemsRevision]);
+  }, [debouncedTagSearchQuery, showFavoritesOnly, showTagFilter, quickTagPopoverState, itemsRevision]);
 
   const pureUserTags = useMemo(() => {
     const fallbackUserTags = new Set();
@@ -716,27 +603,29 @@ function HistoryStream({ style }) {
     if (normalizedQuery.length > 0) {
       const seenIds = new Set(baseItems.map((item) => item.id));
       const pinyinSupplemental = [];
-      const structuredSnapshot = {
-        searchQuery: '',
-        selectedType,
-        selectedTags,
-        showFavoritesOnly,
-        selectedDateRange,
-      };
-      for (const item of items) {
-        if (!item || seenIds.has(item.id)) continue;
-        // Gate Pinyin supplemental matches against ALL active structured filters (type/tags/favorite/date)
-        // so non-matching items can never bypass active filters.
-        if (!itemMatchesFilterSnapshot(item, structuredSnapshot, t)) continue;
-        const note = item.user_note || '';
-        const content = typeof item.content === 'string' ? item.content : '';
-        const tags = typeof item.tags === 'string' ? item.tags : '';
-        if (
-          (note && PinyinMatch.match(note, normalizedQuery)) ||
-          (tags && PinyinMatch.match(tags, normalizedQuery)) ||
-          (content && PinyinMatch.match(content.slice(0, 300), normalizedQuery))
-        ) {
-          pinyinSupplemental.push(item);
+      if (isPinyinEligibleTerm(normalizedQuery)) {
+        const structuredSnapshot = {
+          searchQuery: '',
+          selectedType,
+          selectedTags,
+          showFavoritesOnly,
+          selectedDateRange,
+        };
+        for (const item of items) {
+          if (!item || seenIds.has(item.id)) continue;
+          // Gate Pinyin supplemental matches against ALL active structured filters (type/tags/favorite/date)
+          // so non-matching items can never bypass active filters.
+          if (!itemMatchesFilterSnapshot(item, structuredSnapshot, t)) continue;
+          const note = item.user_note || '';
+          const content = typeof item.content === 'string' ? item.content : '';
+          const tags = typeof item.tags === 'string' ? item.tags : '';
+          if (
+            (note && PinyinMatch.match(note.slice(0, PINYIN_SCAN_CHAR_LIMIT), normalizedQuery)) ||
+            (tags && PinyinMatch.match(tags.slice(0, PINYIN_SCAN_CHAR_LIMIT), normalizedQuery)) ||
+            (content && PinyinMatch.match(content.slice(0, PINYIN_SCAN_CHAR_LIMIT), normalizedQuery))
+          ) {
+            pinyinSupplemental.push(item);
+          }
         }
       }
 
@@ -798,11 +687,7 @@ function HistoryStream({ style }) {
 
 
   const contextMenuItems = useMemo(
-    () => (
-      isCollectionMode
-        ? (collectionVisibleItems.length > 0 ? collectionVisibleItems : filteredItems)
-        : filteredItems
-    ),
+    () => (isCollectionMode ? collectionVisibleItems : filteredItems),
     [isCollectionMode, collectionVisibleItems, filteredItems],
   );
 
@@ -866,11 +751,8 @@ function HistoryStream({ style }) {
 
   const handleCloseQuickNote = useCallback(() => {
     setQuickNotePopoverState(null);
-    const searchInput = document.getElementById('search-input');
-    if (searchInput) {
-      searchInput.focus();
-    }
-  }, []);
+    focusSearchInput();
+  }, [focusSearchInput]);
 
   const handleSaveQuickNote = useCallback(async (item, note) => {
     if (!item?.id) return;
@@ -1385,6 +1267,7 @@ function HistoryStream({ style }) {
   });
 
   useEffect(() => {
+    if (!import.meta.env.DEV) return;
     const probe = filterProbeRef.current;
     if (!probe) return;
 
@@ -1477,11 +1360,7 @@ function HistoryStream({ style }) {
   });
 
   const activeNavigationItems = useMemo(
-    () => (
-      isCollectionMode
-        ? (collectionVisibleItems.length > 0 ? collectionVisibleItems : filteredItems)
-        : filteredItems
-    ),
+    () => (isCollectionMode ? collectionVisibleItems : filteredItems),
     [isCollectionMode, collectionVisibleItems, filteredItems],
   );
 
@@ -1515,12 +1394,19 @@ function HistoryStream({ style }) {
   const rowGap = isMiniMode ? 2 : 4;
 
   const handleEndReached = useCallback(() => {
-    // Do not trigger timeline pagination while showing backend search/filter results.
     if (backendSearchRequest.shouldQueryBackend || Array.isArray(backendSearchResults)) {
+      if (
+        !isSearching
+        && Array.isArray(backendSearchResults)
+        && backendSearchResults.length >= searchResultLimit
+        && searchResultLimit < HISTORY_SEARCH_MAX_LIMIT
+      ) {
+        setSearchResultLimit((prev) => Math.min(HISTORY_SEARCH_MAX_LIMIT, prev + HISTORY_SEARCH_PAGE_SIZE));
+      }
       return;
     }
     loadMore();
-  }, [backendSearchRequest.shouldQueryBackend, backendSearchResults, loadMore]);
+  }, [backendSearchRequest.shouldQueryBackend, backendSearchResults, isSearching, searchResultLimit, loadMore]);
 
   const handleRangeChanged = useCallback((range) => {
     const nextStart = Number(range?.startIndex);
@@ -1569,13 +1455,20 @@ function HistoryStream({ style }) {
     Footer: HistoryListFooter,
   }), [HistoryListFooter]);
 
+  const searchTermsKey = useMemo(
+    () => (searchTerms.length > 0 ? `${i18n.language}\u0001${searchTerms.join('\u0000')}` : ''),
+    [i18n.language, searchTerms],
+  );
+
   const buildRowViewModel = useCallback((index) => {
     const item = filteredItems[index];
     if (!item) return null;
     return {
       item,
       index,
-      searchExplain: buildSearchExplain(item, searchTerms, t),
+      searchExplain: searchTermsKey
+        ? searchExplainCacheRef.current.getOrCompute(item, searchTerms, searchTermsKey, t)
+        : null,
       isSelected: panelMode === 'preview' && previewItem?.id === item.id,
       isSelectionMode: selectedCount > 0,
       isMultiSelected: selectedItemIdSet.has(item.id),
@@ -1584,6 +1477,7 @@ function HistoryStream({ style }) {
   }, [
     filteredItems,
     searchTerms,
+    searchTermsKey,
     t,
     panelMode,
     previewItem?.id,
@@ -1797,9 +1691,7 @@ function HistoryStream({ style }) {
   const selectedItemsForCompare = useMemo(() => {
     if (selectedItemIds.length < 2) return [];
     const selectedIdSet = new Set(selectedItemIds);
-    const visiblePool = isCollectionMode
-      ? (collectionVisibleItems.length > 0 ? collectionVisibleItems : filteredItems)
-      : filteredItems;
+    const visiblePool = isCollectionMode ? collectionVisibleItems : filteredItems;
     const orderedByVisible = visiblePool.filter(item => selectedIdSet.has(item.id));
     if (orderedByVisible.length >= 2) return orderedByVisible;
 
@@ -1874,9 +1766,7 @@ function HistoryStream({ style }) {
       if (isEditableElement(event.target)) return;
       if (event.key !== '2') return;
       if (selectedItemIds.length > 0) return;
-      const pool = isCollectionMode
-        ? (collectionVisibleItems.length > 0 ? collectionVisibleItems : filteredItems)
-        : filteredItems;
+      const pool = isCollectionMode ? collectionVisibleItems : filteredItems;
       if (pool.length < 2) return;
       event.preventDefault();
       handleQuickCompareTopVisible(pool.slice(0, 2));
@@ -2001,7 +1891,7 @@ function HistoryStream({ style }) {
             <div className="loading-spinner"></div>
             <div className="loading-text state-panel__text panel-state-text">{t('app.loading')}</div>
           </div>
-        ) : isSearching && !shouldRenderCollectionBoard ? (
+        ) : isSearching && !shouldRenderCollectionBoard && filteredItems.length === 0 && !Array.isArray(backendSearchResults) ? (
           <div className="loading-state state-panel state-panel--loading panel-state-stack">
             <div className="loading-spinner"></div>
             <div className="loading-text state-panel__text panel-state-text">{t('search.searching')}</div>

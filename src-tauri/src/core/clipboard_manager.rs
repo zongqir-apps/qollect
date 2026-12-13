@@ -17,7 +17,7 @@ use crate::repository::config_repo::ConfigRepository;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
 use tauri::Emitter;
@@ -52,6 +52,8 @@ pub struct ClipboardManager {
     app_handle: AppHandle,
     pub paused: Arc<AtomicBool>,
     last_cleanup_at: Arc<AtomicI64>,
+    ui_search_generation: Arc<AtomicU64>,
+    collection_search_generation: Arc<AtomicU64>,
     chunk_buffer: Arc<Mutex<std::collections::HashMap<String, ChunkSession>>>,
 }
 
@@ -89,6 +91,8 @@ impl ClipboardManager {
             app_handle,
             paused: Arc::new(AtomicBool::new(false)),
             last_cleanup_at: Arc::new(AtomicI64::new(0)),
+            ui_search_generation: Arc::new(AtomicU64::new(0)),
+            collection_search_generation: Arc::new(AtomicU64::new(0)),
             chunk_buffer: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -691,8 +695,25 @@ impl ClipboardManager {
             ClipboardContent::Image(data) => {
                 println!("Image clipboard content detected, checking dedupe...");
 
-                // Build a stable hash from decoded image raw RGBA bytes for deduplication.
-                let image_hash = ClipboardItem::calculate_image_hash(&data);
+                // Decode & hash ONCE off the async worker so large screenshots never stall Tokio
+                // and never decode PNG twice.
+                let data_for_decode = data.clone();
+                let (image_hash, decoded_opt) = tokio::task::spawn_blocking(move || {
+                    if let Ok(img) = image::load_from_memory(&data_for_decode) {
+                        let rgba = img.to_rgba8();
+                        let hash = ClipboardItem::calculate_rgba_hash(
+                            img.width(),
+                            img.height(),
+                            rgba.as_raw(),
+                        );
+                        (hash, Some(img))
+                    } else {
+                        let hash = blake3::hash(&data_for_decode).to_hex().to_string();
+                        (hash, None)
+                    }
+                })
+                .await
+                .map_err(|e| format!("Image decode task failed: {}", e))?;
 
                 // Early check: if duplicate collapse is enabled and an item with this hash exists,
                 // touch the existing item directly without saving duplicate files to disk.
@@ -709,36 +730,49 @@ impl ClipboardManager {
                     }
                 }
 
-                // Generate unique filename
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis();
-                let filename = format!("{}.png", timestamp);
-                let thumb_filename = format!("{}_thumb.png", timestamp);
+                // Write original + thumbnail off the async worker with collision-free UUID suffix.
+                let data_for_write = data.clone();
+                let image_dir_for_write = image_dir.clone();
+                let (filename, image_paths_json) = tokio::task::spawn_blocking(
+                    move || -> Result<(String, String), String> {
+                        let timestamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_err(|e| format!("SystemTime error: {}", e))?
+                            .as_millis();
+                        let unique_suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                        let filename = format!("{}_{}.png", timestamp, unique_suffix);
+                        let thumb_filename = format!("{}_{}_thumb.png", timestamp, unique_suffix);
 
-                let image_path = image_dir.join(&filename);
-                let thumb_path = image_dir.join(&thumb_filename);
+                        let image_path = image_dir_for_write.join(&filename);
+                        let thumb_path = image_dir_for_write.join(&thumb_filename);
 
-                // Save original image
-                std::fs::write(&image_path, &data)?;
-                println!("Image saved to: {:?}", image_path);
+                        std::fs::write(&image_path, &data_for_write)
+                            .map_err(|e| format!("Failed to save image: {}", e))?;
+                        println!("Image saved to: {:?}", image_path);
 
-                // Generate and save thumbnail
-                if let Ok(img) = image::load_from_memory(&data) {
-                    let thumbnail = crate::core::thumbnail::generate_thumbnail(&img, 300);
-                    thumbnail.save(&thumb_path)?;
-                    println!("Thumbnail saved to: {:?}", thumb_path);
-                } else {
-                    // If thumbnail generation fails, copy original
-                    std::fs::copy(&image_path, &thumb_path)?;
-                }
+                        if let Some(img) = decoded_opt {
+                            let thumbnail = crate::core::thumbnail::generate_thumbnail(&img, 300);
+                            if let Err(e) = thumbnail.save(&thumb_path) {
+                                let _ = std::fs::copy(&image_path, &thumb_path).map_err(|ce| {
+                                    let _ = std::fs::remove_file(&image_path);
+                                    format!("Failed to save thumbnail ({}): {}", e, ce)
+                                })?;
+                            }
+                        } else if let Err(e) = std::fs::copy(&image_path, &thumb_path) {
+                            let _ = std::fs::remove_file(&image_path);
+                            return Err(format!("Failed to copy fallback thumbnail: {}", e));
+                        }
 
-                // Create clipboard item with both paths
-                let image_paths_json = serde_json::json!({
-                    "original": image_path.to_string_lossy().to_string(),
-                    "thumbnail": thumb_path.to_string_lossy().to_string()
-                })
-                .to_string();
+                        let image_paths_json = serde_json::json!({
+                            "original": image_path.to_string_lossy().to_string(),
+                            "thumbnail": thumb_path.to_string_lossy().to_string()
+                        })
+                        .to_string();
+                        Ok((filename, image_paths_json))
+                    },
+                )
+                .await
+                .map_err(|e| format!("Image write task failed: {}", e))??;
 
                 let now = chrono::Utc::now().timestamp();
                 ClipboardItem {
@@ -772,11 +806,21 @@ impl ClipboardManager {
             ClipboardContent::File(paths_str) => {
                 println!("File clipboard content detected");
 
-                if let Some(image_item) = Self::promote_single_image_file_to_item(
-                    paths_str,
-                    &metadata,
-                    &image_dir,
-                )? {
+                let paths_for_promote = paths_str.clone();
+                let metadata_for_promote = metadata.clone();
+                let image_dir_for_promote = image_dir.clone();
+                let promoted_opt = tokio::task::spawn_blocking(move || {
+                    Self::promote_single_image_file_to_item(
+                        &paths_for_promote,
+                        &metadata_for_promote,
+                        &image_dir_for_promote,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("Image file promotion task failed: {}", e))??;
+
+                if let Some(image_item) = promoted_opt {
                     println!("Promoted single image file payload to image item");
                     image_item
                 } else {
@@ -837,6 +881,11 @@ impl ClipboardManager {
         };
 
         if let Some(existing) = existing_opt {
+            // Clean up any newly written image files (e.g. promoted image file or race duplicate)
+            // so dedupe hits never leak orphan PNGs in images/.
+            if item.type_ == "image" {
+                Self::cleanup_image_files(&image_dir, &item.type_, item.image_paths.as_deref());
+            }
             if transition.suppress_rollback_duplicate {
                 println!(
                     "[ClipboardRollback] Suppressed short rollback duplicate for existing item: {}",
@@ -914,7 +963,12 @@ impl ClipboardManager {
             }
 
             println!("Inserting new clipboard item: {}", item.id);
-            repo_lock.insert(&item).await?;
+            if let Err(err) = repo_lock.insert(&item).await {
+                if item.type_ == "image" {
+                    Self::cleanup_image_files(&image_dir, &item.type_, item.image_paths.as_deref());
+                }
+                return Err(err.into());
+            }
             inserted_new_item = true;
 
             // Save raw clipboard formats (HTML, RTF) if present
@@ -1972,7 +2026,7 @@ impl ClipboardManager {
             .await
     }
 
-    /// Search clipboard items with explicit filters.
+    /// Search clipboard items with explicit filters (uncancelled, used by MCP / internal callers).
     pub async fn search_items_with_filters(
         &self,
         query: &str,
@@ -1981,6 +2035,47 @@ impl ClipboardManager {
     ) -> Result<Vec<ClipboardItem>, sqlx::Error> {
         let repo = &self.repository;
         repo.search(query, &filters, limit as i32).await
+    }
+
+    /// UI search with generation-based stale-request cancellation so rapid typing
+    /// never saturates the SQLite pool with obsolete full-scan queries.
+    pub async fn search_items_with_filters_ui(
+        &self,
+        query: &str,
+        filters: crate::core::models::SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<ClipboardItem>, sqlx::Error> {
+        let gen_id = self.ui_search_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let repo = &self.repository;
+        repo.search_with_generation(
+            query,
+            &filters,
+            limit as i32,
+            Some((&self.ui_search_generation, gen_id)),
+        )
+        .await
+    }
+
+    /// Lightweight ID-only UI search (used by CollectionBoard to avoid serializing
+    /// thousands of full item payloads over IPC).
+    pub async fn search_item_ids_ui(
+        &self,
+        query: &str,
+        filters: crate::core::models::SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let gen_id = self
+            .collection_search_generation
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let repo = &self.repository;
+        repo.search_ids(
+            query,
+            &filters,
+            limit as i32,
+            Some((&self.collection_search_generation, gen_id)),
+        )
+        .await
     }
 
     /// Get recent items.
@@ -2181,6 +2276,8 @@ impl ClipboardManager {
         };
 
         let rgba = decoded.to_rgba8();
+        let content_hash =
+            ClipboardItem::calculate_rgba_hash(decoded.width(), decoded.height(), rgba.as_raw());
         let mut normalized_png = Vec::new();
         {
             use image::codecs::png::PngEncoder;
@@ -2199,8 +2296,9 @@ impl ClipboardManager {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis();
-        let filename = format!("{}.png", timestamp);
-        let thumb_filename = format!("{}_thumb.png", timestamp);
+        let unique_suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let filename = format!("{}_{}.png", timestamp, unique_suffix);
+        let thumb_filename = format!("{}_{}_thumb.png", timestamp, unique_suffix);
         let image_path = image_dir.join(&filename);
         let thumb_path = image_dir.join(&thumb_filename);
 
@@ -2212,7 +2310,10 @@ impl ClipboardManager {
                 "Failed to save promoted image thumbnail for '{}': {}. Fallback to source copy.",
                 path_str, error
             );
-            std::fs::copy(&image_path, &thumb_path)?;
+            if let Err(copy_err) = std::fs::copy(&image_path, &thumb_path) {
+                let _ = std::fs::remove_file(&image_path);
+                return Err(copy_err.into());
+            }
         }
 
         let image_paths_json = serde_json::json!({
@@ -2227,7 +2328,7 @@ impl ClipboardManager {
             type_: "image".to_string(),
             content: Some(format!("[Image: {}]", filename)),
             original_content: None,
-            content_hash: ClipboardItem::calculate_image_hash(&normalized_png),
+            content_hash,
             image_paths: Some(image_paths_json),
             ocr_text: None,
             code_language: None,
@@ -2325,6 +2426,12 @@ impl ClipboardManager {
     ) -> Result<Vec<(String, Vec<u8>)>, sqlx::Error> {
         let repo = &self.repository;
         repo.get_raw_formats(item_id).await
+    }
+
+    pub async fn get_all_raw_formats_map(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<(String, Vec<u8>)>>, sqlx::Error> {
+        self.repository.get_all_raw_formats_map().await
     }
 
     /// Insert raw clipboard formats for an item (for import).

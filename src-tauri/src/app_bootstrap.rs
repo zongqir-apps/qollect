@@ -15,7 +15,6 @@ use crate::commands::native_drag_commands::*;
 use crate::commands::ocr_commands::*;
 use crate::commands::prompt_commands::*;
 use crate::commands::share_commands::*;
-use crate::commands::workbench_commands::*;
 use crate::chat_context_capture::{start_chat_context_monitor, ChatContextCaptureState};
 use crate::copy_on_select::{start_copy_on_select_monitor, CopyOnSelectState};
 use crate::core::clipboard_manager::ClipboardManager;
@@ -755,6 +754,12 @@ pub fn run() {
                 }
             });
 
+            // Pre-warm Jieba Chinese tokenizer dictionary off the UI/async threads so the
+            // very first search query never stalls waiting for dictionary initialization.
+            tauri::async_runtime::spawn(async {
+                let _ = tokio::task::spawn_blocking(crate::core::tokenizer::prewarm).await;
+            });
+
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
                 if let Ok(snapshot_early) =
@@ -836,8 +841,8 @@ pub fn run() {
             try_paste_foreground,
             reveal_in_folder,
             save_image_as,
-            export_workbench_text,
             search_items,
+            search_item_ids,
             get_user_tags,
             get_items_by_date_range,
             get_history_group_counts,
@@ -864,7 +869,6 @@ pub fn run() {
             get_health_report,
             open_devtools,
             toggle_devtools,
-            analyze_quick_action,
             open_external_url,
             send_http_request,
             has_lock_password,
@@ -880,8 +884,6 @@ pub fn run() {
             update_share_config,
             get_item_share_data,
             generate_qr,
-            share_via_s3,
-            test_share_s3_connection,
             preview_file,
             open_file_path,
             reveal_file_path,
