@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useTranslation } from 'react-i18next';
 import {
   SquarePen,
+  Lock,
   Minus,
   Square,
   SquareSquare,
@@ -12,21 +14,10 @@ import {
   Minimize2,
 } from 'lucide-react';
 import useAppStore from '../store/useAppStore';
-
-const GLASS_STORAGE_KEY = 'qollect-glass-opacity';
-const GLASS_OPACITY_EVENT = 'qollect:glass-opacity-changed';
-const GLASS_DEFAULT = 1.0;
-const GLASS_MIN = 0.05;
-const GLASS_MAX = 1.0;
-const GLASS_STEP = 0.03;
-
-function applyGlassOpacity(value) {
-  document.documentElement.style.setProperty('--glass-opacity', value);
-}
-
-function clampGlassOpacity(value) {
-  return Math.round(Math.min(Math.max(value, GLASS_MIN), GLASS_MAX) * 100) / 100;
-}
+import { hasActiveModalOverlay, isEditableElement } from '../utils/domHelpers';
+import useGlassOpacityWheel from '../hooks/useGlassOpacityWheel';
+import useIsMounted from './hooks/useIsMounted';
+import GlassIndicator from './shared/GlassIndicator';
 
 function TitleBar({
   isAlwaysOnTop,
@@ -34,47 +25,39 @@ function TitleBar({
   onOpenQuickInput,
   isQuickInputOpen = false,
   isMiniMode,
-  currentViewMode,
   onSelectViewMode,
 }) {
   const { t } = useTranslation();
-  const panelMode = useAppStore(s => s.panelMode);
-  const toggleOrderLocked = useAppStore(s => s.toggleOrderLocked);
+  const hasPassword = useAppStore((s) => s.hasPassword);
+  const toggleOrderLocked = useAppStore((s) => s.toggleOrderLocked);
+  const lockAppState = useAppStore((s) => s.lockAppState);
+  const mountedRef = useIsMounted();
 
-  const [glassOpacity, setGlassOpacity] = useState(() => {
-    const raw = Number.parseFloat(localStorage.getItem(GLASS_STORAGE_KEY) || '');
-    return Number.isFinite(raw) ? clampGlassOpacity(raw) : GLASS_DEFAULT;
-  });
-  const [showIndicator, setShowIndicator] = useState(false);
+  const handleLockApp = useCallback(async () => {
+    try {
+      const locked = await invoke('lock_app');
+      if (locked) {
+        lockAppState();
+      }
+    } catch (error) {
+      console.error('Failed to lock app:', error);
+    }
+  }, [lockAppState]);
+
   const [isMaximized, setIsMaximized] = useState(false);
-  const hideTimerRef = useRef(null);
+  const titlebarRef = useRef(null);
   const titlebarButtonsRef = useRef(null);
   const [statusRightOffset, setStatusRightOffset] = useState(18);
 
-  useEffect(() => {
-    applyGlassOpacity(glassOpacity);
-    localStorage.setItem(GLASS_STORAGE_KEY, String(glassOpacity));
-  }, [glassOpacity]);
-
-  useEffect(() => {
-    const handleGlassSync = (event) => {
-      const nextValue = Number(event?.detail);
-      if (!Number.isFinite(nextValue)) return;
-      const clamped = clampGlassOpacity(nextValue);
-      setGlassOpacity((prev) => (prev === clamped ? prev : clamped));
-    };
-    window.addEventListener(GLASS_OPACITY_EVENT, handleGlassSync);
-    return () => window.removeEventListener(GLASS_OPACITY_EVENT, handleGlassSync);
-  }, []);
+  const { glassOpacity, showIndicator } = useGlassOpacityWheel({
+    targetRef: titlebarRef,
+    enabled: true,
+  });
 
   useEffect(() => {
     const root = document.documentElement;
     root.classList.add('density-compact');
     root.classList.remove('density-cozy');
-  }, []);
-
-  useEffect(() => () => {
-    clearTimeout(hideTimerRef.current);
   }, []);
 
   useEffect(() => {
@@ -106,15 +89,9 @@ function TitleBar({
   }, [isMiniMode]);
 
   useEffect(() => {
-    const isEditableElement = (target) => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tagName = target.tagName;
-      if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') return true;
-      if (target.isContentEditable) return true;
-      return Boolean(target.closest('[contenteditable="true"]'));
-    };
-
     const handleShortcut = (event) => {
+      if (event.isComposing || event.nativeEvent?.isComposing) return;
+      if (hasActiveModalOverlay()) return;
       if (isEditableElement(event.target)) return;
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'l') {
         event.preventDefault();
@@ -145,6 +122,7 @@ function TitleBar({
           setIsMaximized(maximized);
         }
       } catch {
+        // Ignore transient window query errors.
       }
     };
 
@@ -169,33 +147,40 @@ function TitleBar({
     };
   }, []);
 
-  const handleWheel = useCallback((e) => {
-    e.preventDefault();
-    setGlassOpacity(prev => {
-      const delta = e.deltaY > 0 ? -GLASS_STEP : GLASS_STEP;
-      const next = clampGlassOpacity(prev + delta);
-      window.dispatchEvent(new CustomEvent(GLASS_OPACITY_EVENT, { detail: next }));
-      return next;
+  const handleMinimize = useCallback(() => {
+    void getCurrentWindow().minimize().catch((error) => {
+      console.error('Failed to minimize window:', error);
     });
-    setShowIndicator(true);
-    clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = setTimeout(() => setShowIndicator(false), 800);
   }, []);
 
-  const modeBadgeText = (!isMiniMode && panelMode === 'timeline')
-    ? t('titlebar.modeTimeline')
-    : null;
+  const handleToggleMaximize = useCallback(async () => {
+    const appWindow = getCurrentWindow();
+    const nextMaximized = !isMaximized;
+    setIsMaximized(nextMaximized);
+    try {
+      await appWindow.toggleMaximize();
+    } catch (error) {
+      console.error('Failed to toggle maximize:', error);
+      if (mountedRef.current) {
+        setIsMaximized(!nextMaximized);
+      }
+    }
+  }, [isMaximized, mountedRef]);
+
+  const handleClose = useCallback(() => {
+    void getCurrentWindow().close().catch((error) => {
+      console.error('Failed to close window:', error);
+    });
+  }, []);
+
+  const pinTitle = isAlwaysOnTop ? t('titlebar.unpin') : t('titlebar.pin');
+  const maxTitle = isMaximized ? t('titlebar.restore') : t('titlebar.maximize');
 
   return (
-    <div className="titlebar" onWheel={handleWheel}>
+    <div ref={titlebarRef} className="titlebar">
       <div className="titlebar-drag-area" data-tauri-drag-region>
         <div className="titlebar-brand">
           <div className="titlebar-mode-cluster" data-tauri-drag-region="false">
-            {modeBadgeText && (
-              <span className={`titlebar-mode-pill ${isMiniMode ? 'mini' : 'normal'}`}>
-                {modeBadgeText}
-              </span>
-            )}
             {isMiniMode && (
               <button
                 type="button"
@@ -231,73 +216,70 @@ function TitleBar({
         data-tauri-drag-region
         style={{ '--titlebar-status-right': `${statusRightOffset}px` }}
       >
-        {showIndicator && !isMiniMode && (
-          <div className="glass-indicator">
-            <div className="glass-indicator-track">
-              <div
-                className="glass-indicator-fill"
-                style={{ width: `${((glassOpacity - GLASS_MIN) / (GLASS_MAX - GLASS_MIN)) * 100}%` }}
-              />
-            </div>
-            <span className="glass-indicator-value">{Math.round(glassOpacity * 100)}%</span>
-          </div>
-        )}
+        {showIndicator && !isMiniMode && <GlassIndicator opacity={glassOpacity} />}
       </div>
       <div className="titlebar-buttons" data-tauri-drag-region="false" ref={titlebarButtonsRef}>
         <div className="titlebar-btn-group">
           <button
+            type="button"
             onClick={onOpenQuickInput}
             className={`titlebar-btn quick-add-btn ${isQuickInputOpen ? 'active' : ''}`}
             title={t('titlebar.quickAdd')}
+            aria-label={t('titlebar.quickAdd')}
           >
             <SquarePen size={14} />
           </button>
+          {hasPassword && (
+            <button
+              type="button"
+              onClick={handleLockApp}
+              className="titlebar-btn lock-app-btn"
+              title={t('titlebar.lockApp')}
+              aria-label={t('titlebar.lockApp')}
+            >
+              <Lock size={13} />
+            </button>
+          )}
         </div>
         <span className="titlebar-btn-divider" aria-hidden="true" />
 
         <div className="titlebar-btn-group titlebar-btn-group-window">
           <button
+            type="button"
             onClick={onToggleAlwaysOnTop}
             className={`titlebar-btn pin-btn ${isAlwaysOnTop ? 'active' : ''}`}
-            title={isAlwaysOnTop ? t('titlebar.unpin') : t('titlebar.pin')}
+            title={pinTitle}
+            aria-label={pinTitle}
+            aria-pressed={isAlwaysOnTop}
           >
             <Pin size={14} />
           </button>
           <button
-            onClick={async () => {
-              const appWindow = getCurrentWindow();
-              await appWindow.minimize();
-            }}
+            type="button"
+            onClick={handleMinimize}
             className="titlebar-btn minimize-btn"
             title={t('titlebar.minimize')}
+            aria-label={t('titlebar.minimize')}
           >
             <Minus size={14} />
           </button>
           {!isMiniMode && (
             <button
-              onClick={async () => {
-                const appWindow = getCurrentWindow();
-                const nextMaximized = !isMaximized;
-                setIsMaximized(nextMaximized);
-                try {
-                  await appWindow.toggleMaximize();
-                } catch {
-                  setIsMaximized(!nextMaximized);
-                }
-              }}
+              type="button"
+              onClick={handleToggleMaximize}
               className="titlebar-btn maximize-btn"
-              title={isMaximized ? t('titlebar.restore') : t('titlebar.maximize')}
+              title={maxTitle}
+              aria-label={maxTitle}
             >
               {isMaximized ? <SquareSquare size={14} /> : <Square size={14} />}
             </button>
           )}
           <button
-            onClick={async () => {
-              const appWindow = getCurrentWindow();
-              await appWindow.close();
-            }}
+            type="button"
+            onClick={handleClose}
             className="titlebar-btn close-btn"
             title={t('titlebar.close')}
+            aria-label={t('titlebar.close')}
           >
             <X size={14} />
           </button>

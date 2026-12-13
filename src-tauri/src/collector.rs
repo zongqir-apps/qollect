@@ -8,6 +8,12 @@ use std::time::Duration;
 
 const MAX_UPLOAD_AGE_SECS: i64 = 24 * 60 * 60;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectorUploadOutcome {
+    Uploaded,
+    Skipped,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CollectorUploadStatus {
     pub today_uploaded: i64,
@@ -83,59 +89,134 @@ pub fn event_url(config: &CollectorConfig) -> String {
 
 pub fn is_allowed_collector_endpoint(endpoint: &str) -> bool {
     let trimmed = endpoint.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
-    match parsed.scheme() {
-        "https" => parsed.host().is_some(),
-        "http" => match parsed.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            Some(url::Host::Domain(domain)) => {
-                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-                lower == "localhost" || lower.ends_with(".localhost")
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let port = parsed.port_or_known_default();
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if http_client::is_blocked_ipv4(ip) {
+                return false;
             }
-            None => false,
-        },
-        _ => false,
+            if ip.is_loopback() && port.is_some_and(http_client::is_internal_mcp_port) {
+                return false;
+            }
+            match parsed.scheme() {
+                "https" => true,
+                "http" => ip.is_loopback(),
+                _ => false,
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if http_client::is_blocked_ipv6(ip) {
+                return false;
+            }
+            let loopback = http_client::is_loopback_ip(std::net::IpAddr::V6(ip));
+            if loopback && port.is_some_and(http_client::is_internal_mcp_port) {
+                return false;
+            }
+            match parsed.scheme() {
+                "https" => true,
+                "http" => loopback,
+                _ => false,
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if http_client::is_blocked_metadata_domain(domain) {
+                return false;
+            }
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let is_loopback_domain = lower == "localhost" || lower.ends_with(".localhost");
+            if is_loopback_domain && port.is_some_and(http_client::is_internal_mcp_port) {
+                return false;
+            }
+            match parsed.scheme() {
+                "https" => true,
+                "http" => is_loopback_domain,
+                _ => false,
+            }
+        }
+        None => false,
     }
 }
 
 pub async fn test_connection(config: &CollectorConfig) -> Result<(), String> {
     if !is_allowed_collector_endpoint(&config.endpoint) {
-        return Err("远程 Collector 端点必须使用 HTTPS（仅本机 loopback 允许 HTTP）".to_string());
+        return Err("远程 Collector 端点必须使用 HTTPS（仅本机 loopback 允许 HTTP，且禁止元数据/查询参数）".to_string());
     }
     let endpoint = format!("{}/healthz", config.endpoint.trim_end_matches('/'));
-    let response = http_client::client()
-        .get(endpoint)
-        .timeout(Duration::from_secs(8))
+    let client = http_client::build_pinned_client_for_url(
+        &endpoint,
+        Duration::from_secs(8),
+        Duration::from_secs(8),
+        true,
+    )
+    .await?;
+    let mut req = client.get(endpoint).timeout(Duration::from_secs(8));
+    if !config.token.trim().is_empty() {
+        req = req.bearer_auth(config.token.trim());
+    }
+    let response = req
         .send()
         .await
         .map_err(|e| format!("连接失败: {}", e))?;
 
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("访问密码（Token）认证失败（HTTP 401）".to_string());
+    }
     if !response.status().is_success() {
         return Err(format!("服务器返回 HTTP {}", response.status()));
     }
     Ok(())
 }
 
-pub async fn upload_item(config: &CollectorConfig, item: Arc<ClipboardItem>) -> Result<(), String> {
+pub async fn upload_item(
+    config: &CollectorConfig,
+    item: Arc<ClipboardItem>,
+) -> Result<CollectorUploadOutcome, String> {
     if !is_ready(config) || !is_recent(&item, Utc::now().timestamp()) {
-        return Ok(());
+        return Ok(CollectorUploadOutcome::Skipped);
     }
     if !is_allowed_collector_endpoint(&config.endpoint) {
         return Err("远程 Collector 端点必须使用 HTTPS（仅本机 loopback 允许 HTTP）".to_string());
     }
     if item.type_ != "text" && item.type_ != "link" {
-        return Ok(());
+        return Ok(CollectorUploadOutcome::Skipped);
     }
-    let Some(content) = item.content.as_deref() else {
-        return Ok(());
+    let Some(raw_content) = item.content.as_deref() else {
+        return Ok(CollectorUploadOutcome::Skipped);
     };
-    // Never upload detected API keys, JWTs, private keys, or Authorization tokens.
-    if crate::core::content_policy::is_sensitive_credential_candidate(content) {
-        return Ok(());
+    let trimmed_content = raw_content.trim();
+    if trimmed_content.is_empty() {
+        return Ok(CollectorUploadOutcome::Skipped);
     }
+    // Never upload detected API keys, JWTs, private keys, or Authorization tokens.
+    if crate::core::content_policy::is_sensitive_credential_candidate(trimmed_content) {
+        return Ok(CollectorUploadOutcome::Skipped);
+    }
+
+    // Pre-truncate safely well below Go Collector's 256 KB request body limit (server stores <= 2000 chars)
+    // so multi-megabyte pastes never fail with permanent HTTP 400 and trip the CircuitBreaker.
+    const MAX_COLLECTOR_UPLOAD_BYTES: usize = 32 * 1024;
+    let content: &str = if trimmed_content.len() <= MAX_COLLECTOR_UPLOAD_BYTES {
+        trimmed_content
+    } else {
+        let mut end = MAX_COLLECTOR_UPLOAD_BYTES;
+        while end > 0 && !trimmed_content.is_char_boundary(end) {
+            end -= 1;
+        }
+        &trimmed_content[..end]
+    };
 
     let source_app = item
         .get_metadata()
@@ -152,8 +233,16 @@ pub async fn upload_item(config: &CollectorConfig, item: Arc<ClipboardItem>) -> 
         source_app,
     };
 
-    let response = http_client::client()
-        .post(event_url(config))
+    let url = event_url(config);
+    let client = http_client::build_pinned_client_for_url(
+        &url,
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        true,
+    )
+    .await?;
+    let response = client
+        .post(url)
         .bearer_auth(&config.token)
         .json(&event)
         .timeout(Duration::from_secs(10))
@@ -161,10 +250,11 @@ pub async fn upload_item(config: &CollectorConfig, item: Arc<ClipboardItem>) -> 
         .await
         .map_err(|e| format!("上传失败: {}", e))?;
 
-    if !response.status().is_success() {
-        return Err(format!("服务器返回 HTTP {}", response.status()));
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("服务器返回 HTTP {}", status));
     }
-    Ok(())
+    Ok(CollectorUploadOutcome::Uploaded)
 }
 
 #[cfg(test)]
@@ -227,5 +317,9 @@ mod tests {
         assert!(!is_allowed_collector_endpoint("http://collector.example.com"));
         assert!(!is_allowed_collector_endpoint("http://192.168.1.10:18080"));
         assert!(!is_allowed_collector_endpoint("ftp://collector.example.com"));
+        assert!(!is_allowed_collector_endpoint("https://0.0.0.0:18080"));
+        assert!(!is_allowed_collector_endpoint("https://[::]:18080"));
+        assert!(!is_allowed_collector_endpoint("https://[::ffff:0.0.0.0]:18080"));
+        assert!(!is_allowed_collector_endpoint("https://[fd00:ec2::254]"));
     }
 }

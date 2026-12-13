@@ -1,5 +1,6 @@
 import { memo, useMemo } from 'react';
 import { createPortal } from 'react-dom';
+import { getOverlayPortalTarget } from '../../utils/domHelpers';
 import { useTranslation } from 'react-i18next';
 import {
   CheckSquare,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { resolveMatchingTransforms } from '../../utils/transforms/index.js';
+import { detectClientPlatform } from '../../store/modules/platformSupport';
 
 const MENU_WIDTH = 220;
 const VIEWPORT_PADDING = 8;
@@ -47,14 +49,7 @@ function estimateMenuHeight(entries) {
 }
 
 function getModifierKeyLabel() {
-  if (typeof navigator === 'undefined') return 'Ctrl';
-  const platform = (
-    navigator.userAgentData?.platform
-    || navigator.platform
-    || navigator.userAgent
-    || ''
-  ).toLowerCase();
-  return platform.includes('mac') ? '⌘' : 'Ctrl';
+  return detectClientPlatform() === 'macos' ? '⌘' : 'Ctrl';
 }
 
 function HistoryContextMenu({
@@ -73,15 +68,20 @@ function HistoryContextMenu({
   const confirmDeleteFor = state?.confirmDeleteFor || null;
   const modifierKey = getModifierKeyLabel();
 
+  const itemContent = item?.content;
+  const itemType = item?.type_;
+  const itemCodeLanguage = item?.code_language;
+  const currentLanguage = i18n?.language;
+
   const activeTransforms = useMemo(() => {
-    if (!item?.content || isMulti || (item.type_ !== 'text' && item.type_ !== 'code' && !item.code_language)) {
+    if (!itemContent || isMulti || (itemType !== 'text' && itemType !== 'code' && itemType !== 'link' && !itemCodeLanguage)) {
       return [];
     }
-    return resolveMatchingTransforms(item.content, {
-      language: i18n?.language,
-      code_language: item.code_language,
+    return resolveMatchingTransforms(itemContent, {
+      language: currentLanguage,
+      code_language: itemCodeLanguage,
     });
-  }, [item?.content, item?.type_, item?.code_language, isMulti, i18n?.language]);
+  }, [itemContent, itemType, itemCodeLanguage, isMulti, currentLanguage]);
 
   const entries = useMemo(() => {
     if (!item) return [];
@@ -176,7 +176,11 @@ function HistoryContextMenu({
 
     const viewportWidth = window.innerWidth || 0;
     const viewportHeight = window.innerHeight || 0;
-    const estimatedHeight = estimateMenuHeight(entries) + (isMulti ? 30 : 0);
+    const hasHeader = isMulti || state?.scope === 'collection';
+    const estimatedHeight = Math.min(
+      estimateMenuHeight(entries) + (hasHeader ? 30 : 0),
+      Math.max(120, viewportHeight - VIEWPORT_PADDING * 2),
+    );
     const rawX = Number(state?.x || 0);
     const rawY = Number(state?.y || 0);
 
@@ -190,9 +194,10 @@ function HistoryContextMenu({
     );
 
     return { left, top };
-  }, [entries, isMulti, item, state?.x, state?.y]);
+  }, [entries, isMulti, item, state?.scope, state?.x, state?.y]);
 
-  if (!item || typeof document === 'undefined') return null;
+  const portalTarget = getOverlayPortalTarget();
+  if (!item || !portalTarget) return null;
 
   return createPortal(
     <div
@@ -239,7 +244,7 @@ function HistoryContextMenu({
         );
       })}
     </div>,
-    document.body,
+    portalTarget,
   );
 }
 

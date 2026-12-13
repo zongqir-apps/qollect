@@ -1,20 +1,13 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import useAppStore from '../store/useAppStore';
-import useEscapeDismiss from './hooks/useEscapeDismiss';
+import useModalLayer from './hooks/useModalLayer';
+import { detectClientPlatform } from '../store/modules/platformSupport';
+import './ShortcutHelpOverlay.css';
 
 function getPlatformModifiers() {
-  if (typeof navigator === 'undefined') {
-    return { primary: 'Ctrl', secondary: 'Alt' };
-  }
-  const raw = (
-    navigator.userAgentData?.platform
-    || navigator.platform
-    || navigator.userAgent
-    || ''
-  ).toLowerCase();
-  const isMac = raw.includes('mac');
+  const isMac = detectClientPlatform() === 'macos';
   return {
     primary: isMac ? 'Cmd' : 'Ctrl',
     secondary: isMac ? 'Option' : 'Alt',
@@ -24,7 +17,7 @@ function getPlatformModifiers() {
 function renderCombo(combo) {
   const chunks = String(combo || '')
     .split('+')
-    .map(part => part.trim())
+    .map((part) => part.trim())
     .filter(Boolean);
   if (chunks.length <= 1) return <kbd className="shortcut-help-kbd">{combo}</kbd>;
   return (
@@ -41,19 +34,18 @@ function renderCombo(combo) {
 
 function ShortcutHelpOverlay({ isOpen, onClose }) {
   const { t } = useTranslation();
-  const isMiniMode = useAppStore(s => s.isMiniMode);
-  const panelMode = useAppStore(s => s.panelMode);
-  const selectedCount = useAppStore(s => s.selectedItemIds.length);
-  const historyTagShortcutEnabled = useAppStore(s => s.historyTagShortcutEnabled);
-  const workbenchPanelEnabled = useAppStore(s => s.workbenchPanelEnabled);
+  const dialogRef = useRef(null);
+  const isMiniMode = useAppStore((s) => s.isMiniMode);
+  const panelMode = useAppStore((s) => s.panelMode);
+  const selectedCount = useAppStore((s) => s.selectedItemIds.length);
+  const historyTagShortcutEnabled = useAppStore((s) => s.historyTagShortcutEnabled);
 
   const modifiers = useMemo(() => getPlatformModifiers(), []);
   const contextLabel = useMemo(() => {
     if (isMiniMode) return t('shortcutHelp.context.mini');
-    if (panelMode === 'timeline') return t('shortcutHelp.context.timeline');
     if (panelMode === 'preview') return t('shortcutHelp.context.preview');
     if (panelMode === 'compare') return t('shortcutHelp.context.compare');
-    return t('shortcutHelp.context.workbench');
+    return t('shortcutHelp.sections.history');
   }, [isMiniMode, panelMode, t]);
 
   const sections = useMemo(() => {
@@ -109,42 +101,34 @@ function ShortcutHelpOverlay({ isOpen, onClose }) {
       });
     }
 
-    if (!isMiniMode && workbenchPanelEnabled) {
-      result.push({
-        id: 'workbench',
-        title: t('shortcutHelp.sections.workbench'),
-        items: [
-          {
-            id: 'select-all-workbench',
-            combo: `${modifiers.primary}+A`,
-            label: t('shortcutHelp.items.selectAllWorkbench'),
-          },
-        ],
-      });
-    }
-
     return result;
   }, [
-    workbenchPanelEnabled,
     historyTagShortcutEnabled,
-    isMiniMode,
     modifiers.primary,
     modifiers.secondary,
     selectedCount,
     t,
   ]);
 
-  useEscapeDismiss(isOpen, () => onClose?.());
+  useModalLayer({
+    isOpen,
+    containerRef: dialogRef,
+    onDismiss: () => onClose?.(),
+    autoFocus: true,
+    priority: 15,
+  });
 
   if (!isOpen) return null;
 
   return (
-    <div className="shortcut-help-overlay" onClick={() => onClose?.()}>
+    <div className="shortcut-help-overlay" data-modal-overlay="true" onClick={() => onClose?.()}>
       <div
+        ref={dialogRef}
         className="shortcut-help-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="shortcut-help-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="shortcut-help-header">

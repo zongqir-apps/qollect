@@ -4,7 +4,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 fn normalize_unique_paths(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -144,7 +144,7 @@ pub async fn add_clipboard_item_manual(
                         .decode(&content_b64)
                         .map_err(|e| format!("Base64 解码失败: {}", e))?;
 
-                    let img = image::load_from_memory(&image_data)
+                    let img = crate::core::thumbnail::decode_image_bounded_default(&image_data)
                         .map_err(|e| format!("无效的图片数据: {}", e))?;
                     let rgba = img.to_rgba8();
                     let image_hash =
@@ -164,7 +164,7 @@ pub async fn add_clipboard_item_manual(
                     let image_path = image_dir.join(&filename);
                     let thumb_path = image_dir.join(&thumb_filename);
 
-                    std::fs::write(&image_path, &image_data)
+                    img.save_with_format(&image_path, image::ImageFormat::Png)
                         .map_err(|e| format!("保存图片失败: {}", e))?;
 
                     let thumbnail = crate::core::thumbnail::generate_thumbnail(&img, 300);
@@ -197,7 +197,8 @@ pub async fn add_clipboard_item_manual(
         }
     };
 
-    if auto_favorite.unwrap_or(false) {
+    let want_favorite = auto_favorite.unwrap_or(false);
+    if want_favorite {
         item.is_favorite = true;
     }
 
@@ -208,6 +209,10 @@ pub async fn add_clipboard_item_manual(
                 if effective_id != item.id && item.type_ == "image" {
                     cleanup_written_image_json(item.image_paths.as_deref());
                 }
+                if want_favorite {
+                    let _ = manager.set_favorite(&effective_id, true).await;
+                }
+                let _ = app.emit("clipboard-changed", ());
                 return Ok(effective_id);
             }
             Err(e) => {
@@ -225,6 +230,10 @@ pub async fn add_clipboard_item_manual(
         }
         return Err(format!("保存失败: {}", e));
     }
+    if want_favorite {
+        let _ = manager.set_favorite(&item.id, true).await;
+    }
+    let _ = app.emit("clipboard-changed", ());
 
     Ok(item.id)
 }
@@ -248,6 +257,7 @@ pub async fn add_image_file(
     manager: State<'_, Arc<ClipboardManager>>,
     file_path: String,
     dedupe_by_hash: Option<bool>,
+    auto_favorite: Option<bool>,
 ) -> Result<String, String> {
     if crate::core::safe_open::is_unc_or_network_path(&file_path) {
         return Err("不允许直接导入远程 UNC 路径图片".to_string());
@@ -282,8 +292,12 @@ pub async fn add_image_file(
         }
         let image_data = std::fs::read(&canonical)
             .map_err(|e| format!("读取图片文件失败: {}", e))?;
-        let img = image::load_from_memory(&image_data)
+        let img = crate::core::thumbnail::decode_image_bounded_default(&image_data)
             .map_err(|e| format!("文件不是有效的图片格式: {}", e))?;
+
+        let rgba = img.to_rgba8();
+        let image_hash =
+            ClipboardItem::calculate_rgba_hash(img.width(), img.height(), rgba.as_raw());
 
         std::fs::create_dir_all(&image_dir_for_write)
             .map_err(|e| format!("创建图片目录失败: {}", e))?;
@@ -299,10 +313,10 @@ pub async fn add_image_file(
         let image_path = image_dir_for_write.join(&filename);
         let thumb_path = image_dir_for_write.join(&thumb_filename);
 
-        std::fs::write(&image_path, &image_data)
+        img.save_with_format(&image_path, image::ImageFormat::Png)
             .map_err(|e| format!("保存图片失败: {}", e))?;
 
-        let thumbnail = img.thumbnail(300, 300);
+        let thumbnail = crate::core::thumbnail::generate_thumbnail(&img, 300);
         if let Err(e) = thumbnail.save(&thumb_path) {
             let _ = std::fs::remove_file(&image_path);
             return Err(format!("保存缩略图失败: {}", e));
@@ -313,7 +327,6 @@ pub async fn add_image_file(
             "thumbnail": thumb_path.to_string_lossy().to_string(),
         })
         .to_string();
-        let image_hash = ClipboardItem::calculate_image_hash(&image_data);
         Ok((filename, image_paths_json, image_hash))
     })
     .await
@@ -323,6 +336,10 @@ pub async fn add_image_file(
     item.type_ = "image".to_string();
     item.image_paths = Some(image_paths_json);
     item.content_hash = image_hash;
+    let want_favorite = auto_favorite.unwrap_or(false);
+    if want_favorite {
+        item.is_favorite = true;
+    }
 
     if dedupe_by_hash.unwrap_or(false) {
         match manager.insert_item_dedup_touch(&item).await {
@@ -330,6 +347,10 @@ pub async fn add_image_file(
                 if effective_id != item.id {
                     cleanup_written_image_json(item.image_paths.as_deref());
                 }
+                if want_favorite {
+                    let _ = manager.set_favorite(&effective_id, true).await;
+                }
+                let _ = app.emit("clipboard-changed", ());
                 return Ok(effective_id);
             }
             Err(e) => {
@@ -343,6 +364,10 @@ pub async fn add_image_file(
         cleanup_written_image_json(item.image_paths.as_deref());
         return Err(format!("保存失败: {}", e));
     }
+    if want_favorite {
+        let _ = manager.set_favorite(&item.id, true).await;
+    }
+    let _ = app.emit("clipboard-changed", ());
 
     Ok(item.id)
 }

@@ -1,5 +1,5 @@
 use crate::core::clipboard_manager::ClipboardManager;
-use crate::core::models::{ClipboardItem, SearchFilters, Workbench};
+use crate::core::models::{ClipboardItem, SearchFilters};
 #[cfg(target_os = "windows")]
 use crate::window_lifecycle::{hide_main_window, MAIN_WINDOW_LABEL};
 use serde::Serialize;
@@ -9,12 +9,28 @@ use std::sync::Arc;
 use tauri::Manager;
 use tauri::State;
 
+const MAX_RECENT_ITEMS_LIMIT: i32 = 5_000;
+const MAX_SEARCH_ITEMS_LIMIT: i32 = 5_000;
+const MAX_SEARCH_ITEM_IDS_LIMIT: i32 = 10_000;
+const MAX_USER_TAGS_LIMIT: i32 = 1_000;
+
+fn clamp_i32_limit(value: i32, max_limit: i32) -> i32 {
+    value.clamp(1, max_limit)
+}
+
+fn clamp_usize_limit(value: Option<i32>, default_limit: i32, max_limit: i32) -> usize {
+    value.unwrap_or(default_limit).clamp(1, max_limit) as usize
+}
+
 #[tauri::command]
 pub async fn get_recent_items(
     manager: State<'_, Arc<ClipboardManager>>,
     limit: i32,
 ) -> Result<Vec<ClipboardItem>, String> {
-    manager.get_recent(limit).await.map_err(|e| e.to_string())
+    manager
+        .get_recent(clamp_i32_limit(limit, MAX_RECENT_ITEMS_LIMIT))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -23,7 +39,7 @@ pub async fn get_recent_items_light(
     limit: i32,
 ) -> Result<Vec<ClipboardItem>, String> {
     manager
-        .get_recent_light(limit)
+        .get_recent_light(clamp_i32_limit(limit, MAX_RECENT_ITEMS_LIMIT))
         .await
         .map_err(|e| e.to_string())
 }
@@ -35,64 +51,9 @@ pub async fn get_more_items(
     offset: i32,
 ) -> Result<Vec<ClipboardItem>, String> {
     manager
-        .get_recent_paged(limit, offset)
+        .get_recent_paged(clamp_i32_limit(limit, MAX_RECENT_ITEMS_LIMIT), offset.max(0))
         .await
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn get_workbench_pinned_items(
-    manager: State<'_, Arc<ClipboardManager>>,
-    workbench_id: Option<String>,
-) -> Result<Vec<ClipboardItem>, String> {
-    manager
-        .get_workbench_pinned_items(workbench_id.as_deref())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn reorder_workbench_pinned_items(
-    manager: State<'_, Arc<ClipboardManager>>,
-    workbench_id: Option<String>,
-    ordered_ids: Vec<String>,
-) -> Result<(), String> {
-    manager
-        .reorder_workbench_pinned_items(workbench_id.as_deref(), &ordered_ids)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn get_workbenches(
-    manager: State<'_, Arc<ClipboardManager>>,
-) -> Result<Vec<Workbench>, String> {
-    manager.get_workbenches().await
-}
-
-#[tauri::command]
-pub async fn create_workbench(
-    manager: State<'_, Arc<ClipboardManager>>,
-    name: String,
-) -> Result<Workbench, String> {
-    manager.create_workbench(&name).await
-}
-
-#[tauri::command]
-pub async fn rename_workbench(
-    manager: State<'_, Arc<ClipboardManager>>,
-    id: String,
-    name: String,
-) -> Result<(), String> {
-    manager.rename_workbench(&id, &name).await
-}
-
-#[tauri::command]
-pub async fn delete_workbench(
-    manager: State<'_, Arc<ClipboardManager>>,
-    id: String,
-) -> Result<String, String> {
-    manager.delete_workbench(&id).await
 }
 
 #[tauri::command]
@@ -180,32 +141,6 @@ pub async fn delete_item(
 }
 
 #[tauri::command]
-pub async fn toggle_pin_item(
-    manager: State<'_, Arc<ClipboardManager>>,
-    id: String,
-    max_pinned: Option<usize>,
-    workbench_id: Option<String>,
-) -> Result<bool, String> {
-    manager
-        .toggle_pin(&id, max_pinned.unwrap_or(10), workbench_id.as_deref())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn pin_item(
-    manager: State<'_, Arc<ClipboardManager>>,
-    id: String,
-    max_pinned: Option<usize>,
-    workbench_id: Option<String>,
-) -> Result<bool, String> {
-    manager
-        .pin_item(&id, max_pinned.unwrap_or(10), workbench_id.as_deref())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub async fn toggle_favorite_item(
     manager: State<'_, Arc<ClipboardManager>>,
     id: String,
@@ -227,7 +162,7 @@ pub async fn search_items(
         .search_items_with_filters_ui(
             &query,
             filters.unwrap_or_default(),
-            limit.unwrap_or(200) as usize,
+            clamp_usize_limit(limit, 200, MAX_SEARCH_ITEMS_LIMIT),
         )
         .await
         .map_err(|e| e.to_string())
@@ -244,7 +179,7 @@ pub async fn search_item_ids(
         .search_item_ids_ui(
             &query,
             filters.unwrap_or_default(),
-            limit.unwrap_or(1000) as usize,
+            clamp_usize_limit(limit, 1000, MAX_SEARCH_ITEM_IDS_LIMIT),
         )
         .await
         .map_err(|e| e.to_string())
@@ -261,7 +196,7 @@ pub async fn get_user_tags(
     manager
         .get_user_tags(
             query.as_deref(),
-            limit.unwrap_or(80),
+            clamp_i32_limit(limit.unwrap_or(80), MAX_USER_TAGS_LIMIT),
             only_favorite.unwrap_or(false),
             only_pinned.unwrap_or(false),
         )
@@ -285,8 +220,17 @@ pub async fn open_item(
             let raw = item
                 .content
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Link content is empty".to_string())?;
-            crate::core::safe_open::open_http_url(raw)?;
+            let normalized = if raw.contains("://") {
+                raw.to_string()
+            } else {
+                format!("https://{}", raw)
+            };
+            tokio::task::spawn_blocking(move || crate::core::safe_open::open_http_url(&normalized))
+                .await
+                .map_err(|e| format!("Open link task failed: {}", e))??;
         }
         "file" => {
             let target = first_file_target(
@@ -294,7 +238,11 @@ pub async fn open_item(
                     .as_deref()
                     .ok_or_else(|| "File path is empty".to_string())?,
             )?;
-            crate::core::safe_open::open_local_file_safely(&target)?;
+            tokio::task::spawn_blocking(move || {
+                crate::core::safe_open::open_local_file_safely(&target)
+            })
+            .await
+            .map_err(|e| format!("Open file task failed: {}", e))??;
         }
         _ => return Err("Only link and file types can be opened".to_string()),
     };
@@ -304,7 +252,9 @@ pub async fn open_item(
 
 #[tauri::command]
 pub async fn open_url(url: String) -> Result<(), String> {
-    crate::core::safe_open::open_http_url(&url)
+    tokio::task::spawn_blocking(move || crate::core::safe_open::open_http_url(&url))
+        .await
+        .map_err(|e| format!("Open URL task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -489,10 +439,10 @@ pub async fn try_paste_foreground(app: tauri::AppHandle) -> Result<bool, String>
         let settle_ms = if focus_ready { 45 } else { 60 };
         tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
 
-        tokio::task::spawn_blocking(send_ctrl_v_input)
+        let paste_result = tokio::task::spawn_blocking(send_ctrl_v_input)
             .await
-            .map_err(|e| format!("Paste simulation task failed: {}", e))?
-            .map_err(|e| format!("Failed to simulate paste: {}", e))?;
+            .map_err(|e| format!("Paste simulation task failed: {}", e))
+            .and_then(|res| res.map_err(|e| format!("Failed to simulate paste: {}", e)));
 
         if should_restore_pinned_window {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -505,6 +455,7 @@ pub async fn try_paste_foreground(app: tauri::AppHandle) -> Result<bool, String>
                 let _ = main_window.set_always_on_top(true);
             }
         }
+        paste_result?;
         return Ok(true);
     }
 
@@ -612,10 +563,12 @@ fn image_source_path(item: &ClipboardItem) -> Result<String, String> {
 fn send_ctrl_v_input() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU,
-        VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+        GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyExW, SendInput, INPUT, INPUT_0,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+        VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     const VK_V_KEY: u16 = 0x56;
     const FALLBACK_SCAN_LCTRL: u16 = 0x1D;
@@ -630,12 +583,15 @@ fn send_ctrl_v_input() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vk: u16,
         scan: u16,
         key_up: bool,
+        extended: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let flags = if key_up {
-            KEYEVENTF_KEYUP
-        } else {
-            Default::default()
-        };
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
 
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -657,15 +613,17 @@ fn send_ctrl_v_input() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
 
-    struct LeftCtrlGuard {
+    struct KeyReleaseGuard {
+        vk: u16,
         scan: u16,
+        extended: bool,
         active: bool,
     }
 
-    impl Drop for LeftCtrlGuard {
+    impl Drop for KeyReleaseGuard {
         fn drop(&mut self) {
             if self.active {
-                let _ = send_key_event(VK_LCONTROL.0, self.scan, true);
+                let _ = send_key_event(self.vk, self.scan, true, self.extended);
                 self.active = false;
             }
         }
@@ -681,18 +639,39 @@ fn send_ctrl_v_input() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Release any lingering physical non-Ctrl modifiers to avoid distorting Ctrl+V.
-        for modifier in [
-            VK_MENU, VK_LMENU, VK_RMENU, VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+        // Release any lingering physical non-Left-Ctrl modifiers (including Right Ctrl / AltGr)
+        // with proper KEYEVENTF_EXTENDEDKEY flags to avoid distorting Ctrl+V.
+        for (modifier, is_extended) in [
+            (VK_MENU, false),
+            (VK_LMENU, false),
+            (VK_RMENU, true),
+            (VK_RCONTROL, true),
+            (VK_SHIFT, false),
+            (VK_LSHIFT, false),
+            (VK_RSHIFT, false),
+            (VK_LWIN, true),
+            (VK_RWIN, true),
         ] {
             if (GetAsyncKeyState(modifier.0 as i32) as u16 & 0x8000) != 0 {
-                let _ = send_key_event(modifier.0, 0, true);
+                let _ = send_key_event(modifier.0, 0, true, is_extended);
             }
         }
     }
 
+    // Resolve the target foreground thread's active keyboard layout (HKL) so scancodes match
+    // non-QWERTY layouts (e.g. Dvorak/Colemak/AZERTY) in the destination window.
+    let target_hkl = unsafe {
+        let fg = GetForegroundWindow();
+        let target_tid = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        GetKeyboardLayout(target_tid)
+    };
+
     let scan_ctrl = unsafe {
-        let mapped = MapVirtualKeyW(VK_LCONTROL.0 as u32, MAPVK_VK_TO_VSC) as u16;
+        let mapped = MapVirtualKeyExW(VK_LCONTROL.0 as u32, MAPVK_VK_TO_VSC, target_hkl) as u16;
         if mapped != 0 {
             mapped
         } else {
@@ -700,7 +679,7 @@ fn send_ctrl_v_input() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
     let scan_v = unsafe {
-        let mapped = MapVirtualKeyW(VK_V_KEY as u32, MAPVK_VK_TO_VSC) as u16;
+        let mapped = MapVirtualKeyExW(VK_V_KEY as u32, MAPVK_VK_TO_VSC, target_hkl) as u16;
         if mapped != 0 {
             mapped
         } else {
@@ -709,17 +688,30 @@ fn send_ctrl_v_input() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     // 1. Press concrete Left Ctrl down and allow target window & IME to register modifier state.
-    send_key_event(VK_LCONTROL.0, scan_ctrl, false)?;
-    let ctrl_guard = LeftCtrlGuard {
+    send_key_event(VK_LCONTROL.0, scan_ctrl, false, false)?;
+    let ctrl_guard = KeyReleaseGuard {
+        vk: VK_LCONTROL.0,
         scan: scan_ctrl,
+        extended: false,
         active: true,
     };
     std::thread::sleep(Duration::from_millis(20));
 
-    // 2. Press V down -> brief hold -> release V up.
-    send_key_event(VK_V_KEY, scan_v, false)?;
+    // 2. Press V down (guarded so early error/panic still releases V) -> brief hold -> release V up.
+    send_key_event(VK_V_KEY, scan_v, false, false)?;
+    let mut v_guard = KeyReleaseGuard {
+        vk: VK_V_KEY,
+        scan: scan_v,
+        extended: false,
+        active: true,
+    };
     std::thread::sleep(Duration::from_millis(15));
-    send_key_event(VK_V_KEY, scan_v, true)?;
+    let v_up_res = send_key_event(VK_V_KEY, scan_v, true, false);
+    if v_up_res.is_ok() {
+        v_guard.active = false;
+    }
+    drop(v_guard);
+    v_up_res?;
 
     // 3. Trailing hold before releasing Left Ctrl so async apps/IME never read Ctrl=up on V.
     std::thread::sleep(Duration::from_millis(30));
@@ -739,28 +731,44 @@ pub async fn reveal_in_folder(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Item not found".to_string())?;
 
-    let canonical = match item.type_.as_str() {
-        "file" => {
-            let target_path = first_file_target(
-                item.content
-                    .as_deref()
-                    .ok_or_else(|| "File path is empty".to_string())?,
-            )?;
-            crate::core::safe_open::canonicalize_non_unc_path(&target_path)?
-        }
-        "image" => {
-            let target_path = image_source_path(&item)?;
-            let canonical = crate::core::safe_open::canonicalize_non_unc_path(&target_path)?;
-            if !crate::core::safe_open::is_path_within_dir(&canonical, manager.image_dir()) {
-                return Err("Image path outside managed image directory".to_string());
-            }
-            canonical
-        }
+    enum RevealTarget {
+        File(String),
+        Image {
+            path: String,
+            image_dir: std::path::PathBuf,
+        },
+    }
+
+    let target = match item.type_.as_str() {
+        "file" => RevealTarget::File(first_file_target(
+            item.content
+                .as_deref()
+                .ok_or_else(|| "File path is empty".to_string())?,
+        )?),
+        "image" => RevealTarget::Image {
+            path: image_source_path(&item)?,
+            image_dir: manager.image_dir().to_path_buf(),
+        },
         _ => return Err("Only file and image types can be revealed".to_string()),
     };
 
-    reveal_path_in_explorer(&canonical)?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let canonical = match target {
+            RevealTarget::File(target_path) => {
+                crate::core::safe_open::canonicalize_non_unc_path(&target_path)?
+            }
+            RevealTarget::Image { path, image_dir } => {
+                let canonical = crate::core::safe_open::canonicalize_non_unc_path(&path)?;
+                if !crate::core::safe_open::is_path_within_dir(&canonical, &image_dir) {
+                    return Err("Image path outside managed image directory".to_string());
+                }
+                canonical
+            }
+        };
+        reveal_path_in_explorer(&canonical)
+    })
+    .await
+    .map_err(|e| format!("Reveal task failed: {}", e))?
 }
 
 fn reveal_path_in_explorer(path: &Path) -> Result<(), String> {
@@ -896,7 +904,12 @@ pub async fn preview_file(
                 for entry in entries.flatten().take(500) {
                     if let Ok(meta) = entry.metadata() {
                         let name = entry.file_name().to_string_lossy().to_string();
-                        let path_str = entry.path().to_string_lossy().to_string();
+                        let raw_entry_path = entry.path().to_string_lossy().to_string();
+                        let path_str = raw_entry_path
+                            .strip_prefix(r"\\?\")
+                            .filter(|s| !s.starts_with("UNC\\"))
+                            .unwrap_or(&raw_entry_path)
+                            .to_string();
                         let is_dir = meta.is_dir();
                         let size = meta.len();
                         let extension = entry
@@ -937,12 +950,15 @@ pub async fn preview_file(
                             match file.take((TEXT_PREVIEW_BYTES + 1) as u64).read_to_end(&mut buf) {
                                 Ok(_) => {
                                     let truncated = buf.len() > TEXT_PREVIEW_BYTES;
-                                    let slice = if truncated {
-                                        &buf[..TEXT_PREVIEW_BYTES]
+                                    let safe_len = if truncated {
+                                        utf8_safe_prefix_len(&buf, TEXT_PREVIEW_BYTES)
                                     } else {
-                                        &buf[..]
+                                        buf.len()
                                     };
-                                    (Some(String::from_utf8_lossy(slice).to_string()), truncated)
+                                    (
+                                        Some(String::from_utf8_lossy(&buf[..safe_len]).to_string()),
+                                        truncated,
+                                    )
                                 }
                                 Err(_) => (None, false),
                             }
@@ -984,57 +1000,78 @@ pub async fn preview_file(
     Ok(data)
 }
 
+fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
+    if buf.len() <= max_len {
+        return buf.len();
+    }
+    let mut end = max_len;
+    let min_end = max_len.saturating_sub(3);
+    while end > min_end && (buf[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    if (buf[end] & 0b1100_0000) == 0b1000_0000 {
+        max_len
+    } else {
+        end
+    }
+}
+
 #[tauri::command]
 pub async fn open_file_path(path: String) -> Result<(), String> {
-    crate::core::safe_open::open_local_file_safely(&path)
+    tokio::task::spawn_blocking(move || crate::core::safe_open::open_local_file_safely(&path))
+        .await
+        .map_err(|e| format!("Open file task failed: {}", e))?
 }
 
 #[tauri::command]
 pub async fn reveal_file_path(path: String) -> Result<(), String> {
-    let canonical = crate::core::safe_open::canonicalize_non_unc_path(&path)?;
-    reveal_path_in_explorer(&canonical)
+    tokio::task::spawn_blocking(move || {
+        let canonical = crate::core::safe_open::canonicalize_non_unc_path(&path)?;
+        reveal_path_in_explorer(&canonical)
+    })
+    .await
+    .map_err(|e| format!("Reveal file task failed: {}", e))?
 }
 
-#[tauri::command]
-pub async fn get_items_by_date_range(
-    manager: State<'_, Arc<ClipboardManager>>,
-    start_timestamp: i64,
-    end_timestamp: i64,
-) -> Result<Vec<ClipboardItem>, String> {
-    manager
-        .get_items_by_date_range(start_timestamp, end_timestamp)
-        .await
-        .map_err(|e| e.to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Serialize)]
-pub struct HistoryGroupCounts {
-    pub today: i64,
-    pub yesterday: i64,
-    pub last7: i64,
-    pub older: i64,
-}
-
-#[tauri::command]
-pub async fn get_history_group_counts(
-    manager: State<'_, Arc<ClipboardManager>>,
-    start_today: i64,
-    start_yesterday: i64,
-    start_last7: i64,
-) -> Result<HistoryGroupCounts, String> {
-    if !(start_last7 <= start_yesterday && start_yesterday <= start_today) {
-        return Err("Invalid day boundaries".to_string());
+    #[test]
+    fn utf8_safe_prefix_len_never_splits_multibyte_chars() {
+        let s = "a中文😀b";
+        let bytes = s.as_bytes();
+        // 'a' (1) + '中' (3) + '文' (3) + '😀' (4) + 'b' (1) = 12 bytes
+        assert_eq!(utf8_safe_prefix_len(bytes, 1), 1);
+        assert_eq!(utf8_safe_prefix_len(bytes, 2), 1); // mid '中'
+        assert_eq!(utf8_safe_prefix_len(bytes, 3), 1); // mid '中'
+        assert_eq!(utf8_safe_prefix_len(bytes, 4), 4); // exact after '中'
+        assert_eq!(utf8_safe_prefix_len(bytes, 8), 7); // mid '😀'
+        assert_eq!(utf8_safe_prefix_len(bytes, 10), 7); // mid '😀'
+        assert_eq!(utf8_safe_prefix_len(bytes, 11), 11); // exact after '😀'
+        assert_eq!(utf8_safe_prefix_len(&[0x80, 0x80, 0x80, 0x80, 0x80], 4), 4);
     }
 
-    let (today, yesterday, last7, older) = manager
-        .get_history_group_counts(start_today, start_yesterday, start_last7)
-        .await
-        .map_err(|e| e.to_string())?;
+    #[test]
+    fn clamps_negative_and_excessive_query_limits_safely() {
+        assert_eq!(clamp_i32_limit(-1, MAX_RECENT_ITEMS_LIMIT), 1);
+        assert_eq!(clamp_i32_limit(0, MAX_RECENT_ITEMS_LIMIT), 1);
+        assert_eq!(clamp_i32_limit(i32::MIN, MAX_RECENT_ITEMS_LIMIT), 1);
+        assert_eq!(
+            clamp_i32_limit(i32::MAX, MAX_RECENT_ITEMS_LIMIT),
+            MAX_RECENT_ITEMS_LIMIT
+        );
+        assert_eq!(clamp_i32_limit(50, MAX_RECENT_ITEMS_LIMIT), 50);
 
-    Ok(HistoryGroupCounts {
-        today,
-        yesterday,
-        last7,
-        older,
-    })
+        assert_eq!(clamp_usize_limit(None, 200, MAX_SEARCH_ITEMS_LIMIT), 200);
+        assert_eq!(clamp_usize_limit(Some(-1), 200, MAX_SEARCH_ITEMS_LIMIT), 1);
+        assert_eq!(
+            clamp_usize_limit(Some(i32::MIN), 1000, MAX_SEARCH_ITEM_IDS_LIMIT),
+            1
+        );
+        assert_eq!(
+            clamp_usize_limit(Some(999_999), 200, MAX_SEARCH_ITEMS_LIMIT),
+            MAX_SEARCH_ITEMS_LIMIT as usize
+        );
+    }
 }

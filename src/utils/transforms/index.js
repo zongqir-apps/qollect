@@ -50,6 +50,8 @@ export const TRANSFORM_REGISTRY = [
   jsToJsonRule,
 ];
 
+export const MAX_TRANSFORM_MATCH_LENGTH = 200_000;
+
 /**
  * 根据输入文本解析所有命中的转换规则列表
  * @param {string} text - 输入内容
@@ -57,14 +59,17 @@ export const TRANSFORM_REGISTRY = [
  * @returns {Array} 匹配的规则对象数组（按 priority 升序排序）
  */
 export function resolveMatchingTransforms(text, meta = {}) {
-  if (typeof text !== 'string' || text.length === 0) {
+  if (typeof text !== 'string' || text.length === 0 || text.length > MAX_TRANSFORM_MATCH_LENGTH) {
     return [];
   }
 
+  // Per-evaluation lazy cache shared across rules to avoid re-parsing JSON/YAML multiple times.
+  const evalCache = new Map();
+  const evalMeta = { ...meta, _evalCache: evalCache };
   const matched = [];
   for (const rule of TRANSFORM_REGISTRY) {
     try {
-      if (rule.match(text, meta)) {
+      if (rule.match(text, evalMeta)) {
         matched.push(rule);
       }
     } catch (error) {

@@ -52,8 +52,10 @@ export const findFirstMatch = (text, terms) => {
   return best;
 };
 
+const collapseWhitespace = (text) => normalizeText(text).replace(/\s+/g, ' ').trim();
+
 const buildSnippet = (text, match, radius = 46) => {
-  const rawText = normalizeText(text).replace(/\s+/g, ' ').trim();
+  const rawText = collapseWhitespace(text);
   if (!rawText) return '';
   if (!match || typeof match.index !== 'number' || !match.term) {
     return rawText.slice(0, 120);
@@ -84,36 +86,43 @@ export const buildSearchExplain = (item, searchTerms, t) => {
   let snippet = '';
   let highlightTerm = searchTerms[0];
 
-  const assignSnippet = (text, match) => {
+  const matchNormalized = (rawText) => {
+    const collapsed = collapseWhitespace(rawText);
+    if (!collapsed) return null;
+    const match = findFirstMatch(collapsed, searchTerms);
+    return match ? { collapsed, match } : null;
+  };
+
+  const assignSnippet = (collapsedText, match) => {
     if (snippet || !match) return;
-    snippet = buildSnippet(text, match);
+    snippet = buildSnippet(collapsedText, match);
     highlightTerm = match.term;
   };
 
-  const contentMatch = findFirstMatch(item.content, searchTerms);
-  if (contentMatch) {
+  const contentHit = matchNormalized(item.content);
+  if (contentHit) {
     matchedSources.push('content');
-    assignSnippet(item.content, contentMatch);
+    assignSnippet(contentHit.collapsed, contentHit.match);
   }
 
-  const noteMatch = findFirstMatch(item.user_note, searchTerms);
-  if (noteMatch) {
+  const noteHit = matchNormalized(item.user_note);
+  if (noteHit) {
     matchedSources.push('note');
-    assignSnippet(item.user_note, noteMatch);
+    assignSnippet(noteHit.collapsed, noteHit.match);
   }
 
-  const ocrMatch = findFirstMatch(item.ocr_text, searchTerms);
-  if (ocrMatch) {
+  const ocrHit = matchNormalized(item.ocr_text);
+  if (ocrHit) {
     matchedSources.push('ocr');
-    assignSnippet(item.ocr_text, ocrMatch);
+    assignSnippet(ocrHit.collapsed, ocrHit.match);
   }
 
   const tags = getTags(item.tags);
   for (let i = 0; i < tags.length; i += 1) {
-    const tagMatch = findFirstMatch(tags[i], searchTerms);
-    if (tagMatch) {
+    const tagHit = matchNormalized(tags[i]);
+    if (tagHit) {
       matchedSources.push('tag');
-      assignSnippet(tags[i], tagMatch);
+      assignSnippet(tagHit.collapsed, tagHit.match);
       break;
     }
   }
@@ -121,40 +130,42 @@ export const buildSearchExplain = (item, searchTerms, t) => {
   // Parse item.metadata once per visible row instead of 3 separate JSON.parse calls.
   const parsedMeta = parseMetadataOnce(item.metadata);
   const rawSourceApp = typeof parsedMeta?.source_app === 'string'
-    ? parsedMeta.source_app.replace(/\.exe$/i, '')
-    : 'Unknown';
-  const sourceMatch = findFirstMatch(rawSourceApp, searchTerms);
-  if (sourceMatch) {
+    ? parsedMeta.source_app.trim().replace(/\.exe$/i, '')
+    : '';
+  const sourceHit = rawSourceApp && rawSourceApp.toLowerCase() !== 'unknown'
+    ? matchNormalized(rawSourceApp)
+    : null;
+  if (sourceHit) {
     matchedSources.push('source');
-    assignSnippet(rawSourceApp, sourceMatch);
+    assignSnippet(sourceHit.collapsed, sourceHit.match);
   }
 
+  const translate = typeof t === 'function' ? t : ((key) => key);
   const typeLabel = item.code_language
-    ? t('search.typeFilter.code')
-    : t(`search.typeFilter.${item.type_ || 'text'}`);
-  const typeMatch = findFirstMatch(typeLabel, searchTerms);
-  if (typeMatch) {
+    ? translate('search.typeFilter.code')
+    : translate(`search.typeFilter.${item.type_ || 'text'}`);
+  const typeHit = matchNormalized(typeLabel);
+  if (typeHit) {
     matchedSources.push('type');
-    assignSnippet(typeLabel, typeMatch);
+    assignSnippet(typeHit.collapsed, typeHit.match);
   }
 
   const retrieval = parsedMeta?.ai_retrieval;
   if (retrieval && typeof retrieval === 'object') {
     const summary = typeof retrieval.summary === 'string' ? retrieval.summary.trim() : '';
     if (summary) {
-      const summaryMatch = findFirstMatch(summary, searchTerms);
-      if (summaryMatch) {
+      const summaryHit = matchNormalized(summary);
+      if (summaryHit) {
         matchedSources.push('aiSummary');
-        assignSnippet(summary, summaryMatch);
+        assignSnippet(summaryHit.collapsed, summaryHit.match);
       }
     }
     if (Array.isArray(retrieval.queries) && retrieval.queries.length > 0) {
       for (let i = 0; i < retrieval.queries.length; i += 1) {
-        const q = retrieval.queries[i];
-        const queryMatch = findFirstMatch(q, searchTerms);
-        if (queryMatch) {
+        const queryHit = matchNormalized(retrieval.queries[i]);
+        if (queryHit) {
           matchedSources.push('aiIntent');
-          assignSnippet(q, queryMatch);
+          assignSnippet(queryHit.collapsed, queryHit.match);
           break;
         }
       }
@@ -163,10 +174,10 @@ export const buildSearchExplain = (item, searchTerms, t) => {
 
   const windowTitle = typeof parsedMeta?.window_title === 'string' ? parsedMeta.window_title : '';
   if (windowTitle) {
-    const winMatch = findFirstMatch(windowTitle, searchTerms);
-    if (winMatch) {
+    const winHit = matchNormalized(windowTitle);
+    if (winHit) {
       matchedSources.push('windowTitle');
-      assignSnippet(windowTitle, winMatch);
+      assignSnippet(winHit.collapsed, winHit.match);
     }
   }
 
@@ -191,13 +202,14 @@ export const createSearchExplainCache = (maxEntries = 240) => {
   let activeKeyPrefix = '';
 
   return {
-    getOrCompute(item, searchTerms, termsKey, t) {
+    getOrCompute(item, searchTerms, termsKey, t, language = '') {
       if (!item?.id || !termsKey || !Array.isArray(searchTerms) || searchTerms.length === 0) {
         return null;
       }
-      if (activeKeyPrefix !== termsKey) {
+      const scopedPrefix = language ? `${language}:${termsKey}` : termsKey;
+      if (activeKeyPrefix !== scopedPrefix) {
         cache.clear();
-        activeKeyPrefix = termsKey;
+        activeKeyPrefix = scopedPrefix;
       }
       const cacheKey = `${item.id}:${item.updated_at ?? 0}`;
       if (cache.has(cacheKey)) {

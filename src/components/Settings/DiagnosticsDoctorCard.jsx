@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   buildDiagnosticReportText,
@@ -9,45 +9,87 @@ import './DiagnosticsDoctorCard.css';
 
 function DiagnosticsDoctorCard({ t }) {
   const [report, setReport] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [statusMessage, setStatusMessage] = useState(null);
   const [activeLogTab, setActiveLogTab] = useState(null); // null | 'crash' | 'runtime'
   const [logContent, setLogContent] = useState('');
   const [logLoading, setLogLoading] = useState(false);
   const [clearingLogs, setClearingLogs] = useState(false);
+  const mountedRef = useRef(true);
+  const healthReportSeqRef = useRef(0);
+  const logRequestSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      healthReportSeqRef.current += 1;
+      logRequestSeqRef.current += 1;
+    };
+  }, []);
+
+  const mergeHealthReport = useCallback((result, runQuickCheck) => {
+    setError('');
+    setReport((prev) => {
+      if (
+        !runQuickCheck
+        && result?.database?.quick_check_message === 'skipped'
+        && prev?.database
+        && prev.database.quick_check_message !== 'skipped'
+      ) {
+        return {
+          ...result,
+          database: {
+            ...result.database,
+            quick_check_ok: prev.database.quick_check_ok,
+            quick_check_message: prev.database.quick_check_message,
+          },
+        };
+      }
+      return result;
+    });
+  }, []);
 
   const loadHealthReport = useCallback(async (runQuickCheck = true) => {
+    const reqSeq = ++healthReportSeqRef.current;
     setLoading(true);
     setError('');
     try {
       const result = await invoke('get_health_report', { runQuickCheck });
-      setReport(result);
+      if (!mountedRef.current || reqSeq !== healthReportSeqRef.current) return;
+      mergeHealthReport(result, runQuickCheck);
     } catch (err) {
+      if (!mountedRef.current || reqSeq !== healthReportSeqRef.current) return;
       setError(String(err));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqSeq === healthReportSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [mergeHealthReport]);
 
   useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError('');
+    let cancelled = false;
+    const reqSeq = ++healthReportSeqRef.current;
     invoke('get_health_report', { runQuickCheck: true })
       .then((result) => {
-        if (active) setReport(result);
+        if (cancelled || !mountedRef.current || reqSeq !== healthReportSeqRef.current) return;
+        mergeHealthReport(result, true);
       })
       .catch((err) => {
-        if (active) setError(String(err));
+        if (cancelled || !mountedRef.current || reqSeq !== healthReportSeqRef.current) return;
+        setError(String(err));
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!cancelled && mountedRef.current && reqSeq === healthReportSeqRef.current) {
+          setLoading(false);
+        }
       });
     return () => {
-      active = false;
+      cancelled = true;
     };
-  }, []);
+  }, [mergeHealthReport]);
 
   const trippedBreakers = useMemo(
     () => (report?.circuit_breakers || []).filter((cb) => cb.state !== 'closed'),
@@ -59,8 +101,10 @@ function DiagnosticsDoctorCard({ t }) {
   );
 
   const handleToggleLogTab = async (tab) => {
+    const reqSeq = ++logRequestSeqRef.current;
     if (activeLogTab === tab) {
       setActiveLogTab(null);
+      setLogLoading(false);
       return;
     }
     setActiveLogTab(tab);
@@ -68,11 +112,15 @@ function DiagnosticsDoctorCard({ t }) {
     try {
       const cmd = tab === 'crash' ? 'get_crash_log' : 'get_runtime_log';
       const text = await invoke(cmd, { tailLines: 200 });
+      if (!mountedRef.current || reqSeq !== logRequestSeqRef.current) return;
       setLogContent(typeof text === 'string' ? text : '');
     } catch (err) {
+      if (!mountedRef.current || reqSeq !== logRequestSeqRef.current) return;
       setLogContent(String(err));
     } finally {
-      setLogLoading(false);
+      if (mountedRef.current && reqSeq === logRequestSeqRef.current) {
+        setLogLoading(false);
+      }
     }
   };
 
@@ -81,18 +129,22 @@ function DiagnosticsDoctorCard({ t }) {
     const text = buildDiagnosticReportText(report);
     try {
       await invoke('copy_plain_text', { text });
+      if (!mountedRef.current) return;
       setStatusMessage({ type: 'success', text: t('diagnostics.copied') });
     } catch {
       try {
         await navigator.clipboard.writeText(text);
+        if (!mountedRef.current) return;
         setStatusMessage({ type: 'success', text: t('diagnostics.copied') });
       } catch (err) {
+        if (!mountedRef.current) return;
         setStatusMessage({ type: 'error', text: t('diagnostics.copyFailed', { error: String(err) }) });
       }
     }
   };
 
   const handleClearLogs = async () => {
+    if (clearingLogs) return;
     setClearingLogs(true);
     setStatusMessage(null);
     try {
@@ -100,13 +152,18 @@ function DiagnosticsDoctorCard({ t }) {
         invoke('clear_crash_log'),
         invoke('clear_runtime_log'),
       ]);
+      if (!mountedRef.current) return;
       setLogContent('');
       await loadHealthReport(false);
+      if (!mountedRef.current) return;
       setStatusMessage({ type: 'success', text: t('diagnostics.logsCleared') });
     } catch (err) {
+      if (!mountedRef.current) return;
       setStatusMessage({ type: 'error', text: t('diagnostics.clearLogsFailed', { error: String(err) }) });
     } finally {
-      setClearingLogs(false);
+      if (mountedRef.current) {
+        setClearingLogs(false);
+      }
     }
   };
 
@@ -165,8 +222,10 @@ function DiagnosticsDoctorCard({ t }) {
           <div className="diagnostics-metric-item">
             <span className="diagnostics-metric-label">{t('diagnostics.memoryUsage')}</span>
             <span className="diagnostics-metric-value">
-              App {formatDiagnosticBytes(report.memory?.app_memory_bytes)} · WebView2{' '}
-              {formatDiagnosticBytes(report.memory?.webview2_memory_bytes_total)}
+              {t('diagnostics.memoryUsageValue', {
+                app: formatDiagnosticBytes(report.memory?.app_memory_bytes),
+                webview: formatDiagnosticBytes(report.memory?.webview2_memory_bytes_total),
+              })}
             </span>
           </div>
         </div>

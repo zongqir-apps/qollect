@@ -3,8 +3,14 @@
  * 支持通用文本与代码/日志情境感知
  */
 
-export const AI_CUSTOM_ACTIONS_KEY = 'qollect_ai_custom_actions_v3';
-export const AI_PRESET_OVERRIDES_KEY = 'qollect_ai_preset_overrides_v3';
+import {
+  AI_CUSTOM_ACTIONS_STORAGE_KEY,
+  AI_PRESET_OVERRIDES_STORAGE_KEY,
+  AI_LEGACY_CUSTOM_ACTIONS_V2_STORAGE_KEY,
+} from '../../../constants/storageKeys.js';
+
+export const AI_CUSTOM_ACTIONS_KEY = AI_CUSTOM_ACTIONS_STORAGE_KEY;
+export const AI_PRESET_OVERRIDES_KEY = AI_PRESET_OVERRIDES_STORAGE_KEY;
 
 // 通用文本场景预设（人话、清晰直白、零黑话）
 export const DEFAULT_AI_ACTIONS = Object.freeze([
@@ -68,6 +74,87 @@ export const CODE_LOG_AI_ACTIONS = Object.freeze([
   },
 ]);
 
+const EN_DEFAULT_AI_ACTIONS = Object.freeze([
+  {
+    id: 'builtin_summary',
+    name: 'Key Points',
+    prompt:
+      'Extract and summarize the key points and main conclusions from this content in clear, prioritized bullets. Be concise and direct.',
+    isPreset: true,
+    category: 'text',
+    order: 0,
+  },
+  {
+    id: 'builtin_polish',
+    name: 'Polish Text',
+    prompt:
+      'Polish and clean up this text: remove repetition and filler, fix typos and grammar, and format it cleanly while preserving the original meaning.',
+    isPreset: true,
+    category: 'text',
+    order: 1,
+  },
+  {
+    id: 'builtin_explain',
+    name: 'Plain Explain',
+    prompt:
+      'Explain the core meaning, background, and logic of this content in plain, everyday language that a non-specialist can understand immediately.',
+    isPreset: true,
+    category: 'text',
+    order: 2,
+  },
+]);
+
+const EN_CODE_LOG_AI_ACTIONS = Object.freeze([
+  {
+    id: 'builtin_code_explain',
+    name: 'Explain Code',
+    prompt:
+      'Clearly explain the execution flow, key inputs, and design intent of this code or command.',
+    isPreset: true,
+    category: 'code_log',
+    order: 0,
+  },
+  {
+    id: 'builtin_debug_diagnose',
+    name: 'Diagnose Bug',
+    prompt:
+      'Analyze the root cause of this error log, stack trace, or code defect, pinpoint where it occurs, and provide a concrete fix or troubleshooting steps.',
+    isPreset: true,
+    category: 'code_log',
+    order: 1,
+  },
+  {
+    id: 'builtin_code_refactor',
+    name: 'Refactor Code',
+    prompt:
+      'Refactor this code for clarity and robustness: remove code smells, improve naming and edge-case handling, and output the complete improved code.',
+    isPreset: true,
+    category: 'code_log',
+    order: 2,
+  },
+]);
+
+function isEnglishLanguage(language) {
+  return typeof language === 'string' && language.trim().length > 0 && !language.toLowerCase().startsWith('zh');
+}
+
+function getLocalizedPresets(detectedMode, language) {
+  const useEnglish = isEnglishLanguage(language);
+  if (detectedMode === 'code_log') {
+    return useEnglish ? EN_CODE_LOG_AI_ACTIONS : CODE_LOG_AI_ACTIONS;
+  }
+  return useEnglish ? EN_DEFAULT_AI_ACTIONS : DEFAULT_AI_ACTIONS;
+}
+
+function findBuiltinPresetVariants(id) {
+  return [
+    ...DEFAULT_AI_ACTIONS,
+    ...CODE_LOG_AI_ACTIONS,
+    ...EN_DEFAULT_AI_ACTIONS,
+    ...EN_CODE_LOG_AI_ACTIONS,
+  ].filter((preset) => preset.id === id);
+}
+
 /**
  * 轻量且高准确率的内容特征探测器
  * 判断文本是否属于代码片段、执行命令、异常堆栈或格式化数据
@@ -82,21 +169,21 @@ export function detectContentType(text = '', sourceType = 'text') {
   // 1. 异常报错 / 堆栈探测
   const hasErrorPattern =
     /(?:\b(?:Error|Exception|Traceback|fatal error|panic:|failed with exit code)\b)|(?:^\s*at\s+[\w$./<>]+:\d+:\d+)|(?:\[ERROR\]|\[FATAL\]|\[CRITICAL\])/im.test(
-      trimmed
+      trimmed,
     );
   if (hasErrorPattern) return 'code_log';
 
   // 2. 常见开发语言关键字与语法结构
   const hasCodeKeywords =
     /(?:^(?:function|class|def|import|export|const|let|var|public|private|protected|async|fn|impl|struct|enum)\s+)|(?:=>\s*\{)|(?:<\/[a-zA-Z0-9]+>)|(?:SELECT\s+.*FROM\s+)|(?:INSERT\s+INTO\s+)|(?:CREATE\s+TABLE\s+)/im.test(
-      trimmed
+      trimmed,
     );
   if (hasCodeKeywords) return 'code_log';
 
   // 3. 常见 Shell / CLI 命令行特征
   const hasCliCommand =
     /^(?:curl\s+-|git\s+(?:clone|commit|checkout|pull|push|status|log)|docker\s+(?:run|ps|compose|build)|npm\s+(?:i|run|test|install)|yarn\s+|pnpm\s+|cargo\s+|kubectl\s+|systemctl\s+|grep\s+-|chmod\s+|chown\s+|sudo\s+)/m.test(
-      trimmed
+      trimmed,
     );
   if (hasCliCommand) return 'code_log';
 
@@ -116,9 +203,6 @@ export function detectContentType(text = '', sourceType = 'text') {
   return 'text';
 }
 
-/**
- * 校验单条动作结构是否合法
- */
 function isValidAction(item) {
   return (
     item &&
@@ -131,38 +215,27 @@ function isValidAction(item) {
   );
 }
 
-/**
- * 读取预设覆盖记录（用户对内置预设修改的 Prompt/Name）
- */
 function getPresetOverrides() {
   if (typeof window === 'undefined' || !window.localStorage) return {};
   try {
-    const raw = window.localStorage.getItem(AI_PRESET_OVERRIDES_KEY);
-    return raw ? JSON.parse(raw) : {};
+    const raw = window.localStorage.getItem(AI_PRESET_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
 }
 
-/**
- * 保存预设覆盖记录
- */
 function savePresetOverrides(overrides) {
   if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    window.localStorage.setItem(AI_PRESET_OVERRIDES_KEY, JSON.stringify(overrides));
-  } catch (error) {
-    console.error('[AIActionStorage] Failed to save preset overrides:', error);
-  }
+  window.localStorage.setItem(AI_PRESET_OVERRIDES_STORAGE_KEY, JSON.stringify(overrides));
 }
 
-/**
- * 读取用户自定义动作列表
- */
 function getCustomActions() {
   if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
-    const raw = window.localStorage.getItem(AI_CUSTOM_ACTIONS_KEY);
+    const raw = window.localStorage.getItem(AI_CUSTOM_ACTIONS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
@@ -171,15 +244,19 @@ function getCustomActions() {
     }
 
     // 尝试迁移 v2 中用户自建的动作（custom_*）
-    const legacyRaw = window.localStorage.getItem('qollect_ai_custom_actions_v2');
+    const legacyRaw = window.localStorage.getItem(AI_LEGACY_CUSTOM_ACTIONS_V2_STORAGE_KEY);
     if (legacyRaw) {
       const legacyParsed = JSON.parse(legacyRaw);
       if (Array.isArray(legacyParsed)) {
         const customOnly = legacyParsed.filter(
-          (item) => isValidAction(item) && String(item.id).startsWith('custom_')
+          (item) => isValidAction(item) && String(item.id).startsWith('custom_'),
         );
         if (customOnly.length > 0) {
-          saveCustomActions(customOnly);
+          try {
+            saveCustomActions(customOnly);
+          } catch (migrateError) {
+            console.warn('[AIActionStorage] Failed to persist migrated v2 custom actions:', migrateError);
+          }
           return customOnly;
         }
       }
@@ -190,46 +267,34 @@ function getCustomActions() {
   return [];
 }
 
-/**
- * 保存用户自定义动作列表
- */
 function saveCustomActions(actions) {
   if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    const listToSave = (actions || []).map((action, index) => ({
-      id: action.id,
-      name: action.name.trim(),
-      prompt: action.prompt.trim(),
-      isPreset: false,
-      order: index,
-    }));
-    window.localStorage.setItem(AI_CUSTOM_ACTIONS_KEY, JSON.stringify(listToSave));
-  } catch (error) {
-    console.error('[AIActionStorage] Failed to save custom actions:', error);
-  }
+  const listToSave = (actions || []).map((action, index) => ({
+    id: action.id,
+    name: action.name.trim(),
+    prompt: action.prompt.trim(),
+    isPreset: false,
+    order: index,
+  }));
+  window.localStorage.setItem(AI_CUSTOM_ACTIONS_STORAGE_KEY, JSON.stringify(listToSave));
 }
 
 /**
  * 获取指定情境下生效的全部 AI 动作列表（预设 + 自定义）
- * @param {Object} options
- * @param {string} [options.mode] 'auto' | 'text' | 'code_log'
- * @param {string} [options.sourceText] 当前卡片文本
- * @param {string} [options.sourceType] 当前卡片类型
+ * @param {string | { mode?: string, sourceText?: string, sourceType?: string, language?: string }} [options]
  */
 export function getAiActions(options = {}) {
-  const { mode = 'auto', sourceText = '', sourceType = 'text' } =
+  const { mode = 'auto', sourceText = '', sourceType = 'text', language = 'zh-CN' } =
     typeof options === 'string' ? { mode: options } : options;
 
   const detectedMode =
     mode === 'auto' ? detectContentType(sourceText, sourceType) : mode;
 
-  const basePresets =
-    detectedMode === 'code_log' ? CODE_LOG_AI_ACTIONS : DEFAULT_AI_ACTIONS;
+  const basePresets = getLocalizedPresets(detectedMode, language);
 
   const overrides = getPresetOverrides();
   const customActions = getCustomActions();
 
-  // 合并预设及其可能的用户自定义 Prompt
   const effectivePresets = basePresets.map((preset, index) => {
     const override = overrides[preset.id];
     return {
@@ -244,9 +309,6 @@ export function getAiActions(options = {}) {
   return [...effectivePresets, ...customActions];
 }
 
-/**
- * 添加一条用户自定义动作
- */
 export function addAiAction({ name, prompt }) {
   const trimmedName = (name || '').trim();
   const trimmedPrompt = (prompt || '').trim();
@@ -270,7 +332,7 @@ export function addAiAction({ name, prompt }) {
 }
 
 /**
- * 修改某条动作（名称或 Prompt，预设动作也支持保存自定义 Prompt）
+ * 修改某条动作（名称或 Prompt，预设动作只覆盖实际变更的字段，避免仅改 Prompt 时冻结本地化名称）
  */
 export function updateAiAction(id, { name, prompt }) {
   const trimmedName = (name || '').trim();
@@ -280,18 +342,24 @@ export function updateAiAction(id, { name, prompt }) {
     throw new Error('Action name and prompt cannot be empty');
   }
 
-  // 1. 判断是否是内置预设
-  const allPresets = [...DEFAULT_AI_ACTIONS, ...CODE_LOG_AI_ACTIONS];
-  const isPresetTarget = allPresets.some((p) => p.id === id);
-
-  if (isPresetTarget) {
+  const presetVariants = findBuiltinPresetVariants(id);
+  if (presetVariants.length > 0) {
     const overrides = getPresetOverrides();
-    overrides[id] = { name: trimmedName, prompt: trimmedPrompt };
+    const isDefaultName = presetVariants.some((variant) => variant.name === trimmedName);
+    const isDefaultPrompt = presetVariants.some((variant) => variant.prompt === trimmedPrompt);
+    const nextOverride = {};
+    if (!isDefaultName) nextOverride.name = trimmedName;
+    if (!isDefaultPrompt) nextOverride.prompt = trimmedPrompt;
+
+    if (Object.keys(nextOverride).length === 0) {
+      delete overrides[id];
+    } else {
+      overrides[id] = nextOverride;
+    }
     savePresetOverrides(overrides);
     return { id, name: trimmedName, prompt: trimmedPrompt, isPreset: true };
   }
 
-  // 2. 用户自建动作
   const currentCustom = getCustomActions();
   const index = currentCustom.findIndex((a) => a.id === id);
   if (index === -1) {
@@ -310,12 +378,8 @@ export function updateAiAction(id, { name, prompt }) {
   return updated;
 }
 
-/**
- * 删除某条动作（预设动作不可删除）
- */
 export function deleteAiAction(id) {
-  const allPresets = [...DEFAULT_AI_ACTIONS, ...CODE_LOG_AI_ACTIONS];
-  if (allPresets.some((p) => p.id === id)) {
+  if (findBuiltinPresetVariants(id).length > 0) {
     throw new Error('Preset action cannot be deleted');
   }
 
@@ -325,27 +389,22 @@ export function deleteAiAction(id) {
   return next;
 }
 
-/**
- * 恢复指定预设动作的默认提示词与名称
- */
-export function resetAiAction(id) {
+export function resetAiAction(id, language = 'zh-CN') {
   const overrides = getPresetOverrides();
   if (overrides[id]) {
     delete overrides[id];
     savePresetOverrides(overrides);
   }
 
-  const allPresets = [...DEFAULT_AI_ACTIONS, ...CODE_LOG_AI_ACTIONS];
+  const allPresets = isEnglishLanguage(language)
+    ? [...EN_DEFAULT_AI_ACTIONS, ...EN_CODE_LOG_AI_ACTIONS]
+    : [...DEFAULT_AI_ACTIONS, ...CODE_LOG_AI_ACTIONS];
   return allPresets.find((p) => p.id === id) || null;
 }
 
-/**
- * 重置当前情境下的所有预设覆盖，恢复为初始默认
- */
-export function resetAllAiActions(mode = 'auto') {
-  // 清除预设覆盖
+export function resetAllAiActions(mode = 'auto', language = 'zh-CN') {
   if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.removeItem(AI_PRESET_OVERRIDES_KEY);
+    window.localStorage.removeItem(AI_PRESET_OVERRIDES_STORAGE_KEY);
   }
-  return getAiActions({ mode });
+  return getAiActions({ mode, language });
 }

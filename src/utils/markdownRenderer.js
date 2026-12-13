@@ -4,7 +4,7 @@ import DOMPurify from 'dompurify';
 const MARKDOWN_EXT_REGEX = /\.(?:md|markdown|mdown|mkdn)$/i;
 
 // Circuit breaker limit: 80KB max to avoid UI freeze on monstrous clipboard text
-const MAX_MARKDOWN_RENDER_LENGTH = 80 * 1024;
+export const MAX_MARKDOWN_RENDER_LENGTH = 80 * 1024;
 
 // Only allow inline raster data URIs or local blob URLs for images in pasted Markdown.
 // Blocking http:/https:/svg/file/asset prevents remote tracking pixels and SSRF/beacon leaks.
@@ -98,8 +98,9 @@ export function isLikelyMarkdown(text) {
   }
 
   // Common Markdown patterns
-  const headerPattern = /^#{1,6}\s+\S/m;
-  const tablePattern = /\|[\s-:]+\|[\s-:]+\|/m;
+  const headerPattern = /^#{2,6}\s+\S/m;
+  const h1Pattern = /^#\s+\S/m;
+  const tablePattern = /^\|[ \t\-:|]+\|[ \t\-:|]+\|$/m;
   const taskListPattern = /^\s*[-*]\s+\[[ xX]\]\s+\S/m;
   const blockquotePattern = /^>\s+\S/m;
   const listPattern = /^\s*[-*+]\s+\S/m;
@@ -109,6 +110,7 @@ export function isLikelyMarkdown(text) {
 
   let score = 0;
   if (headerPattern.test(trimmed)) score += 2;
+  else if (h1Pattern.test(trimmed)) score += 1;
   if (tablePattern.test(trimmed)) score += 3;
   if (taskListPattern.test(trimmed)) score += 3;
   if (codeFencePattern.test(trimmed)) score += 2;
@@ -124,7 +126,7 @@ export function isLikelyMarkdown(text) {
  * Renders Markdown source text into sanitized, safe HTML.
  * Includes performance length guards, XSS protection, and remote image tracking protection.
  */
-export function renderMarkdownToHtml(markdownText, sanitizer = DOMPurify) {
+export function renderMarkdownToHtml(markdownText, sanitizer = DOMPurify, options = {}) {
   if (typeof markdownText !== 'string' || !markdownText.trim()) {
     return '';
   }
@@ -140,20 +142,27 @@ export function renderMarkdownToHtml(markdownText, sanitizer = DOMPurify) {
   try {
     const rawHtml = /** @type {string} */ (safeMarked.parse(textToParse, { async: false }));
     const hasSanitizer = sanitizer && typeof sanitizer.sanitize === 'function';
-    let sanitizedHtml = hasSanitizer
-      ? sanitizer.sanitize(rawHtml, PURIFY_CONFIG)
-      : rawHtml;
+    const truncatedNoticeHtml = isTruncated
+      ? `<p class="markdown-truncated-notice"><em>${escapeHtmlAttr(
+          options?.truncatedNotice || '(Markdown preview truncated for performance)',
+        )}</em></p>`
+      : '';
+    if (!hasSanitizer) {
+      // Fail closed: never return unsanitized HTML if DOMPurify is unavailable.
+      return `<pre class="markdown-error-fallback">${escapeHtmlAttr(textToParse)}</pre>${truncatedNoticeHtml}`;
+    }
+    let sanitizedHtml = sanitizer.sanitize(rawHtml, PURIFY_CONFIG);
 
-    if (isTruncated) {
-      sanitizedHtml += '<p class="markdown-truncated-notice"><em>(Markdown preview truncated for performance)</em></p>';
+    if (truncatedNoticeHtml) {
+      sanitizedHtml += truncatedNoticeHtml;
     }
 
     return sanitizedHtml;
   } catch (error) {
     console.error('Markdown rendering error:', error);
-    const fallbackText = sanitizer && typeof sanitizer.sanitize === 'function'
-      ? sanitizer.sanitize(markdownText)
-      : escapeHtmlAttr(markdownText);
+    // Always escape truncated fallback text as plain text so raw HTML is never rendered
+    // and multi-MB payloads never freeze the DOM on error.
+    const fallbackText = escapeHtmlAttr(textToParse);
     return `<pre class="markdown-error-fallback">${fallbackText}</pre>`;
   }
 }

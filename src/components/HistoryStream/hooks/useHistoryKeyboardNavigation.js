@@ -1,4 +1,9 @@
 import { useCallback, useEffect } from 'react';
+import {
+  hasActiveModalOverlay,
+  INTERACTIVE_CONTROL_SELECTOR,
+  isEditableElement,
+} from '../../../utils/domHelpers';
 
 export default function useHistoryKeyboardNavigation({
   filteredItems,
@@ -6,6 +11,7 @@ export default function useHistoryKeyboardNavigation({
   focusedIndex,
   setFocusedIndex,
   isMiniMode,
+  isCollectionMode = false,
   setPanelMode,
   handleCopy,
   handleCopyAndAutoPaste,
@@ -21,6 +27,7 @@ export default function useHistoryKeyboardNavigation({
   selectionAnchorIndexRef,
   historyGrouping,
   virtuosoRef,
+  containerRef = null,
   searchInputId = 'history-search-input',
   onSearchArrowDownNoResults,
   onQuickTag,
@@ -35,6 +42,8 @@ export default function useHistoryKeyboardNavigation({
       ? (dir === 1 ? 0 : total - 1)
       : Math.max(0, Math.min(total - 1, focusedIndex + dir));
 
+    if (next === focusedIndex) return;
+
     setFocusedIndex(next);
     virtuosoRef.current?.scrollIntoView({ index: next, behavior: 'auto', align: 'end' });
 
@@ -42,21 +51,23 @@ export default function useHistoryKeyboardNavigation({
     if (!nextItem) return;
 
     if (!isMiniMode) {
-      setPanelMode('preview', nextItem);
+      setPanelMode('preview', nextItem, { allowToggle: false });
     }
   }, [filteredItems, focusedIndex, setFocusedIndex, isMiniMode, setPanelMode, virtuosoRef]);
+
+  const copySourceChannel = isCollectionMode ? 'collection' : 'history';
 
   const submitFocusedSelection = useCallback(() => {
     if (focusedIndex < 0 || focusedIndex >= filteredItems.length) return false;
 
     const focusedItem = filteredItems[focusedIndex];
     if (focusedItem.type_ === 'image' || focusedItem.type_ === 'file') {
-      handleCopy(focusedItem, 'history');
+      handleCopy(focusedItem, copySourceChannel);
     } else {
-      handleCopyAndAutoPaste(focusedItem, 'history');
+      handleCopyAndAutoPaste(focusedItem, copySourceChannel);
     }
     return true;
-  }, [focusedIndex, filteredItems, handleCopy, handleCopyAndAutoPaste]);
+  }, [focusedIndex, filteredItems, handleCopy, handleCopyAndAutoPaste, copySourceChannel]);
 
   const handleSearchInputKeyDown = useCallback((e) => {
     if (e.nativeEvent?.isComposing || e.isComposing) return;
@@ -97,13 +108,14 @@ export default function useHistoryKeyboardNavigation({
         e.preventDefault();
         const topItem = filteredItems[0];
         if (topItem.type_ === 'image' || topItem.type_ === 'file') {
-          handleCopy(topItem, 'history');
+          handleCopy(topItem, copySourceChannel);
         } else {
-          handleCopyAndAutoPaste(topItem, 'history');
+          handleCopyAndAutoPaste(topItem, copySourceChannel);
         }
       }
     }
   }, [
+    copySourceChannel,
     filteredItems,
     focusedIndex,
     handleCopy,
@@ -116,40 +128,46 @@ export default function useHistoryKeyboardNavigation({
 
   const focusSearchInput = useCallback(() => {
     const input = document.getElementById(searchInputId);
-    if (!input) return;
+    if (!(input instanceof HTMLInputElement)) return;
     input.focus();
     const length = input.value?.length ?? 0;
     input.setSelectionRange?.(length, length);
   }, [searchInputId]);
 
   useEffect(() => {
-    const ACTIVE_MODAL_SELECTOR = [
-      '.settings-overlay',
-      '.edit-modal-overlay',
-      '.edit-modal-mini-fullscreen',
-      '.quick-add-floating',
-      '.quick-note-overlay',
-      '.share-modal-overlay',
-      '.shortcut-help-overlay',
-      '.quick-note-popover-portal',
-      '.quick-tag-popover-portal',
-      '.tour-overlay',
-      '.release-notes-overlay',
-      '.lock-screen',
-      '[role="dialog"]',
-    ].join(', ');
-
     const handleKeyDown = (e) => {
-      if (e.isComposing || e.nativeEvent?.isComposing) return;
-      if (typeof document !== 'undefined' && document.querySelector(ACTIVE_MODAL_SELECTOR)) return;
+      if (e.defaultPrevented || e.isComposing || e.nativeEvent?.isComposing) return;
+      if (hasActiveModalOverlay()) return;
+
+      // Bail out when the history stream container is hidden (e.g. Mini panel or standalone panel mode).
+      const containerEl = containerRef?.current;
+      if (containerEl instanceof HTMLElement && containerEl.offsetParent === null) {
+        return;
+      }
 
       const target = e.target instanceof Element ? e.target : null;
-      const tag = target?.tagName;
+      if (isEditableElement(e.target)) return;
 
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
-
-      const PANEL_SELECTOR = '.polymorphic-panel, .workbench-panel';
+      const PANEL_SELECTOR = '.polymorphic-panel';
       if (target?.closest(PANEL_SELECTOR) || document.activeElement?.closest?.(PANEL_SELECTOR)) return;
+
+      // Never hijack Enter/Space/Tab/Backspace when focus is inside a native interactive control
+      // (buttons, links, menu items, etc.), while exempting CollectionCard's own <article role="button">
+      // root so multi-select Delete/Backspace and Tab view switching work after clicking a collection card.
+      const isInteractiveNonCardControl = (el) => {
+        if (!(el instanceof Element)) return false;
+        const match = el.closest(INTERACTIVE_CONTROL_SELECTOR);
+        if (!match) return false;
+        return !match.classList.contains('collection-card');
+      };
+      const onInteractiveControl = isInteractiveNonCardControl(target)
+        || isInteractiveNonCardControl(document.activeElement);
+      if (
+        onInteractiveControl
+        && (e.key === 'Enter' || e.key === ' ' || e.key === 'Tab' || e.key === 'Backspace' || e.key === 'Delete')
+      ) {
+        return;
+      }
 
       const isDownKey = e.key === 'ArrowDown' || (e.ctrlKey && (e.key === 'n' || e.key === 'j'));
       const isUpKey = e.key === 'ArrowUp' || (e.ctrlKey && (e.key === 'p' || e.key === 'k'));
@@ -166,7 +184,7 @@ export default function useHistoryKeyboardNavigation({
         return;
       }
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && ['1', '2', '3', '4'].includes(e.key)) {
+      if (!isCollectionMode && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && ['1', '2', '3', '4'].includes(e.key)) {
         e.preventDefault();
         const groupMap = { '1': 'today', '2': 'yesterday', '3': 'last7', '4': 'older' };
         const targetGroup = groupMap[e.key];
@@ -198,7 +216,6 @@ export default function useHistoryKeyboardNavigation({
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 't') {
         if (!historyTagShortcutEnabled) return;
-        e.preventDefault();
         if (panelMode === 'preview' && selectedItemIds.length === 0) {
           return;
         }
@@ -207,13 +224,17 @@ export default function useHistoryKeyboardNavigation({
             ? filteredItems[focusedIndex]
             : null;
           if (!focusedItem) return;
+          e.preventDefault();
           toggleSelectItem(focusedItem.id);
+        } else {
+          e.preventDefault();
         }
         openBatchTagEditor();
         return;
       }
 
       if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 't') {
+        if (!historyTagShortcutEnabled) return;
         const focusedItem = focusedIndex >= 0 && focusedIndex < filteredItems.length
           ? filteredItems[focusedIndex]
           : null;
@@ -261,6 +282,12 @@ export default function useHistoryKeyboardNavigation({
         copySelectedItemsMerged(bulkSelectableItems);
       } else if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
+        // When no multi-selection is active and PreviewPanel is open, yield Escape to PreviewPanel
+        // so a single Escape closes preview instead of only clearing focusedIndex.
+        if (selectedItemIds.length === 0 && panelMode === 'preview') {
+          return;
+        }
+        e.preventDefault();
         clearSelection();
         setFocusedIndex(-1);
       }
@@ -276,6 +303,7 @@ export default function useHistoryKeyboardNavigation({
     historyTagShortcutEnabled,
     panelMode,
     focusedIndex,
+    isCollectionMode,
     filteredItems,
     bulkSelectableItems,
     setSelectedItemIds,
@@ -288,6 +316,7 @@ export default function useHistoryKeyboardNavigation({
     historyGrouping,
     selectionAnchorIndexRef,
     virtuosoRef,
+    containerRef,
     onQuickTag,
     onQuickNote,
     onToggleFavorites,

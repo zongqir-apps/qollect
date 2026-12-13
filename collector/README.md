@@ -1,6 +1,6 @@
 # Qollect Collector
 
-一个只负责收集剪贴板文本事件的最小服务。它不调用 AI、不使用数据库，也不维护客户端待上传队列。
+一个轻量的剪贴板文本与聊天上下文归档服务（JSONL 文件落盘，不使用数据库，也不维护客户端待上传队列；视觉 AI 解析仅在客户端发送截图且配置 `QOLLECT_AI_API_KEY` 时按需启用）。
 
 ## AI 与部署入口
 
@@ -22,8 +22,11 @@
 ```bash
 cp .env.example .env
 # 编辑 .env，至少替换 QOLLECT_TOKEN
+mkdir -p data && chown 1000:1000 data
 docker compose up -d
 ```
+
+容器默认以非 root 用户 `1000:1000` 运行（可通过 `.env` 中 `QOLLECT_UID`/`QOLLECT_GID` 对齐宿主机 `./data` 属主）。
 
 默认 Compose 只启动 Collector，并绑定到 `127.0.0.1:18080`，适合复用服务器已有的 Caddy/Nginx。现有反向代理转发到 `http://127.0.0.1:18080` 即可。
 

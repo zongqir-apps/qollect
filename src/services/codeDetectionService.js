@@ -6,6 +6,7 @@ const CONCURRENCY_LIMIT = 3;
 const MAX_NON_CODE_CACHE = 2000;
 const inFlightDetectionIds = new Set();
 const checkedNonCodeFingerprints = new Map();
+let detectionCacheEpoch = 0;
 
 export const buildDetectionFingerprint = (item) => (
   `${item?.updated_at ?? 0}:${typeof item?.content === 'string' ? item.content.length : 0}`
@@ -29,6 +30,7 @@ export const isNonCodeFingerprintCached = (item) => {
 };
 
 export const clearCodeDetectionCache = () => {
+  detectionCacheEpoch += 1;
   checkedNonCodeFingerprints.clear();
   inFlightDetectionIds.clear();
 };
@@ -68,23 +70,25 @@ export async function detectAndUpdateCodeLanguage(items, updateItemInStore, deps
   const queue = candidates
     .sort(sortByUpdatedAtDesc)
     .slice(0, MAX_CANDIDATES_PER_RUN);
-  for (const candidate of queue) {
-    inFlightDetectionIds.add(candidate.id);
-  }
 
+  const runEpoch = detectionCacheEpoch;
   const workerCount = Math.min(CONCURRENCY_LIMIT, queue.length);
   let index = 0;
 
   const workers = Array.from({ length: workerCount }, async () => {
     while (true) {
+      if (runEpoch !== detectionCacheEpoch) return;
       const currentIndex = index;
       index += 1;
       const item = queue[currentIndex];
       if (!item) return;
+      if (inFlightDetectionIds.has(item.id)) continue;
 
+      inFlightDetectionIds.add(item.id);
       const fingerprint = buildDetectionFingerprint(item);
       try {
         const language = await detectFn(item.content);
+        if (runEpoch !== detectionCacheEpoch) return;
         if (language) {
           checkedNonCodeFingerprints.delete(item.id);
           // Use targeted column update so background syntax detection can NEVER overwrite
@@ -93,7 +97,8 @@ export async function detectAndUpdateCodeLanguage(items, updateItemInStore, deps
             id: item.id,
             codeLanguage: language,
           });
-          updateItemInStore(item.id, language);
+          if (runEpoch !== detectionCacheEpoch) return;
+          updateItemInStore?.(item.id, language);
         } else {
           rememberNonCodeFingerprint(item.id, fingerprint);
         }

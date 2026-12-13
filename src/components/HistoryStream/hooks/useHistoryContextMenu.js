@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import useAppStore from '../../../store/useAppStore';
 
 const DELETE_CONFIRM_TIMEOUT_MS = 2600;
 
@@ -31,9 +32,10 @@ export default function useHistoryContextMenu({
     event.preventDefault();
     event.stopPropagation();
 
-    const isMultiContext = selectedItemIds.length > 1 && selectedItemIds.includes(item.id);
+    const currentSelectedIds = useAppStore.getState().selectedItemIds || [];
+    const isMultiContext = currentSelectedIds.length > 1 && currentSelectedIds.includes(item.id);
 
-    if (!isMultiContext && selectedItemIds.length > 0 && !selectedItemIds.includes(item.id)) {
+    if (!isMultiContext && currentSelectedIds.length > 0 && !currentSelectedIds.includes(item.id)) {
       setSelectedItemIds([item.id]);
     }
 
@@ -47,11 +49,10 @@ export default function useHistoryContextMenu({
       y: event.clientY,
       scope,
       isMulti: isMultiContext,
-      selectedCount: selectedItemIds.length,
+      selectedCount: currentSelectedIds.length,
       confirmDeleteFor: null,
     });
   }, [
-    selectedItemIds,
     setSelectedItemIds,
     setFocusedIndex,
     selectionAnchorIndexRef,
@@ -79,73 +80,97 @@ export default function useHistoryContextMenu({
     return false;
   }, [contextMenuState, clearDeleteConfirmTimer]);
 
-  useEffect(() => {
+  const effectiveContextMenuState = useMemo(() => {
     const menuItemId = contextMenuState?.item?.id;
-    if (!menuItemId) return;
+    if (!menuItemId) return null;
     const scope = contextMenuState?.scope || 'history';
 
     if (contextMenuState?.isMulti) {
       if (selectedItemIds.length < 2 || !selectedItemIds.includes(menuItemId)) {
-        closeContextMenu();
-        return;
+        return null;
       }
-
-      setContextMenuState((prev) => {
-        if (!prev || !prev.isMulti) return prev;
-        if (prev.selectedCount === selectedItemIds.length) return prev;
-        return { ...prev, selectedCount: selectedItemIds.length };
-      });
-      return;
+      if (contextMenuState.selectedCount === selectedItemIds.length) {
+        return contextMenuState;
+      }
+      return { ...contextMenuState, selectedCount: selectedItemIds.length };
     }
 
     // Collection board may render backend-paged items that are not guaranteed
     // to exist in HistoryStream's local memory window, so skip strict membership
     // check to avoid immediate close right after opening context menu.
-    if (scope === 'collection') return;
+    if (scope === 'collection') return contextMenuState;
 
-    if (filteredItems.some((candidate) => candidate.id === menuItemId)) return;
-    closeContextMenu();
-  }, [contextMenuState, filteredItems, selectedItemIds, closeContextMenu]);
+    return filteredItems.some((candidate) => candidate.id === menuItemId)
+      ? contextMenuState
+      : null;
+  }, [contextMenuState, filteredItems, selectedItemIds]);
 
   useEffect(() => {
-    if (!contextMenuState) return undefined;
+    if (!effectiveContextMenuState) {
+      clearDeleteConfirmTimer();
+      return undefined;
+    }
+
+    let swallowClickCleanupTimer = null;
+    const swallowOutsideClick = (clickEvent) => {
+      clickEvent.preventDefault();
+      clickEvent.stopPropagation();
+      document.removeEventListener('click', swallowOutsideClick, true);
+      if (swallowClickCleanupTimer != null) {
+        clearTimeout(swallowClickCleanupTimer);
+        swallowClickCleanupTimer = null;
+      }
+    };
 
     const handlePointerDown = (event) => {
       if (contextMenuRef.current?.contains(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      // Swallow the ensuing click from the same pointer gesture so closing the context menu
+      // never falls through to select/preview an underlying card or clear multi-selection.
+      document.addEventListener('click', swallowOutsideClick, true);
+      swallowClickCleanupTimer = setTimeout(() => {
+        document.removeEventListener('click', swallowOutsideClick, true);
+        swallowClickCleanupTimer = null;
+      }, 300);
       closeContextMenu();
     };
 
     const handleWindowResize = () => closeContextMenu();
     const handleWindowBlur = () => closeContextMenu();
     const handleEscape = (event) => {
+      if (event.defaultPrevented || event.isComposing || event.nativeEvent?.isComposing) return;
       if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
       closeContextMenu();
     };
-    const handleScroll = () => closeContextMenu();
-
-    const scroller = historyRootRef.current?.querySelector('.history-stream-scroller');
+    const handleScroll = (event) => {
+      if (contextMenuRef.current?.contains(event.target)) return;
+      closeContextMenu();
+    };
 
     document.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('resize', handleWindowResize);
     window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('keydown', handleEscape, true);
-    scroller?.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('scroll', handleScroll, true);
 
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('resize', handleWindowResize);
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('keydown', handleEscape, true);
-      scroller?.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [contextMenuState, closeContextMenu]);
+  }, [effectiveContextMenuState, clearDeleteConfirmTimer, closeContextMenu]);
 
   useEffect(() => () => clearDeleteConfirmTimer(), [clearDeleteConfirmTimer]);
 
   return {
     historyRootRef,
     contextMenuRef,
-    contextMenuState,
+    contextMenuState: effectiveContextMenuState,
     openContextMenu,
     closeContextMenu,
     armDeleteConfirm,

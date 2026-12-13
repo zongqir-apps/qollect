@@ -3,9 +3,11 @@ import { useTranslation } from 'react-i18next';
 
 function PdfPreview({ src }) {
   const { t } = useTranslation();
+  const containerRef = useRef(null);
   const canvasRef = useRef(null);
-  const [error, setError] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [renderStatus, setRenderStatus] = useState({ src: null, error: false });
+  const loading = renderStatus.src !== src;
+  const error = renderStatus.src === src ? renderStatus.error : false;
 
   useEffect(() => {
     let cancelled = false;
@@ -13,56 +15,69 @@ function PdfPreview({ src }) {
     let loadingTask = null;
     let renderTask = null;
 
-    setLoading(true);
-    setError(false);
-
     (async () => {
       try {
         const pdfjsLib = await import('pdfjs-dist');
+        if (cancelled) return;
         pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-          'pdfjs-dist/build/pdf.worker.mjs',
-          import.meta.url
+          'pdfjs-dist/build/pdf.worker.min.mjs',
+          import.meta.url,
         ).toString();
 
         loadingTask = pdfjsLib.getDocument(src);
         pdfDoc = await loadingTask.promise;
-        if (cancelled) {
-          void pdfDoc.destroy();
-          return;
-        }
+        if (cancelled) return;
 
         const page = await pdfDoc.getPage(1);
-        if (cancelled) {
-          void pdfDoc.destroy();
-          return;
-        }
+        if (cancelled) return;
 
         const canvas = canvasRef.current;
-        if (!canvas) {
-          void pdfDoc.destroy();
+        if (!canvas) return;
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          if (!cancelled) {
+            setRenderStatus({ src, error: true });
+          }
           return;
         }
 
-        // Scale to fit ~400px width
-        const desiredWidth = 400;
+        const containerWidth = containerRef.current?.clientWidth || 0;
+        const desiredCssWidth = containerWidth > 0 ? Math.min(480, Math.max(220, containerWidth - 16)) : 400;
+        const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
         const unscaledViewport = page.getViewport({ scale: 1 });
-        const scale = desiredWidth / unscaledViewport.width;
-        const viewport = page.getViewport({ scale });
+        const cssScale = desiredCssWidth / unscaledViewport.width;
+        const cssViewport = page.getViewport({ scale: cssScale });
+        const renderViewport = page.getViewport({ scale: cssScale * dpr });
 
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
+        canvas.width = Math.max(1, Math.floor(renderViewport.width));
+        canvas.height = Math.max(1, Math.floor(renderViewport.height));
+        canvas.style.width = `${Math.floor(cssViewport.width)}px`;
+        canvas.style.height = 'auto';
+        canvas.style.maxWidth = '100%';
 
         renderTask = page.render({
-          canvasContext: canvas.getContext('2d'),
-          viewport,
+          canvas,
+          canvasContext: ctx,
+          viewport: renderViewport,
         });
         await renderTask.promise;
 
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setRenderStatus({ src, error: false });
+        }
       } catch {
         if (!cancelled) {
-          setError(true);
-          setLoading(false);
+          setRenderStatus({ src, error: true });
+        }
+      } finally {
+        // Always release PDF document & worker memory after first-page rasterization or error.
+        const docToDestroy = pdfDoc;
+        pdfDoc = null;
+        if (docToDestroy) {
+          try {
+            void docToDestroy.destroy()?.catch?.(() => {});
+          } catch {}
         }
       }
     })();
@@ -88,7 +103,7 @@ function PdfPreview({ src }) {
   }
 
   return (
-    <div className="file-preview-pdf">
+    <div ref={containerRef} className="file-preview-pdf">
       <canvas ref={canvasRef} style={{ display: loading ? 'none' : 'block' }} />
       {loading && <div className="file-preview-loading">{t('filePreview.loading')}</div>}
       {!loading && <div className="file-preview-pdf-hint">{t('filePreview.pdfFirstPage')}</div>}

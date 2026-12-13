@@ -1,55 +1,50 @@
 import { invoke } from '@tauri-apps/api/core';
-import { persistHistoryStreamEnabled } from './historyStreamVisibility';
+import { persistHistoryStreamEnabled } from './historyStreamVisibility.js';
 
-export const createPanelVisibilityActions = (set, get) => ({
-  setWorkbenchPanelEnabled: (v) => {
-    const nextPanelEnabled = Boolean(v);
-    const updates = { workbenchPanelEnabled: nextPanelEnabled };
-    if (!nextPanelEnabled) {
-      Object.assign(updates, { hoverPreviewItem: null, hoverPreviewPosition: null });
-    }
-    set(updates);
-  },
+export const createPanelVisibilityActions = (set, get) => {
+  /** @type {Promise<any>} */
+  let rightPanelPersistQueue = Promise.resolve();
 
-  toggleWorkbenchPanel: async () => {
-    const next = !get().workbenchPanelEnabled;
-    get().setWorkbenchPanelEnabled(next);
-    try {
-      const generalConfig = await invoke('get_general_config');
-      await invoke('update_general_config', {
-        config: { ...generalConfig, workbench_panel_enabled: next },
-      });
-    } catch (error) {
-      console.error('persist workbench panel visibility failed:', error);
-    }
-  },
+  return ({
+    setRightPanelEnabled: (v) => {
+      const next = Boolean(v);
+      set((state) => (state.rightPanelEnabled === next ? {} : { rightPanelEnabled: next }));
+    },
 
-  setHistoryStreamEnabled: (v) => {
-    const next = Boolean(v);
-    const state = get();
-    if (state.isMiniMode && !next) {
-      return;
-    }
-    const updates = { historyStreamEnabled: next };
-    if (!next && !state.workbenchPanelEnabled) {
-      updates.workbenchPanelEnabled = true;
-    }
-    set(updates);
-    persistHistoryStreamEnabled(next);
-  },
+    toggleRightPanel: async () => {
+      const next = !get().rightPanelEnabled;
+      get().setRightPanelEnabled(next);
+      rightPanelPersistQueue = rightPanelPersistQueue
+        .catch(() => undefined)
+        .then(async () => {
+          const desired = Boolean(get().rightPanelEnabled);
+          try {
+            const generalConfig = await invoke('get_general_config');
+            await invoke('update_general_config', {
+              // Legacy compatibility: Rust GeneralConfig persists this flag as `workbench_panel_enabled`.
+              config: { ...generalConfig, workbench_panel_enabled: desired },
+            });
+          } catch (error) {
+            console.error('persist right panel visibility failed:', error);
+          }
+        });
+      return rightPanelPersistQueue;
+    },
 
-  toggleHistoryStream: () => {
-    const state = get();
-    if (state.isMiniMode) return;
-    const visibleNow = state.historyStreamEnabled || !state.workbenchPanelEnabled;
-    get().setHistoryStreamEnabled(!visibleNow);
-  },
-
-  setHoverPreview: (item, position) => {
-    set({ hoverPreviewItem: item, hoverPreviewPosition: position });
-  },
-
-  clearHoverPreview: () => {
-    set({ hoverPreviewItem: null, hoverPreviewPosition: null });
-  },
-});
+    setHistoryStreamEnabled: (v, options = {}) => {
+      const next = Boolean(v);
+      const state = get();
+      if (state.isMiniMode && !next) {
+        return;
+      }
+      const updates = { historyStreamEnabled: next };
+      if (!next && !state.rightPanelEnabled) {
+        updates.rightPanelEnabled = true;
+      }
+      set(updates);
+      if (options?.persist !== false) {
+        persistHistoryStreamEnabled(next);
+      }
+    },
+  });
+};

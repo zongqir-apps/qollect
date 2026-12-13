@@ -1,123 +1,126 @@
-import { invoke } from '@tauri-apps/api/core';
-import { QUICK_INPUT_SOURCE } from '../../utils/sourceConstants';
-import { hydrateItemIfNeeded, itemNeedsHydration } from './itemHydration';
-import { buildItemDerivations } from './itemsIndex';
+import {
+  hydrateItemIfNeeded,
+  itemNeedsHydration,
+  mergeHydratedItemPayload,
+} from './itemHydration.js';
+import { mutateItemSerialized } from './itemMutationHelper.js';
 
-export const createEditModalActions = (set, get) => ({
-  openEditModal: (item = null, options = {}) => {
-    const initialFocus = options?.initialFocus === 'note' ? 'note' : 'content';
-    if (item) {
-      set({
-        editModalMode: 'edit',
-        editingItem: item,
-        editModalInitialFocus: initialFocus,
-        showEditModal: true,
-      });
-      if (itemNeedsHydration(item)) {
-        const editingId = item.id;
-        hydrateItemIfNeeded(item)
-          .then((fullItem) => {
-            if (!fullItem?.id || fullItem.id !== editingId) return;
-            set((state) => {
-              if (!state.showEditModal || state.editModalMode !== 'edit' || state.editingItem?.id !== editingId) return {};
-              return { editingItem: fullItem };
-            });
-          })
-          .catch((error) => {
-            console.warn('[ItemHydration] edit hydration failed:', error);
-          });
-      }
-    } else {
-      set({
-        editModalMode: 'new',
-        editingItem: null,
-        editModalInitialFocus: null,
-        showEditModal: true,
-      });
-    }
-  },
+export const createEditModalActions = (set, get) => {
+  let editHydrateSeq = 0;
 
-  handleEditModalSave: async (data) => {
-    const { editModalMode, editingItem, loadItems } = get();
-    try {
-      if (editModalMode === 'new') {
-        const itemId = await invoke('add_clipboard_item_manual', {
-          content: data.content,
-          contentType: 'text',
-          source: QUICK_INPUT_SOURCE,
-          autoFavorite: false,
+  return ({
+    openEditModal: (item = null, options = {}) => {
+      const initialFocus = options?.initialFocus === 'note' ? 'note' : 'content';
+      editHydrateSeq += 1;
+      const reqSeq = editHydrateSeq;
+      const reqLockEpoch = get().lockEpoch;
+
+      if (item?.id) {
+        set({
+          editingItem: item,
+          editModalInitialFocus: initialFocus,
+          showEditModal: true,
         });
-        if (data.tags.length > 0 || data.note) {
-          const newItem = await invoke('get_item_by_id', { id: itemId });
-          if (newItem) {
-            const updatedItem = {
-              ...newItem,
-              user_note: data.note,
-              tags: JSON.stringify(data.tags),
-              updated_at: Math.floor(Date.now() / 1000),
-            };
-            await invoke('update_item', { item: updatedItem });
-          }
+        if (itemNeedsHydration(item)) {
+          const editingId = item.id;
+          hydrateItemIfNeeded(item)
+            .then((fullItem) => {
+              if (editHydrateSeq !== reqSeq || get().lockEpoch !== reqLockEpoch) return;
+              if (!fullItem?.id || fullItem.id !== editingId) return;
+              set((state) => {
+                if (!state.showEditModal || state.editingItem?.id !== editingId) return {};
+                return {
+                  editingItem: mergeHydratedItemPayload(state.editingItem, fullItem),
+                };
+              });
+            })
+            .catch((error) => {
+              console.warn('[ItemHydration] edit hydration failed:', error);
+            });
         }
       } else {
-        let baseItem = editingItem;
-        if (itemNeedsHydration(baseItem)) {
-          const hydrated = await hydrateItemIfNeeded(baseItem);
-          if (hydrated?.id === baseItem.id) {
-            baseItem = hydrated;
-          }
-        }
-        const canApplyContentEdit = data.contentEdited !== false && !baseItem.content_truncated;
-        const nextContent = canApplyContentEdit && data.content != null
-          ? data.content
-          : baseItem.content;
-        const contentUpdated = canApplyContentEdit && nextContent !== baseItem.content;
-        const updatedAt = Math.floor(Date.now() / 1000);
-        const updatedItem = {
-          ...baseItem,
-          content: nextContent,
-          content_updated: contentUpdated,
-          content_truncated: baseItem.content_truncated && !canApplyContentEdit,
-          user_note: data.note,
-          tags: JSON.stringify(data.tags),
-          updated_at: updatedAt,
-        };
-        await invoke('update_item', { item: updatedItem });
-        set((state) => {
-          const nextItems = state.items.map((candidate) => (
-            candidate.id === updatedItem.id
-              ? {
-                ...candidate,
-                content: updatedItem.content,
-                content_updated: updatedItem.content_updated,
-                content_truncated: updatedItem.content_truncated,
-                user_note: updatedItem.user_note,
-                tags: updatedItem.tags,
-                updated_at: updatedAt,
-              }
-              : candidate
-          ));
-          return {
-            items: nextItems,
-            ...buildItemDerivations(nextItems),
-            previewItem: state.previewItem?.id === updatedItem.id
-              ? {
-                ...state.previewItem,
-                ...updatedItem,
-              }
-              : state.previewItem,
-            itemsRevision: state.itemsRevision + 1,
-          };
+        // Unified quick-capture entry: route new-note creation to QuickNoteOverlay.
+        set({
+          isQuickInputOpen: true,
+          showEditModal: false,
+          editingItem: null,
+          editModalInitialFocus: null,
         });
       }
-      await loadItems();
-      set({ showEditModal: false, editingItem: null, editModalInitialFocus: null });
-    } catch (error) {
-      console.error('保存失败:', error);
-    }
-  },
+    },
 
-  handleEditModalCancel: () => {
-    set({ showEditModal: false, editingItem: null, editModalInitialFocus: null });
-  },
-});
+    handleEditModalSave: async (data) => {
+      const { editingItem } = get();
+      if (!editingItem?.id) {
+        throw new Error('No item selected for editing');
+      }
+      try {
+        await mutateItemSerialized({
+          itemId: editingItem.id,
+          fallbackItem: editingItem,
+          get,
+          set,
+          reorder: true,
+          mutate: async (baseItem) => {
+            let resolvedBase = baseItem;
+            if (itemNeedsHydration(resolvedBase)) {
+              const hydrated = await hydrateItemIfNeeded(resolvedBase);
+              if (hydrated?.id === resolvedBase.id) {
+                resolvedBase = hydrated;
+              }
+            }
+            const canApplyContentEdit = data.contentEdited !== false && !resolvedBase.content_truncated;
+            const nextContent = canApplyContentEdit && data.content != null
+              ? data.content
+              : resolvedBase.content;
+            const contentUpdated = canApplyContentEdit && nextContent !== resolvedBase.content;
+            const updatedAt = Math.floor(Date.now() / 1000);
+            const normalizedNote = typeof data.note === 'string' ? data.note.trim() : '';
+            const nextTags = JSON.stringify(Array.isArray(data.tags) ? data.tags : []);
+            const nextTruncated = Boolean(resolvedBase.content_truncated) && !canApplyContentEdit;
+            const updatedItem = {
+              ...resolvedBase,
+              content: nextContent,
+              ...(contentUpdated ? { original_content: nextContent } : {}),
+              content_updated: contentUpdated,
+              content_truncated: nextTruncated,
+              user_note: normalizedNote,
+              tags: nextTags,
+              updated_at: updatedAt,
+            };
+            return {
+              changed: true,
+              updatedItem,
+              statePatch: {
+                content: updatedItem.content,
+                ...(contentUpdated ? { original_content: nextContent } : {}),
+                content_updated: false,
+                content_truncated: nextTruncated,
+                user_note: normalizedNote,
+                tags: nextTags,
+                updated_at: updatedAt,
+              },
+            };
+          },
+          buildExtraState: (state, updatedItem) => (
+            state.editingItem?.id === updatedItem.id
+              ? {
+                showEditModal: false,
+                editingItem: null,
+                editModalInitialFocus: null,
+              }
+              : {}
+          ),
+        });
+      } catch (error) {
+        console.error('保存失败:', error);
+        throw error;
+      }
+    },
+
+    handleEditModalCancel: () => {
+      editHydrateSeq += 1;
+      set({ showEditModal: false, editingItem: null, editModalInitialFocus: null });
+    },
+  });
+};

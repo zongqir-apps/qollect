@@ -1,11 +1,12 @@
 import { useCallback, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import DiagnosticsDoctorCard from './DiagnosticsDoctorCard';
+import useIsMounted from '../hooks/useIsMounted';
 
 function DataSecurityDataSection({
   t,
   generalConfig,
-  setGeneralConfig,
+  generalConfigLoaded = true,
+  patchGeneralConfig,
   getWheelNextNumber,
   exportIncludeImages,
   setExportIncludeImages,
@@ -35,19 +36,49 @@ function DataSecurityDataSection({
   setClearDataResult,
   clearDataResult,
 }) {
+  const mountedRef = useIsMounted();
   const [cleanupConfigError, setCleanupConfigError] = useState('');
+  const [maxItemsOverride, setMaxItemsOverride] = useState(null);
+  const [maxAgeDaysOverride, setMaxAgeDaysOverride] = useState(null);
+  const maxItemsDraft = maxItemsOverride ?? String(generalConfig.cleanup_max_items ?? 50000);
+  const maxAgeDaysDraft = maxAgeDaysOverride ?? String(generalConfig.cleanup_max_age_days ?? 90);
 
-  const persistCleanupConfig = useCallback((updated) => {
-    const previous = generalConfig;
+  const persistCleanupPatch = useCallback(async (patch) => {
     setCleanupConfigError('');
-    setGeneralConfig(updated);
-    invoke('update_general_config', { config: updated }).catch((err) => {
-      console.error('[DataSecurityDataSection] update_general_config failed:', err);
-      setGeneralConfig(previous);
+    const result = await patchGeneralConfig(patch);
+    if (!result.ok && !result.skipped) {
+      console.error('[DataSecurityDataSection] update_general_config failed:', result.error);
+      const err = result.error;
       const message = typeof err === 'string' ? err : (err?.message || String(err));
-      setCleanupConfigError(message);
-    });
-  }, [generalConfig, setGeneralConfig]);
+      if (mountedRef.current) {
+        setCleanupConfigError(message);
+      }
+    }
+  }, [mountedRef, patchGeneralConfig]);
+
+  const commitMaxItemsDraft = useCallback(() => {
+    const fallback = generalConfig.cleanup_max_items ?? 50000;
+    const parsed = parseInt(maxItemsDraft.trim(), 10);
+    const nextValue = Number.isFinite(parsed)
+      ? Math.max(100, Math.min(999999, parsed))
+      : fallback;
+    setMaxItemsOverride(null);
+    if (nextValue !== generalConfig.cleanup_max_items) {
+      void persistCleanupPatch({ cleanup_max_items: nextValue });
+    }
+  }, [generalConfig.cleanup_max_items, maxItemsDraft, persistCleanupPatch]);
+
+  const commitMaxAgeDaysDraft = useCallback(() => {
+    const fallback = generalConfig.cleanup_max_age_days ?? 90;
+    const parsed = parseInt(maxAgeDaysDraft.trim(), 10);
+    const nextValue = Number.isFinite(parsed)
+      ? Math.max(1, Math.min(3650, parsed))
+      : fallback;
+    setMaxAgeDaysOverride(null);
+    if (nextValue !== generalConfig.cleanup_max_age_days) {
+      void persistCleanupPatch({ cleanup_max_age_days: nextValue });
+    }
+  }, [generalConfig.cleanup_max_age_days, maxAgeDaysDraft, persistCleanupPatch]);
 
   return (
     <div className="settings-content domain-section">
@@ -59,8 +90,9 @@ function DataSecurityDataSection({
             <input
               type="checkbox"
               checked={generalConfig.auto_cleanup_enabled}
+              disabled={!generalConfigLoaded}
               onChange={(e) => {
-                persistCleanupConfig({ ...generalConfig, auto_cleanup_enabled: e.target.checked });
+                void persistCleanupPatch({ auto_cleanup_enabled: e.target.checked });
               }}
             />
             <span className="toggle-slider" />
@@ -76,10 +108,17 @@ function DataSecurityDataSection({
                 type="number"
                 min={100}
                 max={999999}
-                value={generalConfig.cleanup_max_items}
+                value={maxItemsDraft}
+                disabled={!generalConfigLoaded}
                 onChange={(e) => {
-                  const value = Math.max(100, Math.min(999999, parseInt(e.target.value, 10) || 100));
-                  persistCleanupConfig({ ...generalConfig, cleanup_max_items: value });
+                  setMaxItemsOverride(e.target.value);
+                }}
+                onBlur={commitMaxItemsDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitMaxItemsDraft();
+                  }
                 }}
                 onWheel={(e) => {
                   e.preventDefault();
@@ -94,9 +133,11 @@ function DataSecurityDataSection({
                     deltaY: e.deltaY,
                   });
                   if (value === currentValue) return;
-                  persistCleanupConfig({ ...generalConfig, cleanup_max_items: value });
+                  setMaxItemsOverride(null);
+                  void persistCleanupPatch({ cleanup_max_items: value });
                 }}
                 className="setting-input compact"
+                aria-label={t('settings.general.cleanupMaxItems')}
               />
             </div>
             <small className="setting-hint">{t('settings.general.cleanupMaxItemsHint')}</small>
@@ -107,10 +148,17 @@ function DataSecurityDataSection({
                 type="number"
                 min={1}
                 max={3650}
-                value={generalConfig.cleanup_max_age_days}
+                value={maxAgeDaysDraft}
+                disabled={!generalConfigLoaded}
                 onChange={(e) => {
-                  const value = Math.max(1, Math.min(3650, parseInt(e.target.value, 10) || 90));
-                  persistCleanupConfig({ ...generalConfig, cleanup_max_age_days: value });
+                  setMaxAgeDaysOverride(e.target.value);
+                }}
+                onBlur={commitMaxAgeDaysDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitMaxAgeDaysDraft();
+                  }
                 }}
                 onWheel={(e) => {
                   e.preventDefault();
@@ -124,9 +172,11 @@ function DataSecurityDataSection({
                     deltaY: e.deltaY,
                   });
                   if (value === currentValue) return;
-                  persistCleanupConfig({ ...generalConfig, cleanup_max_age_days: value });
+                  setMaxAgeDaysOverride(null);
+                  void persistCleanupPatch({ cleanup_max_age_days: value });
                 }}
                 className="setting-input compact"
+                aria-label={t('settings.general.cleanupMaxAgeDays')}
               />
             </div>
             <small className="setting-hint">{t('settings.general.cleanupMaxAgeDaysHint')}</small>
@@ -146,6 +196,7 @@ function DataSecurityDataSection({
             <input
               type="checkbox"
               checked={exportIncludeImages}
+              disabled={exporting || importing}
               onChange={(e) => setExportIncludeImages(e.target.checked)}
             />
             <span className="toggle-slider" />
@@ -157,6 +208,7 @@ function DataSecurityDataSection({
             <input
               type="checkbox"
               checked={exportEncrypt}
+              disabled={exporting || importing}
               onChange={(e) => {
                 setExportEncrypt(e.target.checked);
                 setExportPassword('');
@@ -171,15 +223,19 @@ function DataSecurityDataSection({
             <input
               type="password"
               value={exportPassword}
+              disabled={exporting}
               onChange={(e) => setExportPassword(e.target.value)}
               placeholder={t('export.password')}
+              aria-label={t('export.password')}
               className="setting-input"
             />
             <input
               type="password"
               value={exportConfirmPassword}
+              disabled={exporting}
               onChange={(e) => setExportConfirmPassword(e.target.value)}
               placeholder={t('export.confirmPassword')}
+              aria-label={t('export.confirmPassword')}
               className="setting-input"
             />
           </div>
@@ -188,6 +244,7 @@ function DataSecurityDataSection({
 
       <div className="setting-btn-row">
         <button
+          type="button"
           className="test-btn"
           onClick={handleExport}
           disabled={exporting || importing}
@@ -195,13 +252,14 @@ function DataSecurityDataSection({
           {exporting ? t('export.exporting') : t('export.export')}
         </button>
         <button
+          type="button"
           className="test-btn secondary"
           onClick={() => {
             setImportNeedPassword(false);
             setImportPassword('');
             setImportFilePath(null);
             setImportResult(null);
-            handleImport(null, null);
+            void handleImport(null, null);
           }}
           disabled={exporting || importing}
         >
@@ -214,16 +272,21 @@ function DataSecurityDataSection({
           <input
             type="password"
             value={importPassword}
+            disabled={importing}
             onChange={(e) => setImportPassword(e.target.value)}
             placeholder={t('export.password')}
+            aria-label={t('export.password')}
             className="setting-input"
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && importPassword) handleImport(importPassword, importFilePath);
+              if (e.key === 'Enter' && importPassword && !importing) {
+                void handleImport(importPassword, importFilePath);
+              }
             }}
           />
           <button
+            type="button"
             className="test-btn"
-            onClick={() => handleImport(importPassword, importFilePath)}
+            onClick={() => void handleImport(importPassword, importFilePath)}
             disabled={!importPassword || importing}
           >
             {t('export.import')}
@@ -232,7 +295,10 @@ function DataSecurityDataSection({
       )}
 
       {(exportResult || importResult) && (
-        <small className={`setting-status ${(exportResult || importResult)?.success ? 'success' : 'error'}`}>
+        <small
+          className={`setting-status ${(exportResult || importResult)?.success ? 'success' : 'error'}`}
+          role={(exportResult || importResult)?.success ? 'status' : 'alert'}
+        >
           {(exportResult || importResult)?.message}
         </small>
       )}
@@ -240,12 +306,13 @@ function DataSecurityDataSection({
       <DiagnosticsDoctorCard t={t} />
 
       <div className="clear-data-zone">
-        <label className="setting-label clear-data-title">{t('export.clearData')}</label>
+        <span className="setting-label clear-data-title">{t('export.clearData')}</span>
         <small className="setting-hint-block clear-data-warning">
           {t('export.clearDataWarning')}
         </small>
         <div className="setting-btn-row clear-data-actions">
           <button
+            type="button"
             className={`test-btn ${clearDataConfirm ? 'danger' : 'secondary'}`}
             onClick={handleClearAllData}
             disabled={clearing || exporting || importing}
@@ -254,6 +321,7 @@ function DataSecurityDataSection({
           </button>
           {clearDataConfirm && (
             <button
+              type="button"
               className="test-btn"
               onClick={() => {
                 setClearDataConfirm(false);
@@ -266,7 +334,10 @@ function DataSecurityDataSection({
           )}
         </div>
         {clearDataResult && (
-          <small className={`setting-status clear-data-status ${clearDataResult.success ? 'success' : 'error'}`}>
+          <small
+            className={`setting-status clear-data-status ${clearDataResult.success ? 'success' : 'error'}`}
+            role={clearDataResult.success ? 'status' : 'alert'}
+          >
             {clearDataResult.message}
           </small>
         )}

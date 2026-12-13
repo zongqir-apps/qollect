@@ -2,7 +2,7 @@
   position: fixed;
   inset: 0;
   background: var(--shadow-overlay);
-  z-index: 9999;
+  z-index: var(--z-modal);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -52,7 +52,7 @@
   flex-direction: column;
   align-items: center;
   min-height: 200px;
-  justify-content: center;
+  justify-content: safe center;
 }
 
 .share-loading {
@@ -67,10 +67,26 @@
 .share-spinner {
   width: 32px;
   height: 32px;
-  border: 3px solid color-mix(in srgb, var(--text-on-accent) 12%, transparent);
+  border: 3px solid var(--border-color);
   border-top-color: var(--accent-color);
   border-radius: 50%;
-  animation: share-spin 0.8s linear infinite;
+  animation: share-spin var(--motion-spin) var(--ease-linear) infinite;
+}
+
+.share-cancel-btn {
+  padding: 5px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--control-button-border);
+  background: var(--control-button-bg);
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.share-cancel-btn:hover {
+  background: var(--control-button-hover-bg);
+  color: var(--text-primary);
 }
 
 @keyframes share-spin {
@@ -113,7 +129,8 @@
 }
 
 .share-qr-container {
-  background: #ffffff;
+  --share-qr-bg: #ffffff;
+  background: var(--share-qr-bg);
   border-radius: 12px;
   padding: 12px;
   display: flex;
@@ -386,8 +403,8 @@
 }
 
 .share-email-result.success {
-  background: var(--state-success-bg, rgba(46, 160, 67, 0.15));
-  color: var(--state-success-fg, #3fb950);
+  background: var(--state-success-bg);
+  color: var(--state-success-fg);
 }
 
 .share-email-result.error {
@@ -419,7 +436,13 @@
     padding: 14px 12px;
     min-height: 0;
     flex: 1;
+    justify-content: flex-start;
     overflow-y: auto;
+  }
+
+  .share-modal-body > * {
+    margin-top: auto;
+    margin-bottom: auto;
   }
 
   .share-qr-image {
@@ -428,7 +451,8 @@
   }
 
   .share-copy-link-btn,
-  .share-retry-btn {
+  .share-retry-btn,
+  .share-cancel-btn {
     width: 100%;
     justify-content: center;
   }

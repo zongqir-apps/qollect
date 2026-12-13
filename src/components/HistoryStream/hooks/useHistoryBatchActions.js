@@ -42,6 +42,7 @@ export default function useHistoryBatchActions({
   }, [batchTagInput]);
 
   useEffect(() => {
+    if (!showBatchTagEditor) return undefined;
     let cancelled = false;
     getUserTags(debouncedBatchTagQuery, 120)
       .then((tags) => {
@@ -68,7 +69,7 @@ export default function useHistoryBatchActions({
     return () => {
       cancelled = true;
     };
-  }, [debouncedBatchTagQuery, itemsRevision]);
+  }, [debouncedBatchTagQuery, itemsRevision, showBatchTagEditor]);
 
   const filteredBatchTagSuggestions = useMemo(() => {
     const normalizedInput = batchTagInput.trim().toLowerCase();
@@ -88,9 +89,27 @@ export default function useHistoryBatchActions({
     return [...prefixMatches, ...partialMatches].slice(0, 8);
   }, [backendUserTags, batchTagInput]);
 
+  const hasSelection = selectedItemIds.length > 0;
+  const [prevHasSelection, setPrevHasSelection] = useState(hasSelection);
+  if (hasSelection !== prevHasSelection) {
+    setPrevHasSelection(hasSelection);
+    if (!hasSelection) {
+      setShowBatchTagEditor(false);
+      setBatchTagInput('');
+      setBatchTagActiveSuggestionIndex(-1);
+      setBatchAiFeedback(null);
+    }
+  }
+
+  const effectiveBatchTagActiveSuggestionIndex = (showBatchTagEditor && filteredBatchTagSuggestions.length > 0)
+    ? (batchTagActiveSuggestionIndex >= filteredBatchTagSuggestions.length
+      ? filteredBatchTagSuggestions.length - 1
+      : batchTagActiveSuggestionIndex)
+    : -1;
+
   const activeBatchTagSuggestion =
-    batchTagActiveSuggestionIndex >= 0
-      ? filteredBatchTagSuggestions[batchTagActiveSuggestionIndex] || null
+    effectiveBatchTagActiveSuggestionIndex >= 0
+      ? filteredBatchTagSuggestions[effectiveBatchTagActiveSuggestionIndex] || null
       : null;
 
   const selectedItemsForBatchActions = useMemo(() => {
@@ -162,7 +181,7 @@ export default function useHistoryBatchActions({
         }
         setBatchTagFeedback({
           type: 'error',
-          text: t('multiSelect.addTagFailed', { error: result?.error || 'Unknown error' }),
+          text: t('multiSelect.addTagFailed', { error: result?.error || t('item.unknown') }),
         });
         return;
       }
@@ -228,11 +247,12 @@ export default function useHistoryBatchActions({
     if (targets.length === 0) return;
 
     setBatchFlagPending(true);
+    let succeededCount = 0;
     try {
       for (const item of targets) {
         await invoke('toggle_favorite_item', { id: item.id });
+        succeededCount += 1;
       }
-      await loadItems();
     } catch (error) {
       const message = typeof error === 'string' ? error : (error?.message || String(error));
       setBatchAiFeedback({
@@ -240,6 +260,9 @@ export default function useHistoryBatchActions({
         text: t('multiSelect.batchActionFailed', { error: message }),
       });
     } finally {
+      if (succeededCount > 0) {
+        await loadItems().catch(() => {});
+      }
       setBatchFlagPending(false);
     }
   }, [allSelectedAreFavorite, batchFlagPending, selectedItemsForBatchActions, loadItems, t]);
@@ -339,36 +362,36 @@ export default function useHistoryBatchActions({
 
   const canApplyBatchTag = Boolean(activeBatchTagSuggestion || batchTagInput.trim());
 
+  const prevFilteredItemsRef = useRef(filteredItems);
   useEffect(() => {
-    setFocusedIndex(-1);
-    selectionAnchorIndexRef.current = -1;
+    const prevItems = prevFilteredItemsRef.current;
+    prevFilteredItemsRef.current = filteredItems;
+    setFocusedIndex((prevIndex) => {
+      if (prevIndex < 0) return -1;
+      const prevFocusedItem = Array.isArray(prevItems) ? prevItems[prevIndex] : null;
+      if (!prevFocusedItem?.id) return -1;
+      const nextIndex = filteredItems.findIndex((candidate) => candidate?.id === prevFocusedItem.id);
+      return nextIndex;
+    });
+    if (selectionAnchorIndexRef.current >= 0) {
+      const prevAnchorItem = Array.isArray(prevItems) ? prevItems[selectionAnchorIndexRef.current] : null;
+      selectionAnchorIndexRef.current = prevAnchorItem?.id
+        ? filteredItems.findIndex((candidate) => candidate?.id === prevAnchorItem.id)
+        : -1;
+    }
   }, [filteredItems, setFocusedIndex, selectionAnchorIndexRef]);
 
   useEffect(() => {
     if (selectedItemIds.length > 0) return;
-    setShowBatchTagEditor(false);
-    setBatchTagInput('');
-    setBatchTagActiveSuggestionIndex(-1);
-    setBatchAiFeedback(null);
     selectionAnchorIndexRef.current = -1;
   }, [selectedItemIds.length, selectionAnchorIndexRef]);
 
   useEffect(() => {
-    if (!showBatchTagEditor || filteredBatchTagSuggestions.length === 0) {
-      setBatchTagActiveSuggestionIndex(-1);
-      return;
-    }
-    setBatchTagActiveSuggestionIndex((current) => (
-      current >= filteredBatchTagSuggestions.length ? filteredBatchTagSuggestions.length - 1 : current
-    ));
-  }, [showBatchTagEditor, filteredBatchTagSuggestions.length]);
-
-  useEffect(() => {
-    if (!showBatchTagEditor || batchTagActiveSuggestionIndex < 0) return;
+    if (!showBatchTagEditor || effectiveBatchTagActiveSuggestionIndex < 0) return;
     const activeItem = batchTagSuggestionsRef.current
-      ?.querySelector(`[data-suggestion-index="${batchTagActiveSuggestionIndex}"]`);
+      ?.querySelector(`[data-suggestion-index="${effectiveBatchTagActiveSuggestionIndex}"]`);
     activeItem?.scrollIntoView?.({ block: 'nearest' });
-  }, [showBatchTagEditor, batchTagActiveSuggestionIndex]);
+  }, [showBatchTagEditor, effectiveBatchTagActiveSuggestionIndex]);
 
   useEffect(() => {
     if (!showBatchTagEditor) return undefined;
@@ -406,7 +429,7 @@ export default function useHistoryBatchActions({
     batchTagInput,
     batchTagPending,
     batchTagFeedback,
-    batchTagActiveSuggestionIndex,
+    batchTagActiveSuggestionIndex: effectiveBatchTagActiveSuggestionIndex,
     setBatchTagActiveSuggestionIndex,
     batchAiRunningTask,
     batchAiFeedback,

@@ -1,18 +1,15 @@
 import {
-  buildFilterPayloadFromState,
-  buildWorkbenchFilterPayloadFromState,
-  MAX_FILTER_VIEWS,
-  normalizeFilterPayload,
-  persistSavedFilterViews,
-  persistWorkbenchSavedFilterViews,
-} from './filterViews';
+  COLLECTION_RECENT_SEARCHES_STORAGE_KEY,
+  HISTORY_RECENT_SEARCHES_STORAGE_KEY,
+} from '../../constants/storageKeys.js';
+import { safeRemoveStorageItem } from '../../utils/safeStorage.js';
+import { hasReservedTagPrefix } from '../../utils/tagHelpers.js';
 import {
   persistCollectionRecentSearches,
   persistHistoryRecentSearches,
-  persistWorkbenchRecentSearches,
   recordHistoryRecentSearch,
   removeHistoryRecentSearch,
-} from './searchHistory';
+} from './searchHistory.js';
 
 const resolveBooleanUpdate = (updater, currentValue) => {
   const nextValue = typeof updater === 'function'
@@ -21,322 +18,137 @@ const resolveBooleanUpdate = (updater, currentValue) => {
   return Boolean(nextValue);
 };
 
-export const createFilterActions = (set, get) => ({
-  setSearchQuery: (q) => set({ searchQuery: q }),
-  setCollectionSearchQuery: (q) => set({ collectionSearchQuery: q }),
-  addHistoryRecentSearch: (query) => {
+const createRecentSearchActions = (set, stateKey, storageKey, persistFn) => ({
+  add: (query) => {
     const normalizedQuery = String(query || '').trim();
     if (!normalizedQuery) return [];
-
     let nextEntries = [];
     set((state) => {
-      nextEntries = recordHistoryRecentSearch(state.historyRecentSearches, normalizedQuery);
-      persistHistoryRecentSearches(nextEntries);
-      return {
-        historyRecentSearches: nextEntries,
-      };
-    });
-    return nextEntries;
-  },
-  removeHistoryRecentSearch: (query) => {
-    set((state) => {
-      const nextEntries = removeHistoryRecentSearch(state.historyRecentSearches, query);
-      persistHistoryRecentSearches(nextEntries);
-      return {
-        historyRecentSearches: nextEntries,
-      };
-    });
-  },
-  clearHistoryRecentSearches: () => set(() => {
-    persistHistoryRecentSearches([]);
-    return {
-      historyRecentSearches: [],
-    };
-  }),
-  addCollectionRecentSearch: (query) => {
-    const normalizedQuery = String(query || '').trim();
-    if (!normalizedQuery) return [];
-
-    let nextEntries = [];
-    set((state) => {
-      nextEntries = recordHistoryRecentSearch(state.collectionRecentSearches, normalizedQuery);
-      persistCollectionRecentSearches(nextEntries);
-      return {
-        collectionRecentSearches: nextEntries,
-      };
-    });
-    return nextEntries;
-  },
-  removeCollectionRecentSearch: (query) => {
-    set((state) => {
-      const nextEntries = removeHistoryRecentSearch(state.collectionRecentSearches, query);
-      persistCollectionRecentSearches(nextEntries);
-      return {
-        collectionRecentSearches: nextEntries,
-      };
-    });
-  },
-  clearCollectionRecentSearches: () => set(() => {
-    persistCollectionRecentSearches([]);
-    return {
-      collectionRecentSearches: [],
-    };
-  }),
-  setSelectedType: (t) => set({ selectedType: t }),
-  setSelectedTags: (tags) => set({ selectedTags: tags }),
-  setShowFavoritesOnly: (v) => set((state) => ({
-    showFavoritesOnly: resolveBooleanUpdate(v, state.showFavoritesOnly),
-  })),
-  setShowTagFilter: (v) => set({ showTagFilter: v }),
-  setTagSearchQuery: (q) => set({ tagSearchQuery: q }),
-  setSelectedDateRange: (range) => set({ selectedDateRange: range }),
-  setShowDateFilter: (v) => set({ showDateFilter: v }),
-  setCustomDateStart: (v) => set({ customDateStart: v }),
-  setCustomDateEnd: (v) => set({ customDateEnd: v }),
-  clearDateFilter: () => set({
-    selectedDateRange: null,
-    customDateStart: '',
-    customDateEnd: '',
-    showDateFilter: false,
-  }),
-  setActiveFilterViewId: (id) => set({ activeFilterViewId: id || null }),
-  clearActiveFilterView: () => set({ activeFilterViewId: null }),
-  setWorkbenchSearchQuery: (q) => set({ workbenchSearchQuery: q }),
-  addWorkbenchRecentSearch: (query) => {
-    const normalizedQuery = String(query || '').trim();
-    if (!normalizedQuery) return [];
-
-    let nextEntries = [];
-    set((state) => {
-      nextEntries = recordHistoryRecentSearch(state.workbenchRecentSearches, normalizedQuery);
-      persistWorkbenchRecentSearches(nextEntries);
-      return {
-        workbenchRecentSearches: nextEntries,
-      };
-    });
-    return nextEntries;
-  },
-  removeWorkbenchRecentSearch: (query) => {
-    set((state) => {
-      const nextEntries = removeHistoryRecentSearch(state.workbenchRecentSearches, query);
-      persistWorkbenchRecentSearches(nextEntries);
-      return {
-        workbenchRecentSearches: nextEntries,
-      };
-    });
-  },
-  clearWorkbenchRecentSearches: () => set(() => {
-    persistWorkbenchRecentSearches([]);
-    return {
-      workbenchRecentSearches: [],
-    };
-  }),
-  setWorkbenchSelectedType: (t) => set({ workbenchSelectedType: t }),
-  setWorkbenchSelectedTags: (tags) => set({ workbenchSelectedTags: tags }),
-  setWorkbenchShowFavoritesOnly: (v) => set((state) => ({
-    workbenchShowFavoritesOnly: resolveBooleanUpdate(v, state.workbenchShowFavoritesOnly),
-  })),
-  setWorkbenchSelectedDateRange: (range) => set({ workbenchSelectedDateRange: range }),
-  setWorkbenchCustomDateStart: (v) => set({ workbenchCustomDateStart: v }),
-  setWorkbenchCustomDateEnd: (v) => set({ workbenchCustomDateEnd: v }),
-  clearWorkbenchDateFilter: () => set({
-    workbenchSelectedDateRange: null,
-    workbenchCustomDateStart: '',
-    workbenchCustomDateEnd: '',
-  }),
-  setWorkbenchActiveFilterViewId: (id) => set({ workbenchActiveFilterViewId: id || null }),
-  clearWorkbenchActiveFilterView: () => set({ workbenchActiveFilterViewId: null }),
-
-  saveCurrentFilterView: (name) => {
-    const trimmedName = String(name || '').trim();
-    if (!trimmedName) {
-      return { ok: false, reason: 'empty-name' };
-    }
-
-    const now = Date.now();
-    let savedId = null;
-    set((state) => {
-      const snapshot = buildFilterPayloadFromState(state);
-      const existingIndex = state.savedFilterViews.findIndex(
-        (view) => view.name.toLowerCase() === trimmedName.toLowerCase(),
-      );
-
-      let nextViews;
-      if (existingIndex >= 0) {
-        const existing = state.savedFilterViews[existingIndex];
-        savedId = existing.id;
-        const updated = {
-          ...existing,
-          name: trimmedName,
-          filters: snapshot,
-          updatedAt: now,
-        };
-        nextViews = [
-          updated,
-          ...state.savedFilterViews.filter((_, idx) => idx !== existingIndex),
-        ];
-      } else {
-        savedId = `view_${now}_${Math.random().toString(36).slice(2, 8)}`;
-        nextViews = [
-          {
-            id: savedId,
-            name: trimmedName,
-            filters: snapshot,
-            createdAt: now,
-            updatedAt: now,
-          },
-          ...state.savedFilterViews,
-        ];
+      nextEntries = recordHistoryRecentSearch(state[stateKey], normalizedQuery);
+      if (!state.hasPassword) {
+        persistFn(nextEntries);
       }
-
-      nextViews = nextViews.slice(0, MAX_FILTER_VIEWS);
-      persistSavedFilterViews(nextViews);
-      return {
-        savedFilterViews: nextViews,
-        activeFilterViewId: savedId,
-      };
+      return { [stateKey]: nextEntries };
     });
-
-    return { ok: true, id: savedId };
+    return nextEntries;
   },
-
-  applySavedFilterView: (id) => {
-    const targetId = String(id || '').trim();
-    if (!targetId) return false;
-    const { savedFilterViews } = get();
-    const target = savedFilterViews.find((view) => view.id === targetId);
-    if (!target) return false;
-
-    const payload = normalizeFilterPayload(target.filters);
-    set({
-      ...payload,
-      showTagFilter: false,
-      tagSearchQuery: '',
-      showDateFilter: false,
-      activeFilterViewId: target.id,
-    });
-    return true;
-  },
-
-  deleteSavedFilterView: (id) => {
-    const targetId = String(id || '').trim();
-    if (!targetId) return;
-
+  remove: (query) => {
     set((state) => {
-      const nextViews = state.savedFilterViews.filter((view) => view.id !== targetId);
-      if (nextViews.length === state.savedFilterViews.length) return {};
-      persistSavedFilterViews(nextViews);
-      return {
-        savedFilterViews: nextViews,
-        activeFilterViewId: state.activeFilterViewId === targetId ? null : state.activeFilterViewId,
-      };
-    });
-  },
-
-  saveCurrentWorkbenchFilterView: (name) => {
-    const trimmedName = String(name || '').trim();
-    if (!trimmedName) {
-      return { ok: false, reason: 'empty-name' };
-    }
-
-    const now = Date.now();
-    let savedId = null;
-    set((state) => {
-      const snapshot = buildWorkbenchFilterPayloadFromState(state);
-      const existingIndex = state.workbenchSavedFilterViews.findIndex(
-        (view) => view.name.toLowerCase() === trimmedName.toLowerCase(),
-      );
-
-      let nextViews;
-      if (existingIndex >= 0) {
-        const existing = state.workbenchSavedFilterViews[existingIndex];
-        savedId = existing.id;
-        const updated = {
-          ...existing,
-          name: trimmedName,
-          filters: snapshot,
-          updatedAt: now,
-        };
-        nextViews = [
-          updated,
-          ...state.workbenchSavedFilterViews.filter((_, idx) => idx !== existingIndex),
-        ];
-      } else {
-        savedId = `workbench_view_${now}_${Math.random().toString(36).slice(2, 8)}`;
-        nextViews = [
-          {
-            id: savedId,
-            name: trimmedName,
-            filters: snapshot,
-            createdAt: now,
-            updatedAt: now,
-          },
-          ...state.workbenchSavedFilterViews,
-        ];
+      const nextEntries = removeHistoryRecentSearch(state[stateKey], query);
+      if (!state.hasPassword) {
+        persistFn(nextEntries);
       }
-
-      nextViews = nextViews.slice(0, MAX_FILTER_VIEWS);
-      persistWorkbenchSavedFilterViews(nextViews);
-      return {
-        workbenchSavedFilterViews: nextViews,
-        workbenchActiveFilterViewId: savedId,
-      };
-    });
-
-    return { ok: true, id: savedId };
-  },
-
-  applyWorkbenchSavedFilterView: (id) => {
-    const targetId = String(id || '').trim();
-    if (!targetId) return false;
-    const { workbenchSavedFilterViews } = get();
-    const target = workbenchSavedFilterViews.find((view) => view.id === targetId);
-    if (!target) return false;
-
-    const payload = normalizeFilterPayload(target.filters);
-    set({
-      workbenchSearchQuery: payload.searchQuery,
-      workbenchSelectedType: payload.selectedType,
-      workbenchSelectedTags: payload.selectedTags,
-      workbenchShowFavoritesOnly: payload.showFavoritesOnly,
-      workbenchSelectedDateRange: payload.selectedDateRange,
-      workbenchCustomDateStart: payload.customDateStart,
-      workbenchCustomDateEnd: payload.customDateEnd,
-      workbenchActiveFilterViewId: target.id,
-    });
-    return true;
-  },
-
-  deleteWorkbenchSavedFilterView: (id) => {
-    const targetId = String(id || '').trim();
-    if (!targetId) return;
-
-    set((state) => {
-      const nextViews = state.workbenchSavedFilterViews.filter((view) => view.id !== targetId);
-      if (nextViews.length === state.workbenchSavedFilterViews.length) return {};
-      persistWorkbenchSavedFilterViews(nextViews);
-      return {
-        workbenchSavedFilterViews: nextViews,
-        workbenchActiveFilterViewId: state.workbenchActiveFilterViewId === targetId ? null : state.workbenchActiveFilterViewId,
-      };
+      return { [stateKey]: nextEntries };
     });
   },
-
-  toggleTagFilter: (tag) => {
-    const { selectedTags } = get();
-    set({
-      selectedTags: selectedTags.includes(tag)
-        ? selectedTags.filter((value) => value !== tag)
-        : [...selectedTags, tag],
-    });
-  },
-
-  handleTagClick: (tag) => {
-    const { selectedTags } = get();
-    set({
-      selectedTags: selectedTags.includes(tag)
-        ? selectedTags.filter((value) => value !== tag)
-        : [...selectedTags, tag],
-    });
-  },
+  clear: () => set((state) => {
+    if (state.hasPassword) {
+      safeRemoveStorageItem(storageKey);
+    } else {
+      persistFn([]);
+    }
+    return { [stateKey]: [] };
+  }),
 });
+
+export const createFilterActions = (set, get) => {
+  const historyRecent = createRecentSearchActions(
+    set,
+    'historyRecentSearches',
+    HISTORY_RECENT_SEARCHES_STORAGE_KEY,
+    persistHistoryRecentSearches,
+  );
+  const collectionRecent = createRecentSearchActions(
+    set,
+    'collectionRecentSearches',
+    COLLECTION_RECENT_SEARCHES_STORAGE_KEY,
+    persistCollectionRecentSearches,
+  );
+
+  const toggleTagFilter = (tag) => {
+    const normalized = typeof tag === 'string' ? tag.trim() : '';
+    if (!normalized) return;
+    const { selectedTags } = get();
+    set({
+      selectedTags: selectedTags.includes(normalized)
+        ? selectedTags.filter((value) => value !== normalized)
+        : [...selectedTags, normalized],
+      selectedItemIds: [],
+      focusedIndex: -1,
+    });
+  };
+
+  return {
+    setSearchQuery: (q) => set((state) => (
+      state.searchQuery === q ? {} : { searchQuery: q, selectedItemIds: [], focusedIndex: -1 }
+    )),
+    setCollectionSearchQuery: (q) => set((state) => (
+      state.collectionSearchQuery === q ? {} : { collectionSearchQuery: q, selectedItemIds: [], focusedIndex: -1 }
+    )),
+    setCollectionSelectedType: (t) => set((state) => (
+      state.collectionSelectedType === t ? {} : { collectionSelectedType: t, selectedItemIds: [], focusedIndex: -1 }
+    )),
+    addHistoryRecentSearch: historyRecent.add,
+    removeHistoryRecentSearch: historyRecent.remove,
+    clearHistoryRecentSearches: historyRecent.clear,
+    addCollectionRecentSearch: collectionRecent.add,
+    removeCollectionRecentSearch: collectionRecent.remove,
+    clearCollectionRecentSearches: collectionRecent.clear,
+    setSelectedType: (t) => set((state) => (
+      state.selectedType === t ? {} : { selectedType: t, selectedItemIds: [], focusedIndex: -1 }
+    )),
+    setSelectedTags: (tags) => set((state) => {
+      const next = Array.isArray(tags) ? tags : [];
+      if (next.length === state.selectedTags.length && next.every((v, i) => v === state.selectedTags[i])) {
+        return {};
+      }
+      return { selectedTags: next, selectedItemIds: [], focusedIndex: -1 };
+    }),
+    setCollectionSelectedTags: (tagsOrUpdater) => set((state) => {
+      const current = Array.isArray(state.collectionSelectedTags) ? state.collectionSelectedTags : [];
+      const rawNext = typeof tagsOrUpdater === 'function' ? tagsOrUpdater(current) : tagsOrUpdater;
+      const next = Array.isArray(rawNext) ? rawNext : [];
+      if (next.length === current.length && next.every((v, i) => v === current[i])) {
+        return {};
+      }
+      return { collectionSelectedTags: next, selectedItemIds: [], focusedIndex: -1 };
+    }),
+    toggleCollectionTag: (tag) => {
+      const normalized = typeof tag === 'string' ? tag.trim() : '';
+      // Collection tag rail only filters user tags (never inject system/AI tags or phantom Mini filters).
+      if (!normalized || hasReservedTagPrefix(normalized)) return;
+      set((state) => {
+        if (state.isMiniMode) return {};
+        const current = Array.isArray(state.collectionSelectedTags) ? state.collectionSelectedTags : [];
+        return {
+          collectionSelectedTags: current.includes(normalized)
+            ? current.filter((value) => value !== normalized)
+            : [...current, normalized],
+          selectedItemIds: [],
+          focusedIndex: -1,
+        };
+      });
+    },
+    setShowFavoritesOnly: (v) => set((state) => {
+      const next = resolveBooleanUpdate(v, state.showFavoritesOnly);
+      if (next === state.showFavoritesOnly) return {};
+      return {
+        showFavoritesOnly: next,
+        selectedItemIds: [],
+        focusedIndex: -1,
+        ...(next ? { showTagFilter: false, tagSearchQuery: '' } : {}),
+      };
+    }),
+    setShowTagFilter: (v) => set((state) => {
+      const next = Boolean(v);
+      if (state.showTagFilter === next) return {};
+      return next ? { showTagFilter: true } : { showTagFilter: false, tagSearchQuery: '' };
+    }),
+    setTagSearchQuery: (q) => set((state) => (
+      state.tagSearchQuery === q ? {} : { tagSearchQuery: q }
+    )),
+    toggleTagFilter,
+    // Alias kept for backwards compatibility across view components
+    handleTagClick: toggleTagFilter,
+  };
+};

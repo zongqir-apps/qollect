@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { check } from '@tauri-apps/plugin-updater';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { useTranslation } from 'react-i18next';
-import { X } from 'lucide-react';
 import useAppStore from './store/useAppStore';
-import { createUpdaterProgressHandler } from './utils/updaterProgress';
+import { safeSetStorageItem } from './utils/safeStorage';
+import useIsMounted from './components/hooks/useIsMounted';
+import useModalLayer from './components/hooks/useModalLayer';
 import DataSecurityDataSection from './components/Settings/DataSecurityDataSection';
 import DataSecuritySecuritySection from './components/Settings/DataSecuritySecuritySection';
 import IntegrationsShareSection from './components/Settings/IntegrationsShareSection';
@@ -14,27 +13,14 @@ import IntegrationsCoreSection from './components/Settings/IntegrationsCoreSecti
 import GeneralSection from './components/Settings/GeneralSection';
 import ShortcutsSection from './components/Settings/ShortcutsSection';
 import SettingsTabNav from './components/Settings/SettingsTabNav';
+import SettingsSearchHeader from './components/Settings/SettingsSearchHeader';
 import AboutSection from './components/Settings/AboutSection';
 import useShortcutSettings from './components/Settings/hooks/useShortcutSettings';
 import useIntegrationsSettings from './components/Settings/hooks/useIntegrationsSettings';
+import useSettingsSearch, { SETTINGS_SEARCH_ANCHOR } from './components/Settings/hooks/useSettingsSearch';
+import useDataSecurityActions from './components/Settings/hooks/useDataSecurityActions';
+import useGeneralConfigPatcher from './components/Settings/hooks/useGeneralConfigPatcher';
 import './Settings.css';
-
-const SETTINGS_SEARCH_ANCHOR = {
-  general: 'general-main',
-  shortcuts: 'shortcuts-main',
-  integrationsCore: 'integrations-core',
-  integrationsShare: 'integrations-share',
-  data: 'data-security-data',
-  security: 'data-security-security',
-  about: 'about-main',
-};
-
-const normalizeSearchText = (value) => (
-  String(value || '')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim()
-);
 
 const VALID_SETTINGS_TABS = new Set(['general', 'shortcuts', 'integrations', 'dataSecurity', 'about']);
 
@@ -50,177 +36,58 @@ const normalizeSettingsTab = (tab) => {
   return 'general';
 };
 
+const clampNumber = (value, min, max) => Math.min(max, Math.max(min, value));
+
+const parseInteger = (rawValue, fallback) => {
+  const parsed = parseInt(rawValue, 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+const getWheelNextNumber = ({
+  rawValue,
+  fallback,
+  min,
+  max,
+  step = 1,
+  deltaY,
+}) => {
+  const current = clampNumber(parseInteger(rawValue, fallback), min, max);
+  if (deltaY === 0) return current;
+  const direction = deltaY < 0 ? 1 : -1;
+  return clampNumber(current + (direction * step), min, max);
+};
+
 function Settings({ onClose, themeMode, onThemeModeChange, onConfigChange }) {
   const { t, i18n } = useTranslation();
-  const settingsInitialTab = useAppStore(s => s.settingsInitialTab);
-  const [activeTab, setActiveTab] = useState(() => normalizeSettingsTab(settingsInitialTab));
-  const settingsPanelsRef = useRef(null);
-  const [settingsSearchQuery, setSettingsSearchQuery] = useState('');
-  const [pendingSearchTarget, setPendingSearchTarget] = useState(null);
-  const [settingsSearchDropdownOpen, setSettingsSearchDropdownOpen] = useState(false);
-  const [settingsSearchActiveIndex, setSettingsSearchActiveIndex] = useState(0);
-
+  const tRef = useRef(t);
   useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
+  const mountedRef = useIsMounted();
+  const dialogRef = useRef(null);
+  const settingsInitialTab = useAppStore((s) => s.settingsInitialTab);
+  const [prevInitialTab, setPrevInitialTab] = useState(settingsInitialTab);
+  const [activeTab, setActiveTabState] = useState(() => normalizeSettingsTab(settingsInitialTab));
+  const settingsPanelsRef = useRef(null);
+  const [settingsSaveError, setSettingsSaveError] = useState('');
+  const [generalConfigLoaded, setGeneralConfigLoaded] = useState(false);
+  const [configsLoaded, setConfigsLoaded] = useState(false);
+  const [isSavingIntegrations, setIsSavingIntegrations] = useState(false);
+
+  if (settingsInitialTab !== prevInitialTab) {
+    setPrevInitialTab(settingsInitialTab);
     if (settingsInitialTab) {
-      setActiveTab(normalizeSettingsTab(settingsInitialTab));
+      setActiveTabState(normalizeSettingsTab(settingsInitialTab));
     }
-  }, [settingsInitialTab]);
+  }
 
-  const settingsSearchEntries = useMemo(() => {
-    const entries = [
-      {
-        id: 'general',
-        tab: 'general',
-        tabLabel: t('settings.tabs.general'),
-        anchor: SETTINGS_SEARCH_ANCHOR.general,
-        title: t('settings.tabs.general'),
-        keywords: [
-          t('settings.general.language'),
-          t('settings.general.theme'),
-          t('settings.general.startupDefaultView'),
-          t('settings.general.autoPaste'),
-          t('settings.general.copyOnSelect'),
-          t('settings.general.copyOnSelectKeyFallback'),
-          t('settings.general.startTour'),
-        ],
-      },
-      {
-        id: 'shortcuts',
-        tab: 'shortcuts',
-        tabLabel: t('settings.tabs.shortcuts'),
-        anchor: SETTINGS_SEARCH_ANCHOR.shortcuts,
-        title: t('settings.tabs.shortcuts'),
-        keywords: [
-          t('settings.shortcuts.toggleWindow'),
-          t('settings.shortcuts.tagQuickAdd'),
-        ],
-      },
-      {
-        id: 'integrations-core',
-        tab: 'integrations',
-        tabLabel: t('settings.general.featureModules'),
-        anchor: SETTINGS_SEARCH_ANCHOR.integrationsCore,
-        title: t('settings.general.featureModules'),
-        keywords: [
-          t('settings.tabs.ai'),
-          t('settings.tabs.ocr'),
-          t('settings.tabs.mcp'),
-          t('settings.general.enableAI'),
-          t('settings.ocr.autoOcr'),
-          t('settings.general.enableMCP'),
-          t('settings.general.inputCapture'),
-          t('settings.general.textChunkSplitter'),
-          t('settings.collector.title'),
-          t('settings.collector.endpoint'),
-          t('settings.ai.provider'),
-          t('settings.ai.model'),
-          t('settings.ocr.provider'),
-          t('settings.mcp.port'),
-        ],
-      },
-      {
-        id: 'integrations-share',
-        tab: 'integrations',
-        tabLabel: t('settings.tabs.share'),
-        anchor: SETTINGS_SEARCH_ANCHOR.integrationsShare,
-        title: t('settings.tabs.share'),
-        keywords: [
-          t('settings.share.e2eeTitle'),
-          t('settings.share.relayUrlLabel'),
-          t('settings.share.testConnection'),
-        ],
-      },
-      {
-        id: 'data',
-        tab: 'dataSecurity',
-        tabLabel: t('settings.tabs.data'),
-        anchor: SETTINGS_SEARCH_ANCHOR.data,
-        title: t('settings.tabs.data'),
-        keywords: [
-          t('settings.general.autoCleanup'),
-          t('settings.general.cleanupMaxItems'),
-          t('settings.general.cleanupMaxAgeDays'),
-          t('export.title'),
-          t('export.export'),
-          t('export.import'),
-          t('export.clearData'),
-          t('diagnostics.title'),
-          t('diagnostics.copyReport'),
-          t('diagnostics.viewCrashLog'),
-          t('diagnostics.viewRuntimeLog'),
-        ],
-      },
-      {
-        id: 'security',
-        tab: 'dataSecurity',
-        tabLabel: t('settings.tabs.security'),
-        anchor: SETTINGS_SEARCH_ANCHOR.security,
-        title: t('settings.tabs.security'),
-        keywords: [
-          t('lock.settingsTitle'),
-          t('lock.enableLock'),
-          t('lock.removeLock'),
-          t('lock.changePassword'),
-        ],
-      },
-      {
-        id: 'about',
-        tab: 'about',
-        tabLabel: t('settings.tabs.about'),
-        anchor: SETTINGS_SEARCH_ANCHOR.about,
-        title: t('settings.tabs.about'),
-        keywords: [
-          t('settings.about.website'),
-        ],
-      },
-    ];
-
-    return entries.map((entry) => {
-      const allTerms = [entry.title, ...(entry.keywords || [])]
-        .filter(Boolean)
-        .map(normalizeSearchText)
-        .filter(Boolean);
-      return {
-        ...entry,
-        allTerms,
-        searchText: allTerms.join(' '),
-      };
-    });
-  }, [t, i18n.language]);
-
-  const settingsSearchResults = useMemo(() => {
-    const query = normalizeSearchText(settingsSearchQuery);
-    if (!query) return [];
-    const tokens = query.split(' ').filter(Boolean);
-
-    return settingsSearchEntries
-      .map((entry) => {
-        const matchedAllTokens = tokens.every((token) => entry.searchText.includes(token));
-        if (!matchedAllTokens) return null;
-        const titleText = normalizeSearchText(entry.title);
-
-        let score = 0;
-        if (titleText === query) score += 120;
-        else if (titleText.startsWith(query)) score += 90;
-        else if (titleText.includes(query)) score += 70;
-
-        for (const term of entry.allTerms) {
-          if (term === query) score += 60;
-          else if (term.startsWith(query)) score += 35;
-          else if (term.includes(query)) score += 18;
-        }
-        score += Math.min(tokens.length, 4) * 5;
-
-        return { ...entry, score };
-      })
-      .filter(Boolean)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 6);
-  }, [settingsSearchEntries, settingsSearchQuery]);
-  const selectedSettingsSearchResult = settingsSearchResults[settingsSearchActiveIndex]
-    || settingsSearchResults[0]
-    || null;
-  const [generalConfig, setGeneralConfig] = useState({
+  const {
+    generalConfig,
+    setGeneralConfig,
+    patchGeneralConfig,
+    flushGeneralConfigWrites,
+  } = useGeneralConfigPatcher(() => ({
     max_pinned_items: 10,
     language: 'zh-CN',
     theme_mode: themeMode || 'system',
@@ -235,237 +102,69 @@ function Settings({ onClose, themeMode, onThemeModeChange, onConfigChange }) {
     startup_favorites_view_enabled: false,
     autostart_enabled: true,
     auto_layout_switch_enabled: true,
-  });
-  const [lockHasPassword, setLockHasPassword] = useState(false);
-  const [lockOldPassword, setLockOldPassword] = useState('');
-  const [lockNewPassword, setLockNewPassword] = useState('');
-  const [lockConfirmPassword, setLockConfirmPassword] = useState('');
-  const [lockError, setLockError] = useState('');
-  const [lockSuccess, setLockSuccess] = useState('');
-  const [exportIncludeImages, setExportIncludeImages] = useState(false);
-  const [exportEncrypt, setExportEncrypt] = useState(false);
-  const [exportPassword, setExportPassword] = useState('');
-  const [exportConfirmPassword, setExportConfirmPassword] = useState('');
-  const [exporting, setExporting] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [exportResult, setExportResult] = useState(null);
-  const [importResult, setImportResult] = useState(null);
-  const [importNeedPassword, setImportNeedPassword] = useState(false);
-  const [importPassword, setImportPassword] = useState('');
-  const [importFilePath, setImportFilePath] = useState(null);
-  const [clearDataConfirm, setClearDataConfirm] = useState(false);
-  const [clearDataResult, setClearDataResult] = useState(null);
-  const [clearing, setClearing] = useState(false);
+  }), { isReady: generalConfigLoaded });
 
-  // About / Update
   const [appVersion, setAppVersion] = useState('');
-
-  const [aboutUpdateStatus, setAboutUpdateStatus] = useState(null); // null | 'checking' | 'downloading' | 'installing' | 'ready' | 'upToDate' | 'error'
-  const [aboutUpdateError, setAboutUpdateError] = useState('');
-  const [aboutUpdateVersion, setAboutUpdateVersion] = useState('');
-  const [aboutUpdateRef, setAboutUpdateRef] = useState(null);
-  const [aboutDownloadPercent, setAboutDownloadPercent] = useState(null);
+  const updateInfo = useAppStore((s) => s.updateInfo);
+  const aboutUpdateStatus = useAppStore((s) => s.updateStatus);
+  const aboutDownloadPercent = useAppStore((s) => s.updateProgress);
+  const aboutUpdateError = useAppStore((s) => s.updateError);
+  const checkForUpdate = useAppStore((s) => s.checkForUpdate);
+  const downloadAndInstallUpdate = useAppStore((s) => s.downloadAndInstallUpdate);
+  const relaunchAfterUpdate = useAppStore((s) => s.relaunchAfterUpdate);
+  const aboutUpdateVersion = updateInfo?.version || '';
+  const aboutUpdateRef = updateInfo?.update || null;
 
   useEffect(() => {
-    getVersion().then(v => setAppVersion(v)).catch(() => {});
+    let active = true;
+    getVersion()
+      .then((v) => {
+        if (active) setAppVersion(v);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const handleCheckUpdate = async () => {
-    setAboutUpdateStatus('checking');
-    setAboutUpdateError('');
-    setAboutDownloadPercent(null);
-    try {
-      const update = await check();
-      if (update) {
-        setAboutUpdateVersion(update.version);
-        setAboutUpdateRef(update);
-        setAboutUpdateStatus(null);
-      } else {
-        setAboutUpdateVersion('');
-        setAboutUpdateRef(null);
-        setAboutUpdateStatus('upToDate');
+  const handleCheckUpdate = useCallback(async () => {
+    await checkForUpdate({ silent: false });
+  }, [checkForUpdate]);
+
+  const handleDownloadAndRestart = useCallback(async () => {
+    await downloadAndInstallUpdate({ autoRelaunch: true });
+  }, [downloadAndInstallUpdate]);
+
+  const handleRelaunchAfterUpdate = useCallback(async () => {
+    await relaunchAfterUpdate();
+  }, [relaunchAfterUpdate]);
+
+  const dataSecurity = useDataSecurityActions({ t, onConfigChange });
+  const { setLockHasPassword, setClearDataConfirm } = dataSecurity;
+
+  const setActiveTab = useCallback((nextTab) => {
+    setActiveTabState((prev) => {
+      if (prev === 'dataSecurity' && nextTab !== 'dataSecurity') {
+        setClearDataConfirm(false);
       }
-    } catch (err) {
-      setAboutUpdateStatus('error');
-      setAboutUpdateError(String(err));
-    }
-  };
+      return nextTab;
+    });
+  }, [setClearDataConfirm]);
 
-  const handleDownloadAndRestart = async () => {
-    setAboutUpdateError('');
-    setAboutDownloadPercent(null);
-    try {
-      let targetUpdate = aboutUpdateRef;
-      if (!targetUpdate) {
-        setAboutUpdateStatus('checking');
-        targetUpdate = await check();
-      }
-      if (!targetUpdate) {
-        setAboutUpdateVersion('');
-        setAboutUpdateRef(null);
-        setAboutUpdateStatus('upToDate');
-        return;
-      }
+  const search = useSettingsSearch({
+    t,
+    activeTab,
+    setActiveTab,
+    settingsPanelsRef,
+  });
 
-      setAboutUpdateVersion(targetUpdate.version);
-      setAboutUpdateRef(targetUpdate);
-      setAboutUpdateStatus('downloading');
+  const integrations = useIntegrationsSettings({ t, onConfigChange, configsLoaded });
+  const { loadIntegrationConfigs, saveIntegrations } = integrations;
 
-      await targetUpdate.downloadAndInstall(createUpdaterProgressHandler({
-        onDownloadStart: ({ totalBytes }) => {
-          setAboutUpdateStatus('downloading');
-          setAboutDownloadPercent(totalBytes ? 0 : null);
-        },
-        onDownloadProgress: ({ percent }) => {
-          setAboutDownloadPercent(percent);
-        },
-        onInstalling: () => {
-          setAboutUpdateStatus('installing');
-        },
-      }));
-      setAboutUpdateStatus('ready');
-      await relaunch();
-    } catch (err) {
-      setAboutUpdateStatus('error');
-      setAboutUpdateError(String(err));
-    }
-  };
-
-  const {
-    aiConfig,
-    setAiConfig,
-    ocrConfig,
-    setOcrConfig,
-    mcpConfig,
-    setMcpConfig,
-    collectorConfig,
-    setCollectorConfig,
-    collectorTesting,
-    collectorTestResult,
-    collectorStatus,
-    collectorSyncing,
-    collectorSyncResult,
-    showCollectorToken,
-    setShowCollectorToken,
-    actualMcpPort,
-    customName,
-    setCustomName,
-    customUrl,
-    setCustomUrl,
-    aiTesting,
-    aiTestResult,
-    ocrTesting,
-    ocrTestResult,
-    availableModels,
-    currentAiApiKey,
-    setCurrentAiApiKey,
-    currentAiModel,
-    setCurrentAiModel,
-    showAiApiKey,
-    setShowAiApiKey,
-    currentOcrApiKey,
-    setCurrentOcrApiKey,
-    currentOcrApiSecret,
-    setCurrentOcrApiSecret,
-    currentOcrModel,
-    setCurrentOcrModel,
-    showOcrApiKey,
-    setShowOcrApiKey,
-    copySuccess,
-    setCopySuccess,
-    refreshingModels,
-    refreshModelsResult,
-    modelInputMode,
-    setModelInputMode,
-    shareConfig,
-    setShareConfig,
-    shareTestResult,
-    setShareTestResult,
-    shareTesting,
-    setShareTesting,
-    collapsedSections,
-    toggleSection,
-    loadIntegrationConfigs,
-    handleAiEnabledChange,
-    handleAutoTranslateEnabledChange,
-    handleAutoTranslateSourceLangChange,
-    handleAutoTranslateTargetLangChange,
-    handleMcpEnabledChange,
-    handleCollectorEnabledChange,
-    handleCollectorTest,
-    handleCollectorSync,
-    saveIntegrations,
-    getAiProviderValue,
-    handleAiProviderChange,
-    handleRefreshModels,
-    handleAiTest,
-    handleOcrTest,
-    emailRelayConfig,
-    setEmailRelayConfig,
-    emailRelayTesting,
-    emailRelayTestResult,
-    showEmailPassword,
-    setShowEmailPassword,
-    handleEmailRelayEnabledChange,
-    handleEmailRelayTest,
-  } = useIntegrationsSettings({ t, onConfigChange });
-
-  const openIntegrations = () => {
-    if (activeTab === 'integrations') return;
-    setActiveTab('integrations');
-  };
-
-  const openDataSecurity = () => {
-    if (activeTab === 'dataSecurity') return;
-    setActiveTab('dataSecurity');
-  };
-
-  const changeLanguage = async (lng) => {
-    i18n.changeLanguage(lng);
-    localStorage.setItem('language', lng);
-    const updated = { ...generalConfig, language: lng };
-    setGeneralConfig(updated);
-    try {
-      await invoke('update_general_config', { config: updated });
-    } catch (error) {
-      console.error('Settings operation failed:', error);
-    }
-  };
-
-  const clampNumber = (value, min, max) => Math.min(max, Math.max(min, value));
-
-  const parseInteger = (rawValue, fallback) => {
-    const parsed = parseInt(rawValue, 10);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  };
-
-  const getWheelNextNumber = ({
-    rawValue,
-    fallback,
-    min,
-    max,
-    step = 1,
-    deltaY,
-  }) => {
-    const current = clampNumber(parseInteger(rawValue, fallback), min, max);
-    if (deltaY === 0) return current;
-    const direction = deltaY < 0 ? 1 : -1;
-    return clampNumber(current + (direction * step), min, max);
-  };
-
-  async function loadConfigs() {
-    try {
-      const [general, hasLock] = await Promise.all([
-        invoke('get_general_config'),
-        invoke('has_lock_password'),
-      ]);
-      setGeneralConfig(general);
-      setLockHasPassword(hasLock);
-      await loadIntegrationConfigs();
-    } catch (error) {
-      console.error('Settings operation failed:', error);
-    }
-  }
+  const loadIntegrationConfigsRef = useRef(loadIntegrationConfigs);
+  useEffect(() => {
+    loadIntegrationConfigsRef.current = loadIntegrationConfigs;
+  }, [loadIntegrationConfigs]);
 
   const {
     normalizeShortcutText,
@@ -480,271 +179,168 @@ function Settings({ onClose, themeMode, onThemeModeChange, onConfigChange }) {
     t,
     activeTab,
     generalConfig,
-    setGeneralConfig,
-    reloadConfigs: loadConfigs,
+    patchGeneralConfig,
   });
 
   useEffect(() => {
-    loadConfigs();
-  }, []);
-
-  const handleClose = () => {
-    if (onConfigChange) onConfigChange();
-    onClose();
-  };
-
-  const handleIntegrationsSave = async () => {
-    const result = await saveIntegrations();
-    if (result.success) {
-      handleClose();
-      return;
-    }
-    alert(t('error.saveFailed', { error: String(result.error) }));
-  };
-
-  const handleExport = async () => {
-    if (exportEncrypt) {
-      if (!exportPassword) return;
-      if (exportPassword !== exportConfirmPassword) {
-        setExportResult({ success: false, message: t('export.passwordMismatch') });
-        return;
-      }
-    }
-    setExporting(true);
-    setExportResult(null);
-    try {
-      const path = await invoke('export_data', {
-        includeImages: exportIncludeImages,
-        password: exportEncrypt ? exportPassword : null,
-      });
-      setExportResult({ success: true, message: t('export.exportSuccess', { path }) });
-    } catch (error) {
-      if (error === 'CANCELLED') {
-        setExportResult({ success: false, message: t('export.cancelled') });
-      } else {
-        setExportResult({ success: false, message: t('export.exportFailed', { error }) });
-      }
-    } finally {
-      setExporting(false);
-    }
-  };
-
-  const handleImport = async (pwd, path) => {
-    setImporting(true);
-    setImportResult(null);
-    try {
-      const result = await invoke('import_data', { password: pwd || null, filePath: path || null });
-      setImportResult({ success: true, message: t('export.importSuccess', { imported: result.imported, skipped: result.skipped }) });
-      setImportNeedPassword(false);
-      setImportPassword('');
-      setImportFilePath(null);
-      await useAppStore.getState().loadItems();
-      if (onConfigChange) onConfigChange();
-    } catch (error) {
-      if (typeof error === 'string' && error.startsWith('ENCRYPTED:')) {
-        const encPath = error.substring('ENCRYPTED:'.length);
-        setImportNeedPassword(true);
-        setImportFilePath(encPath);
-        setImportResult({ success: false, message: t('export.importNeedPassword') });
-      } else if (error === 'CANCELLED') {
-        setImportResult({ success: false, message: t('export.cancelled') });
-      } else {
-        setImportResult({ success: false, message: t('export.importFailed', { error }) });
-      }
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  const handleClearAllData = async () => {
-    if (!clearDataConfirm) {
-      setClearDataConfirm(true);
-      return;
-    }
-
-    setClearing(true);
-    setClearDataResult(null);
-    try {
-      await invoke('clear_all_data');
-      useAppStore.getState().resetRuntimeStateAfterDataReset();
-      setClearDataResult({ success: true, message: t('export.clearSuccess') });
-      setClearDataConfirm(false);
-      // Notify parent to refresh
-      if (onConfigChange) onConfigChange();
-    } catch (error) {
-      setClearDataResult({ success: false, message: t('export.clearFailed', { error }) });
-    } finally {
-      setClearing(false);
-    }
-  };
-
-  const navigateToSettingsSearchResult = (entry) => {
-    if (!entry) return;
-    setPendingSearchTarget(entry);
-    setSettingsSearchDropdownOpen(false);
-    if (activeTab !== entry.tab) {
-      setActiveTab(entry.tab);
-    }
-  };
-
-  const handleSettingsSearchSubmit = () => {
-    if (!selectedSettingsSearchResult) return;
-    navigateToSettingsSearchResult(selectedSettingsSearchResult);
-  };
-
-  useEffect(() => {
-    if (!settingsSearchQuery.trim()) {
-      setSettingsSearchDropdownOpen(false);
-      setSettingsSearchActiveIndex(0);
-      return;
-    }
-    setSettingsSearchDropdownOpen(true);
-  }, [settingsSearchQuery]);
-
-  useEffect(() => {
-    if (settingsSearchActiveIndex < settingsSearchResults.length) return;
-    setSettingsSearchActiveIndex(0);
-  }, [settingsSearchActiveIndex, settingsSearchResults.length]);
-
-  useEffect(() => {
-    if (!pendingSearchTarget) return;
-
     let cancelled = false;
-    let attempts = 0;
-    const maxAttempts = 10;
-
-    const tryScroll = () => {
-      if (cancelled) return;
-      attempts += 1;
-
-      const container = settingsPanelsRef.current;
-      const selector = `[data-settings-anchor="${pendingSearchTarget.anchor}"]`;
-      const target = container?.querySelector(selector);
-
-      if (!target) {
-        if (attempts < maxAttempts) {
-          requestAnimationFrame(tryScroll);
-        } else {
-          setPendingSearchTarget(null);
+    Promise.all([
+      invoke('get_general_config'),
+      invoke('has_lock_password').catch(() => null),
+    ])
+      .then(async ([general, hasLock]) => {
+        if (cancelled) return;
+        setGeneralConfig(general);
+        setGeneralConfigLoaded(true);
+        if (typeof hasLock === 'boolean') {
+          setLockHasPassword(hasLock);
         }
-        return;
-      }
-
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      target.classList.remove('settings-search-hit');
-      void target.offsetWidth;
-      target.classList.add('settings-search-hit');
-      setPendingSearchTarget(null);
-    };
-
-    requestAnimationFrame(tryScroll);
+        await loadIntegrationConfigsRef.current?.();
+        if (!cancelled) {
+          setConfigsLoaded(true);
+        }
+      })
+      .catch((error) => {
+        console.error('Settings load failed:', error);
+        if (!cancelled) {
+          setSettingsSaveError(tRef.current('settings.loadFailed', { error: String(error) }));
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [activeTab, pendingSearchTarget]);
+  }, [setGeneralConfig, setLockHasPassword]);
+
+  const isBusy = Boolean(
+    isSavingIntegrations
+    || dataSecurity.exporting
+    || dataSecurity.importing
+    || dataSecurity.clearing,
+  );
+
+  const reportGeneralSaveError = useCallback((error) => {
+    if (!mountedRef.current) return;
+    if (!error) {
+      setSettingsSaveError('');
+      return;
+    }
+    const message = typeof error === 'string' ? error : (error?.message || String(error));
+    setSettingsSaveError(t('error.saveFailed', { error: message }));
+  }, [mountedRef, t]);
+
+  const changeLanguage = async (lng) => {
+    if (!generalConfigLoaded) return;
+    const prevLng = i18n.language;
+    setSettingsSaveError('');
+    await i18n.changeLanguage(lng);
+    safeSetStorageItem('language', lng);
+    const result = await patchGeneralConfig({ language: lng });
+    if (!result.ok) {
+      console.error('Settings language save failed:', result.error);
+      await i18n.changeLanguage(prevLng);
+      safeSetStorageItem('language', prevLng);
+      reportGeneralSaveError(result.error);
+    }
+  };
+
+  const handleClose = useCallback(() => {
+    if (isBusy) return;
+    setSettingsSaveError('');
+    if (onConfigChange) {
+      void flushGeneralConfigWrites().finally(() => {
+        onConfigChange();
+      });
+    }
+    onClose();
+  }, [flushGeneralConfigWrites, isBusy, onClose, onConfigChange]);
+
+  const { settingsSearchDropdownOpen, setSettingsSearchDropdownOpen } = search;
+
+  useModalLayer({
+    isOpen: true,
+    containerRef: dialogRef,
+    onDismiss: () => {
+      if (recordingTarget) {
+        stopShortcutRecording();
+        return;
+      }
+      if (settingsSearchDropdownOpen) {
+        setSettingsSearchDropdownOpen(false);
+        return;
+      }
+      handleClose();
+    },
+    canDismiss: () => Boolean(recordingTarget || settingsSearchDropdownOpen || !isBusy),
+    autoFocus: true,
+    priority: 10,
+  });
+
+  const handleIntegrationsSave = async () => {
+    if (!configsLoaded || isSavingIntegrations) return;
+    setIsSavingIntegrations(true);
+    setSettingsSaveError('');
+    try {
+      const result = await saveIntegrations();
+      if (!mountedRef.current) return;
+      if (result.success) {
+        setIsSavingIntegrations(false);
+        setSettingsSaveError('');
+        if (onConfigChange) {
+          void flushGeneralConfigWrites().finally(() => {
+            onConfigChange();
+          });
+        }
+        onClose();
+        return;
+      }
+      setSettingsSaveError(t('error.saveFailed', { error: String(result.error) }));
+    } catch (error) {
+      if (mountedRef.current) {
+        setSettingsSaveError(t('error.saveFailed', { error: String(error) }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setIsSavingIntegrations(false);
+      }
+    }
+  };
 
   return (
-    <div className="settings-overlay">
-      <div className="settings-modal">
-        <div className="settings-header">
-          <div className="settings-header-top">
-            <h2>{t('settings.title')}</h2>
-            <button onClick={handleClose} className="close-btn"><X size={20} /></button>
-          </div>
-          <div className="settings-search-row">
-            <div className="settings-search-input-wrap">
-              <input
-                type="text"
-                value={settingsSearchQuery}
-                onChange={(event) => {
-                  setSettingsSearchQuery(event.target.value);
-                  setSettingsSearchActiveIndex(0);
-                }}
-                onFocus={() => {
-                  if (settingsSearchQuery.trim()) {
-                    setSettingsSearchDropdownOpen(true);
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === 'ArrowDown') {
-                    event.preventDefault();
-                    if (!settingsSearchDropdownOpen) {
-                      setSettingsSearchDropdownOpen(true);
-                    }
-                    if (settingsSearchResults.length > 0) {
-                      setSettingsSearchActiveIndex((prev) => (
-                        prev + 1 >= settingsSearchResults.length ? 0 : prev + 1
-                      ));
-                    }
-                    return;
-                  }
-                  if (event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    if (settingsSearchResults.length > 0) {
-                      setSettingsSearchActiveIndex((prev) => (
-                        prev - 1 < 0 ? settingsSearchResults.length - 1 : prev - 1
-                      ));
-                    }
-                    return;
-                  }
-                  if (event.key === 'Escape') {
-                    setSettingsSearchDropdownOpen(false);
-                    return;
-                  }
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    handleSettingsSearchSubmit();
-                  }
-                }}
-                placeholder={t('settings.search.placeholder')}
-                aria-label={t('settings.search.placeholder')}
-                className="setting-input settings-search-input"
-              />
-              {settingsSearchDropdownOpen && settingsSearchQuery.trim() && (
-                <div className="settings-search-dropdown" role="listbox">
-                  {settingsSearchResults.length > 0 ? (
-                    settingsSearchResults.map((entry, index) => {
-                      const active = index === settingsSearchActiveIndex;
-                      return (
-                        <button
-                          key={entry.id}
-                          type="button"
-                          className={`settings-search-option ${active ? 'active' : ''}`}
-                          onMouseDown={(event) => event.preventDefault()}
-                          onMouseEnter={() => setSettingsSearchActiveIndex(index)}
-                          onClick={() => navigateToSettingsSearchResult(entry)}
-                        >
-                          <span className="settings-search-option-title">{entry.title}</span>
-                          <span className="settings-search-option-tab">{entry.tabLabel}</span>
-                        </button>
-                      );
-                    })
-                  ) : (
-                    <div className="settings-search-empty">{t('settings.search.noResult')}</div>
-                  )}
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              className="test-btn secondary settings-search-jump-btn"
-              onClick={handleSettingsSearchSubmit}
-              disabled={!settingsSearchQuery.trim() || settingsSearchResults.length === 0}
-            >
-              {t('settings.search.jump')}
-            </button>
-          </div>
-          {settingsSearchQuery.trim() && (
-            <div className="settings-search-meta">
-              {settingsSearchResults.length > 0
-                ? t('settings.search.resultHint', {
-                  count: settingsSearchResults.length,
-                  target: selectedSettingsSearchResult?.title || settingsSearchResults[0].title,
-                })
-                : t('settings.search.noResult')}
-            </div>
-          )}
-        </div>
+    <div
+      className="settings-overlay"
+      data-modal-overlay="true"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !isBusy) {
+          handleClose();
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('settings.title')}
+        tabIndex={-1}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <SettingsSearchHeader
+          t={t}
+          onClose={handleClose}
+          closeDisabled={isBusy}
+          settingsSearchQuery={search.settingsSearchQuery}
+          settingsSearchDropdownOpen={search.settingsSearchDropdownOpen}
+          setSettingsSearchDropdownOpen={search.setSettingsSearchDropdownOpen}
+          settingsSearchActiveIndex={search.settingsSearchActiveIndex}
+          setSettingsSearchActiveIndex={search.setSettingsSearchActiveIndex}
+          settingsSearchResults={search.settingsSearchResults}
+          selectedSettingsSearchResult={search.selectedSettingsSearchResult}
+          onSearchChange={search.handleSettingsSearchChange}
+          onSearchFocus={search.handleSettingsSearchFocus}
+          onSearchKeyDown={search.handleSettingsSearchKeyDown}
+          onSearchSubmit={search.handleSettingsSearchSubmit}
+          onNavigateResult={search.navigateToSettingsSearchResult}
+        />
 
         <div className="settings-main">
           <SettingsTabNav
@@ -752,221 +348,238 @@ function Settings({ onClose, themeMode, onThemeModeChange, onConfigChange }) {
             activeTab={activeTab}
             onOpenGeneral={() => setActiveTab('general')}
             onOpenShortcuts={() => setActiveTab('shortcuts')}
-            onOpenIntegrations={openIntegrations}
-            onOpenDataSecurity={openDataSecurity}
+            onOpenIntegrations={() => activeTab !== 'integrations' && setActiveTab('integrations')}
+            onOpenDataSecurity={() => activeTab !== 'dataSecurity' && setActiveTab('dataSecurity')}
             onOpenAbout={() => setActiveTab('about')}
           />
 
           <div className="settings-panels" ref={settingsPanelsRef}>
-          {activeTab === 'general' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.general}>
-              <GeneralSection
-                t={t}
-                i18nLanguage={i18n.language}
-                changeLanguage={changeLanguage}
-                generalConfig={generalConfig}
-                setGeneralConfig={setGeneralConfig}
-                onThemeModeChange={onThemeModeChange}
-                getWheelNextNumber={getWheelNextNumber}
-              />
-            </div>
-          )}
+            {activeTab === 'general' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.general}>
+                <GeneralSection
+                  t={t}
+                  i18nLanguage={i18n.language}
+                  changeLanguage={changeLanguage}
+                  generalConfig={generalConfig}
+                  generalConfigLoaded={generalConfigLoaded}
+                  patchGeneralConfig={patchGeneralConfig}
+                  onThemeModeChange={onThemeModeChange}
+                  onSaveError={reportGeneralSaveError}
+                  onCloseSettings={handleClose}
+                />
+              </div>
+            )}
 
-          {activeTab === 'shortcuts' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.shortcuts}>
-              <ShortcutsSection
-                t={t}
-                generalConfig={generalConfig}
-                setGeneralConfig={setGeneralConfig}
-                saveShortcutConfig={saveShortcutConfig}
-                normalizeShortcutText={normalizeShortcutText}
-                recordingTarget={recordingTarget}
-                stopShortcutRecording={stopShortcutRecording}
-                startShortcutRecording={startShortcutRecording}
-                onConfigChange={onConfigChange}
-                getTagShortcutDisplay={getTagShortcutDisplay}
-                shortcutError={shortcutError}
-                restoreShortcutDefaults={restoreShortcutDefaults}
-              />
-            </div>
-          )}
+            {activeTab === 'shortcuts' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.shortcuts}>
+                <ShortcutsSection
+                  t={t}
+                  generalConfig={generalConfig}
+                  generalConfigLoaded={generalConfigLoaded}
+                  saveShortcutConfig={saveShortcutConfig}
+                  normalizeShortcutText={normalizeShortcutText}
+                  recordingTarget={recordingTarget}
+                  stopShortcutRecording={stopShortcutRecording}
+                  startShortcutRecording={startShortcutRecording}
+                  onConfigChange={onConfigChange}
+                  getTagShortcutDisplay={getTagShortcutDisplay}
+                  shortcutError={shortcutError}
+                  restoreShortcutDefaults={restoreShortcutDefaults}
+                />
+              </div>
+            )}
 
-          {activeTab === 'integrations' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.integrationsCore}>
-              <IntegrationsCoreSection
-                t={t}
-                generalConfig={generalConfig}
-                setGeneralConfig={setGeneralConfig}
-                aiConfig={aiConfig}
-                ocrConfig={ocrConfig}
-                mcpConfig={mcpConfig}
-                collectorConfig={collectorConfig}
-                setCollectorConfig={setCollectorConfig}
-                collectorTesting={collectorTesting}
-                collectorTestResult={collectorTestResult}
-                collectorStatus={collectorStatus}
-                collectorSyncing={collectorSyncing}
-                collectorSyncResult={collectorSyncResult}
-                showCollectorToken={showCollectorToken}
-                setShowCollectorToken={setShowCollectorToken}
-                actualMcpPort={actualMcpPort}
-                collapsedSections={collapsedSections}
-                toggleSection={toggleSection}
-                onToggleAiEnabled={handleAiEnabledChange}
-                onToggleAutoTranslateEnabled={handleAutoTranslateEnabledChange}
-                onChangeAutoTranslateSourceLang={handleAutoTranslateSourceLangChange}
-                onChangeAutoTranslateTargetLang={handleAutoTranslateTargetLangChange}
-                onToggleMcpEnabled={handleMcpEnabledChange}
-                onToggleCollectorEnabled={handleCollectorEnabledChange}
-                handleCollectorTest={handleCollectorTest}
-                handleCollectorSync={handleCollectorSync}
-                emailRelayConfig={emailRelayConfig}
-                setEmailRelayConfig={setEmailRelayConfig}
-                emailRelayTesting={emailRelayTesting}
-                emailRelayTestResult={emailRelayTestResult}
-                showEmailPassword={showEmailPassword}
-                setShowEmailPassword={setShowEmailPassword}
-                onToggleEmailRelayEnabled={handleEmailRelayEnabledChange}
-                handleEmailRelayTest={handleEmailRelayTest}
-                getAiProviderValue={getAiProviderValue}
-                handleAiProviderChange={handleAiProviderChange}
-                customName={customName}
-                setCustomName={setCustomName}
-                customUrl={customUrl}
-                setCustomUrl={setCustomUrl}
-                setAiConfig={setAiConfig}
-                currentAiApiKey={currentAiApiKey}
-                setCurrentAiApiKey={setCurrentAiApiKey}
-                currentAiModel={currentAiModel}
-                setCurrentAiModel={setCurrentAiModel}
-                showAiApiKey={showAiApiKey}
-                setShowAiApiKey={setShowAiApiKey}
-                availableModels={availableModels}
-                modelInputMode={modelInputMode}
-                setModelInputMode={setModelInputMode}
-                handleRefreshModels={handleRefreshModels}
-                refreshingModels={refreshingModels}
-                refreshModelsResult={refreshModelsResult}
-                handleAiTest={handleAiTest}
-                aiTesting={aiTesting}
-                aiTestResult={aiTestResult}
-                currentOcrApiKey={currentOcrApiKey}
-                setCurrentOcrApiKey={setCurrentOcrApiKey}
-                currentOcrApiSecret={currentOcrApiSecret}
-                setCurrentOcrApiSecret={setCurrentOcrApiSecret}
-                currentOcrModel={currentOcrModel}
-                setCurrentOcrModel={setCurrentOcrModel}
-                showOcrApiKey={showOcrApiKey}
-                setShowOcrApiKey={setShowOcrApiKey}
-                setOcrConfig={setOcrConfig}
-                handleOcrTest={handleOcrTest}
-                ocrTesting={ocrTesting}
-                ocrTestResult={ocrTestResult}
-                setMcpConfig={setMcpConfig}
-                getWheelNextNumber={getWheelNextNumber}
-                copySuccess={copySuccess}
-                setCopySuccess={setCopySuccess}
-              />
-            </div>
-          )}
+            {activeTab === 'integrations' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.integrationsCore}>
+                <IntegrationsCoreSection
+                  t={t}
+                  generalConfig={generalConfig}
+                  generalConfigLoaded={generalConfigLoaded}
+                  patchGeneralConfig={patchGeneralConfig}
+                  aiConfig={integrations.aiConfig}
+                  ocrConfig={integrations.ocrConfig}
+                  mcpConfig={integrations.mcpConfig}
+                  mcpError={integrations.mcpError}
+                  collectorConfig={integrations.collectorConfig}
+                  setCollectorConfig={integrations.setCollectorConfig}
+                  collectorTesting={integrations.collectorTesting}
+                  collectorTestResult={integrations.collectorTestResult}
+                  collectorStatus={integrations.collectorStatus}
+                  collectorSyncing={integrations.collectorSyncing}
+                  collectorSyncResult={integrations.collectorSyncResult}
+                  showCollectorToken={integrations.showCollectorToken}
+                  setShowCollectorToken={integrations.setShowCollectorToken}
+                  actualMcpPort={integrations.actualMcpPort}
+                  collapsedSections={integrations.collapsedSections}
+                  toggleSection={integrations.toggleSection}
+                  onToggleAiEnabled={integrations.handleAiEnabledChange}
+                  onToggleAutoTranslateEnabled={integrations.handleAutoTranslateEnabledChange}
+                  onChangeAutoTranslateSourceLang={integrations.handleAutoTranslateSourceLangChange}
+                  onChangeAutoTranslateTargetLang={integrations.handleAutoTranslateTargetLangChange}
+                  onToggleMcpEnabled={integrations.handleMcpEnabledChange}
+                  onToggleCollectorEnabled={integrations.handleCollectorEnabledChange}
+                  handleCollectorTest={integrations.handleCollectorTest}
+                  handleCollectorSync={integrations.handleCollectorSync}
+                  emailRelayConfig={integrations.emailRelayConfig}
+                  setEmailRelayConfig={integrations.setEmailRelayConfig}
+                  emailRelayTesting={integrations.emailRelayTesting}
+                  emailRelayTestResult={integrations.emailRelayTestResult}
+                  showEmailPassword={integrations.showEmailPassword}
+                  setShowEmailPassword={integrations.setShowEmailPassword}
+                  onToggleEmailRelayEnabled={integrations.handleEmailRelayEnabledChange}
+                  handleEmailRelayTest={integrations.handleEmailRelayTest}
+                  getAiProviderValue={integrations.getAiProviderValue}
+                  handleAiProviderChange={integrations.handleAiProviderChange}
+                  customName={integrations.customName}
+                  setCustomName={integrations.setCustomName}
+                  customUrl={integrations.customUrl}
+                  setCustomUrl={integrations.setCustomUrl}
+                  currentAiApiKey={integrations.currentAiApiKey}
+                  setCurrentAiApiKey={integrations.setCurrentAiApiKey}
+                  currentAiModel={integrations.currentAiModel}
+                  setCurrentAiModel={integrations.setCurrentAiModel}
+                  showAiApiKey={integrations.showAiApiKey}
+                  setShowAiApiKey={integrations.setShowAiApiKey}
+                  availableModels={integrations.availableModels}
+                  modelInputMode={integrations.modelInputMode}
+                  setModelInputMode={integrations.setModelInputMode}
+                  handleRefreshModels={integrations.handleRefreshModels}
+                  refreshingModels={integrations.refreshingModels}
+                  refreshModelsResult={integrations.refreshModelsResult}
+                  handleAiTest={integrations.handleAiTest}
+                  aiTesting={integrations.aiTesting}
+                  aiTestResult={integrations.aiTestResult}
+                  currentOcrApiKey={integrations.currentOcrApiKey}
+                  setCurrentOcrApiKey={integrations.setCurrentOcrApiKey}
+                  currentOcrModel={integrations.currentOcrModel}
+                  setCurrentOcrModel={integrations.setCurrentOcrModel}
+                  showOcrApiKey={integrations.showOcrApiKey}
+                  setShowOcrApiKey={integrations.setShowOcrApiKey}
+                  setOcrConfig={integrations.setOcrConfig}
+                  handleOcrTest={integrations.handleOcrTest}
+                  ocrTesting={integrations.ocrTesting}
+                  ocrTestResult={integrations.ocrTestResult}
+                  setMcpConfig={integrations.setMcpConfig}
+                  getWheelNextNumber={getWheelNextNumber}
+                  copySuccess={integrations.copySuccess}
+                  setCopySuccess={integrations.setCopySuccess}
+                />
+              </div>
+            )}
 
-          {activeTab === 'dataSecurity' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.data}>
-              <DataSecurityDataSection
-                t={t}
-                generalConfig={generalConfig}
-                setGeneralConfig={setGeneralConfig}
-                getWheelNextNumber={getWheelNextNumber}
-                exportIncludeImages={exportIncludeImages}
-                setExportIncludeImages={setExportIncludeImages}
-                exportEncrypt={exportEncrypt}
-                setExportEncrypt={setExportEncrypt}
-                exportPassword={exportPassword}
-                setExportPassword={setExportPassword}
-                exportConfirmPassword={exportConfirmPassword}
-                setExportConfirmPassword={setExportConfirmPassword}
-                exporting={exporting}
-                importing={importing}
-                handleExport={handleExport}
-                setImportNeedPassword={setImportNeedPassword}
-                setImportPassword={setImportPassword}
-                setImportFilePath={setImportFilePath}
-                setImportResult={setImportResult}
-                handleImport={handleImport}
-                importNeedPassword={importNeedPassword}
-                importPassword={importPassword}
-                importFilePath={importFilePath}
-                exportResult={exportResult}
-                importResult={importResult}
-                clearDataConfirm={clearDataConfirm}
-                handleClearAllData={handleClearAllData}
-                clearing={clearing}
-                setClearDataConfirm={setClearDataConfirm}
-                setClearDataResult={setClearDataResult}
-                clearDataResult={clearDataResult}
-              />
-            </div>
-          )}
+            {activeTab === 'dataSecurity' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.data}>
+                <DataSecurityDataSection
+                  t={t}
+                  generalConfig={generalConfig}
+                  generalConfigLoaded={generalConfigLoaded}
+                  patchGeneralConfig={patchGeneralConfig}
+                  getWheelNextNumber={getWheelNextNumber}
+                  exportIncludeImages={dataSecurity.exportIncludeImages}
+                  setExportIncludeImages={dataSecurity.setExportIncludeImages}
+                  exportEncrypt={dataSecurity.exportEncrypt}
+                  setExportEncrypt={dataSecurity.setExportEncrypt}
+                  exportPassword={dataSecurity.exportPassword}
+                  setExportPassword={dataSecurity.setExportPassword}
+                  exportConfirmPassword={dataSecurity.exportConfirmPassword}
+                  setExportConfirmPassword={dataSecurity.setExportConfirmPassword}
+                  exporting={dataSecurity.exporting}
+                  importing={dataSecurity.importing}
+                  handleExport={dataSecurity.handleExport}
+                  setImportNeedPassword={dataSecurity.setImportNeedPassword}
+                  setImportPassword={dataSecurity.setImportPassword}
+                  setImportFilePath={dataSecurity.setImportFilePath}
+                  setImportResult={dataSecurity.setImportResult}
+                  handleImport={dataSecurity.handleImport}
+                  importNeedPassword={dataSecurity.importNeedPassword}
+                  importPassword={dataSecurity.importPassword}
+                  importFilePath={dataSecurity.importFilePath}
+                  exportResult={dataSecurity.exportResult}
+                  importResult={dataSecurity.importResult}
+                  clearDataConfirm={dataSecurity.clearDataConfirm}
+                  handleClearAllData={dataSecurity.handleClearAllData}
+                  clearing={dataSecurity.clearing}
+                  setClearDataConfirm={dataSecurity.setClearDataConfirm}
+                  setClearDataResult={dataSecurity.setClearDataResult}
+                  clearDataResult={dataSecurity.clearDataResult}
+                />
+              </div>
+            )}
 
-          {activeTab === 'dataSecurity' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.security}>
-              <DataSecuritySecuritySection
-                t={t}
-                lockHasPassword={lockHasPassword}
-                lockOldPassword={lockOldPassword}
-                setLockOldPassword={setLockOldPassword}
-                lockNewPassword={lockNewPassword}
-                setLockNewPassword={setLockNewPassword}
-                lockConfirmPassword={lockConfirmPassword}
-                setLockConfirmPassword={setLockConfirmPassword}
-                lockError={lockError}
-                setLockError={setLockError}
-                lockSuccess={lockSuccess}
-                setLockSuccess={setLockSuccess}
-                setLockHasPassword={setLockHasPassword}
-              />
-            </div>
-          )}
+            {activeTab === 'dataSecurity' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.security}>
+                <DataSecuritySecuritySection
+                  t={t}
+                  lockHasPassword={dataSecurity.lockHasPassword}
+                  lockOldPassword={dataSecurity.lockOldPassword}
+                  setLockOldPassword={dataSecurity.setLockOldPassword}
+                  lockNewPassword={dataSecurity.lockNewPassword}
+                  setLockNewPassword={dataSecurity.setLockNewPassword}
+                  lockConfirmPassword={dataSecurity.lockConfirmPassword}
+                  setLockConfirmPassword={dataSecurity.setLockConfirmPassword}
+                  lockError={dataSecurity.lockError}
+                  setLockError={dataSecurity.setLockError}
+                  lockSuccess={dataSecurity.lockSuccess}
+                  setLockSuccess={dataSecurity.setLockSuccess}
+                  setLockHasPassword={dataSecurity.setLockHasPassword}
+                />
+              </div>
+            )}
 
-          {activeTab === 'integrations' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.integrationsShare}>
-              <IntegrationsShareSection
-                t={t}
-                shareConfig={shareConfig}
-                setShareConfig={setShareConfig}
-                shareTesting={shareTesting}
-                setShareTesting={setShareTesting}
-                shareTestResult={shareTestResult}
-                setShareTestResult={setShareTestResult}
-                collapsed={collapsedSections.share}
-                onToggle={() => toggleSection('share')}
-              />
-            </div>
-          )}
+            {activeTab === 'integrations' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.integrationsShare}>
+                <IntegrationsShareSection
+                  t={t}
+                  shareConfig={integrations.shareConfig}
+                  setShareConfig={integrations.setShareConfig}
+                  shareTesting={integrations.shareTesting}
+                  setShareTesting={integrations.setShareTesting}
+                  shareTestResult={integrations.shareTestResult}
+                  setShareTestResult={integrations.setShareTestResult}
+                  collapsed={integrations.collapsedSections.share}
+                  onToggle={() => integrations.toggleSection('share')}
+                />
+              </div>
+            )}
 
-          {activeTab === 'about' && (
-            <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.about}>
-              <AboutSection
-                t={t}
-                appVersion={appVersion}
-                aboutUpdateVersion={aboutUpdateVersion}
-                aboutUpdateRef={aboutUpdateRef}
-                aboutUpdateStatus={aboutUpdateStatus}
-                aboutDownloadPercent={aboutDownloadPercent}
-                aboutUpdateError={aboutUpdateError}
-                onCheckUpdate={handleCheckUpdate}
-                onDownloadAndRestart={handleDownloadAndRestart}
-              />
-            </div>
-          )}
-        </div>
+            {activeTab === 'about' && (
+              <div className="settings-anchor-target" data-settings-anchor={SETTINGS_SEARCH_ANCHOR.about}>
+                <AboutSection
+                  t={t}
+                  appVersion={appVersion}
+                  aboutUpdateVersion={aboutUpdateVersion}
+                  aboutUpdateRef={aboutUpdateRef}
+                  aboutUpdateStatus={aboutUpdateStatus}
+                  aboutDownloadPercent={aboutDownloadPercent}
+                  aboutUpdateError={aboutUpdateError}
+                  onCheckUpdate={handleCheckUpdate}
+                  onDownloadAndRestart={handleDownloadAndRestart}
+                  onRelaunchAfterUpdate={handleRelaunchAfterUpdate}
+                />
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="settings-footer">
-          <button onClick={handleClose} className="cancel-btn">{t('settings.close')}</button>
+          {settingsSaveError && (
+            <span className="setting-status error settings-footer-error" role="alert">
+              {settingsSaveError}
+            </span>
+          )}
+          {activeTab === 'integrations' && integrations.hasUnsavedChanges && !settingsSaveError && (
+            <span className="setting-status settings-footer-unsaved" role="status">
+              {t('settings.unsavedChangesHint')}
+            </span>
+          )}
+          <button type="button" onClick={handleClose} disabled={isBusy} className="cancel-btn">
+            {t('settings.close')}
+          </button>
           {activeTab === 'integrations' && (
             <button
+              type="button"
               onClick={handleIntegrationsSave}
+              disabled={!configsLoaded || isSavingIntegrations}
               className="save-btn"
             >
               {t('settings.save')}

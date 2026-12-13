@@ -1,7 +1,8 @@
-import { useRef, useEffect, useState, useCallback, useMemo } from 'react';
+import { memo, useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Clock3, X, Star, Settings, Type, Image, File, Link, Braces, Layers, Loader2 } from 'lucide-react';
-import { parseSystemTag } from '../utils/tagHelpers';
+import { hasReservedTagPrefix, parseSystemTag } from '../utils/tagHelpers';
+import { hasActiveModalOverlay } from '../utils/domHelpers';
 import useEscapeDismiss from './hooks/useEscapeDismiss';
 import useClickOutsideDismiss from './hooks/useClickOutsideDismiss';
 import useFilterDropdownCoordinator from './hooks/useFilterDropdownCoordinator';
@@ -23,6 +24,7 @@ function SearchBar({
   isMiniMode,
   selectedTags, onClearTags,
   showTagFilter, onToggleTagFilter, onCloseTagFilter,
+  hasAvailableTags = false,
   allTags, filteredTagsList,
   tagSearchQuery, onTagSearchChange,
   onToggleTag,
@@ -42,13 +44,13 @@ function SearchBar({
   const [showTypeFilter, setShowTypeFilter] = useState(false);
   const [showRecentSearches, setShowRecentSearches] = useState(false);
   const [activeRecentSearchIndex, setActiveRecentSearchIndex] = useState(-1);
-  const [localInputValue, setLocalInputValue] = useState(() => (typeof searchQuery === 'string' ? searchQuery : ''));
-  const isComposingRef = useRef(false);
-
-  useEffect(() => {
-    if (isComposingRef.current) return;
-    setLocalInputValue(typeof searchQuery === 'string' ? searchQuery : '');
-  }, [searchQuery]);
+  // Only hold local draft state during active IME composition; otherwise read searchQuery directly
+  // so external filter resets take effect immediately without effect-sync renders or stuck IME flags.
+  const [composingDraft, setComposingDraft] = useState(null);
+  const isComposing = composingDraft !== null;
+  const displayedInputValue = isComposing
+    ? composingDraft
+    : (typeof searchQuery === 'string' ? searchQuery : '');
 
   useClickOutsideDismiss({
     isOpen: showRecentSearches,
@@ -87,7 +89,7 @@ function SearchBar({
   const typeFilterOptions = typeOptions.map(({ key, icon }) => ({ key, icon }));
   const parsedTagOptions = useMemo(() => (
     filteredTagsList
-      .filter((tag) => typeof tag === 'string' && !tag.startsWith('AI:'))
+      .filter((tag) => typeof tag === 'string' && !tag.toLowerCase().startsWith('ai:'))
       .map((tag) => {
         const parsed = parseSystemTag(tag, {
           sourcePrefix: t('tag.source'),
@@ -99,7 +101,7 @@ function SearchBar({
           kind: parsed.kind,
           displayTag: parsed.displayText,
           isSourceTag: parsed.kind === 'source',
-          isUserTag: parsed.kind !== 'source',
+          isUserTag: parsed.kind !== 'source' && !hasReservedTagPrefix(tag),
         };
       })
       .filter((option) => option.kind !== 'type' && option.kind !== 'ai')
@@ -199,6 +201,13 @@ function SearchBar({
     setShowRecentSearches(true);
   }, [canShowRecentSearches]);
 
+  const effectiveShowRecentSearches = showRecentSearches && canShowRecentSearches;
+  const effectiveActiveRecentSearchIndex = effectiveShowRecentSearches
+    ? (activeRecentSearchIndex >= normalizedRecentSearches.length
+      ? normalizedRecentSearches.length - 1
+      : activeRecentSearchIndex)
+    : -1;
+
   const coordinatedDropdowns = useMemo(() => ({
     type: {
       isOpen: showTypeFilter,
@@ -211,7 +220,7 @@ function SearchBar({
       close: closeTagFilter,
     },
     recentSearches: {
-      isOpen: showRecentSearches,
+      isOpen: effectiveShowRecentSearches,
       open: openRecentSearches,
       close: closeRecentSearches,
     },
@@ -221,28 +230,9 @@ function SearchBar({
     showTagFilter,
     onToggleTagFilter,
     closeTagFilter,
-    showRecentSearches,
+    effectiveShowRecentSearches,
     openRecentSearches,
     closeRecentSearches,
-  ]);
-
-  useEffect(() => {
-    if (!showRecentSearches) {
-      setActiveRecentSearchIndex(-1);
-      return;
-    }
-    if (!canShowRecentSearches) {
-      closeRecentSearches();
-      return;
-    }
-    setActiveRecentSearchIndex((current) => (
-      current >= normalizedRecentSearches.length ? normalizedRecentSearches.length - 1 : current
-    ));
-  }, [
-    canShowRecentSearches,
-    closeRecentSearches,
-    normalizedRecentSearches.length,
-    showRecentSearches,
   ]);
 
   const {
@@ -254,14 +244,17 @@ function SearchBar({
   useEscapeDismiss(hasOpenDropdown, dismissOpenDropdowns);
 
   const dismissOpenDropdownsRef = useRef(dismissOpenDropdowns);
-  dismissOpenDropdownsRef.current = dismissOpenDropdowns;
+  useEffect(() => {
+    dismissOpenDropdownsRef.current = dismissOpenDropdowns;
+  }, [dismissOpenDropdowns]);
 
   // 1) 重新打开主窗口（获得 window focus）时，收起上次遗留的下拉框并聚焦输入框
   useEffect(() => {
     const handleWindowFocus = () => {
       dismissOpenDropdownsRef.current?.();
+      if (hasActiveModalOverlay()) return;
       const input = searchInputRef.current;
-      if (!input) return;
+      if (!input || input.offsetParent === null) return;
       const active = document.activeElement;
       if (active && active !== document.body && active !== document.documentElement) {
         return;
@@ -365,8 +358,8 @@ function SearchBar({
 
   const handleSearchInputChange = useCallback((event) => {
     const nextValue = event.target.value;
-    setLocalInputValue(nextValue);
-    if (isComposingRef.current || event.nativeEvent?.isComposing) {
+    if (isComposing || event.nativeEvent?.isComposing) {
+      setComposingDraft(nextValue);
       return;
     }
     onSearchChange?.(nextValue);
@@ -374,24 +367,32 @@ function SearchBar({
       closeRecentSearches();
       return;
     }
-    openRecentSearches();
-  }, [closeRecentSearches, onSearchChange, openRecentSearches]);
+    if (normalizedRecentSearches.length > 0) {
+      setShowRecentSearches(true);
+    }
+  }, [closeRecentSearches, isComposing, normalizedRecentSearches.length, onSearchChange]);
 
-  const handleCompositionStart = useCallback(() => {
-    isComposingRef.current = true;
+  const handleCompositionStart = useCallback((event) => {
+    setComposingDraft(event.currentTarget.value);
   }, []);
 
   const handleCompositionEnd = useCallback((event) => {
-    isComposingRef.current = false;
     const nextValue = event.currentTarget.value;
-    setLocalInputValue(nextValue);
+    setComposingDraft(null);
     onSearchChange?.(nextValue);
     if (nextValue.trim()) {
       closeRecentSearches();
-    } else {
-      openRecentSearches();
+    } else if (normalizedRecentSearches.length > 0) {
+      setShowRecentSearches(true);
     }
-  }, [closeRecentSearches, onSearchChange, openRecentSearches]);
+  }, [closeRecentSearches, normalizedRecentSearches.length, onSearchChange]);
+
+  const handleSearchInputBlur = useCallback((event) => {
+    if (!isComposing) return;
+    const nextValue = event.currentTarget.value;
+    setComposingDraft(null);
+    onSearchChange?.(nextValue);
+  }, [isComposing, onSearchChange]);
 
   const handleSearchInputMouseDown = useCallback(() => {
     const input = searchInputRef.current;
@@ -413,7 +414,7 @@ function SearchBar({
   }, [closeRecentSearches, openRecentSearches]);
 
   const handleSearchInputKeyDown = useCallback((event) => {
-    if (isComposingRef.current || event.nativeEvent?.isComposing || event.isComposing) return;
+    if (isComposing || event.nativeEvent?.isComposing || event.isComposing) return;
 
     if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       if (!normalizedSearchQuery) {
@@ -423,34 +424,35 @@ function SearchBar({
       }
     }
 
-    if (canShowRecentSearches) {
+    if (effectiveShowRecentSearches) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
-        setShowRecentSearches(true);
         setActiveRecentSearchIndex((current) => {
-          if (current < 0) return 0;
-          return Math.min(current + 1, normalizedRecentSearches.length - 1);
+          const base = current >= normalizedRecentSearches.length ? normalizedRecentSearches.length - 1 : current;
+          if (base < 0) return 0;
+          return Math.min(base + 1, normalizedRecentSearches.length - 1);
         });
         return;
       }
 
-      if (event.key === 'ArrowUp' && showRecentSearches) {
+      if (event.key === 'ArrowUp') {
         event.preventDefault();
         setActiveRecentSearchIndex((current) => {
-          if (current <= 0) return normalizedRecentSearches.length - 1;
-          return current - 1;
+          const base = current >= normalizedRecentSearches.length ? normalizedRecentSearches.length - 1 : current;
+          if (base <= 0) return normalizedRecentSearches.length - 1;
+          return base - 1;
         });
         return;
       }
 
-      if (event.key === 'Enter' && showRecentSearches && activeRecentSearchIndex >= 0) {
+      if (event.key === 'Enter' && effectiveActiveRecentSearchIndex >= 0) {
         event.preventDefault();
-        applyRecentSearch(normalizedRecentSearches[activeRecentSearchIndex]);
+        applyRecentSearch(normalizedRecentSearches[effectiveActiveRecentSearchIndex]);
         return;
       }
     }
 
-    if (event.key === 'Escape' && showRecentSearches) {
+    if (event.key === 'Escape' && effectiveShowRecentSearches) {
       event.preventDefault();
       closeRecentSearches();
       return;
@@ -458,15 +460,15 @@ function SearchBar({
 
     onSearchKeyDown?.(event);
   }, [
-    activeRecentSearchIndex,
+    effectiveActiveRecentSearchIndex,
     applyRecentSearch,
-    canShowRecentSearches,
     closeRecentSearches,
+    effectiveShowRecentSearches,
+    isComposing,
     normalizedRecentSearches,
     normalizedSearchQuery,
     onSearchKeyDown,
     onToggleFavorites,
-    showRecentSearches,
   ]);
 
   return (
@@ -479,10 +481,11 @@ function SearchBar({
             ref={searchInputRef}
             type="text"
             placeholder={t('search.placeholder')}
-            value={localInputValue}
+            value={displayedInputValue}
             onChange={handleSearchInputChange}
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
+            onBlur={handleSearchInputBlur}
             onMouseDown={handleSearchInputMouseDown}
             onClick={handleSearchInputClick}
             onKeyDown={handleSearchInputKeyDown}
@@ -492,7 +495,7 @@ function SearchBar({
             autoCapitalize="off"
             spellCheck={false}
           />
-          {showRecentSearches && canShowRecentSearches && (
+          {effectiveShowRecentSearches && (
             <div className="search-recent-dropdown" role="listbox" aria-label={t('search.recent.title')}>
               <div className="search-recent-header">
                 <div className="search-recent-title">
@@ -515,7 +518,7 @@ function SearchBar({
                 {normalizedRecentSearches.map((query, index) => (
                   <div
                     key={query}
-                    className={`search-recent-item ${activeRecentSearchIndex === index ? 'active' : ''}`}
+                    className={`search-recent-item ${effectiveActiveRecentSearchIndex === index ? 'active' : ''}`}
                   >
                     <button
                       type="button"
@@ -549,19 +552,18 @@ function SearchBar({
           )}
           {filterBusy && (
             <span
-              className={`search-busy-indicator ${localInputValue ? 'with-clear' : ''}`.trim()}
+              className={`search-busy-indicator ${displayedInputValue ? 'with-clear' : ''}`.trim()}
               role="status"
               aria-label={t('search.searching')}
             >
               <Loader2 size={isMiniMode ? 11 : 13} />
             </span>
           )}
-          {localInputValue && (
+          {displayedInputValue && (
             <button
               type="button"
               onClick={() => {
-                isComposingRef.current = false;
-                setLocalInputValue('');
+                setComposingDraft(null);
                 onSearchChange('');
                 dismissOpenDropdowns();
               }}
@@ -574,6 +576,7 @@ function SearchBar({
         </div>
 
         <button
+          type="button"
           onClick={onToggleFavorites}
           className={`header-icon-btn ${showFavoritesOnly ? 'active fav-active' : ''}`}
           title={showFavoritesOnly ? t('toolbar.showAll') : t('toolbar.showFavorites')}
@@ -583,7 +586,7 @@ function SearchBar({
           <Star size={15} fill={showFavoritesOnly ? 'currentColor' : 'none'} />
         </button>
 
-      {allTags.length > 0 && (
+      {(hasAvailableTags || allTags.length > 0) && (
           <TagFilterControl
             wrapperRef={tagWrapperRef}
             isOpen={showTagFilter}
@@ -613,6 +616,7 @@ function SearchBar({
             {typeOptions.map(({ key, icon }) => (
               <button
                 key={key}
+                type="button"
                 onClick={() => onTypeChange(key)}
                 className={`type-filter-btn ${selectedType === key ? 'active' : ''}`}
                 title={t(`search.typeFilter.${key}`)}
@@ -643,7 +647,7 @@ function SearchBar({
           getOptionLabel={(key) => t(`search.typeFilter.${key}`)}
         />
 
-        <button onClick={onOpenSettings} className="header-icon-btn settings-btn" title={t('settings.title')} aria-label={t('settings.title')}>
+        <button type="button" onClick={onOpenSettings} className="header-icon-btn settings-btn" title={t('settings.title')} aria-label={t('settings.title')}>
           <Settings size={15} />
         </button>
       </div>
@@ -677,4 +681,4 @@ function SearchBar({
   );
 }
 
-export default SearchBar;
+export default memo(SearchBar);

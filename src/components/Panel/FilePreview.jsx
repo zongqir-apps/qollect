@@ -17,11 +17,21 @@ function formatFileSize(bytes) {
 
 function FilePreviewItem({ filePath }) {
   const { t } = useTranslation();
+  const [prevFilePath, setPrevFilePath] = useState(filePath);
   const [currentPath, setCurrentPath] = useState(filePath);
   const [pathStack, setPathStack] = useState([]);
-  const [data, setData] = useState(null);
-  const [error, setError] = useState(false);
+  const [previewState, setPreviewState] = useState({
+    path: null,
+    data: null,
+    error: false,
+  });
   const folderClickTimerRef = useRef(null);
+
+  if (filePath !== prevFilePath) {
+    setPrevFilePath(filePath);
+    setCurrentPath(filePath);
+    setPathStack([]);
+  }
 
   const clearFolderClickTimer = useCallback(() => {
     if (!folderClickTimerRef.current) return;
@@ -33,23 +43,28 @@ function FilePreviewItem({ filePath }) {
 
   useEffect(() => {
     clearFolderClickTimer();
-    setCurrentPath(filePath);
-    setPathStack([]);
-    setData(null);
-    setError(false);
   }, [filePath, clearFolderClickTimer]);
 
   useEffect(() => {
     let cancelled = false;
-    setData(null);
-    setError(false);
 
     invoke('preview_file', { filePath: currentPath })
-      .then(result => { if (!cancelled) setData(result); })
-      .catch(() => { if (!cancelled) setError(true); });
+      .then((result) => {
+        if (!cancelled) {
+          setPreviewState({ path: currentPath, data: result, error: false });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPreviewState({ path: currentPath, data: null, error: true });
+        }
+      });
 
     return () => { cancelled = true; };
   }, [currentPath]);
+
+  const data = previewState.path === currentPath ? previewState.data : null;
+  const error = previewState.path === currentPath ? previewState.error : false;
 
   const handleOpenFile = useCallback(async (path) => {
     try {
@@ -61,14 +76,14 @@ function FilePreviewItem({ filePath }) {
 
   const handleEnterDirectory = useCallback((nextPath) => {
     if (!nextPath || nextPath === currentPath) return;
-    setPathStack(prev => [...prev, currentPath]);
+    setPathStack((prev) => [...prev, currentPath]);
     setCurrentPath(nextPath);
   }, [currentPath]);
 
   const handleNavigateBack = useCallback(() => {
     if (pathStack.length === 0) return;
     const previousPath = pathStack[pathStack.length - 1];
-    setPathStack(prev => prev.slice(0, -1));
+    setPathStack((prev) => prev.slice(0, -1));
     setCurrentPath(previousPath);
   }, [pathStack]);
 
@@ -76,6 +91,7 @@ function FilePreviewItem({ filePath }) {
     if (!entry?.path) return;
 
     if (!entry.is_directory) {
+      if (clickDetail > 1) return;
       handleOpenFile(entry.path);
       return;
     }
@@ -93,6 +109,26 @@ function FilePreviewItem({ filePath }) {
     }, 220);
   }, [clearFolderClickTimer, handleEnterDirectory, handleOpenFile]);
 
+  const renderDirectoryNav = () => (
+    <div className="directory-nav">
+      <button
+        type="button"
+        className="directory-nav-back"
+        onClick={handleNavigateBack}
+        onDoubleClick={(event) => event.stopPropagation()}
+        disabled={pathStack.length === 0}
+        title={t('filePreview.back')}
+      >
+        <ArrowLeft size={14} />
+        <span>{t('filePreview.back')}</span>
+      </button>
+      <div className="directory-nav-path" title={currentPath}>
+        <span className="directory-nav-path-label">{t('filePreview.pathLabel')}</span>
+        <span className="directory-nav-path-value">{currentPath}</span>
+      </div>
+    </div>
+  );
+
   const renderFileName = data?.file_name || getFileName(currentPath);
   const renderFileSize = data?.file_size || 0;
 
@@ -103,7 +139,10 @@ function FilePreviewItem({ filePath }) {
           <FileText size={14} />
           <span className="file-name">{renderFileName}</span>
         </div>
-        <div className="file-preview-error">{t('filePreview.fileNotFound')}</div>
+        <div className="file-preview-body" onDoubleClick={(event) => event.stopPropagation()}>
+          {pathStack.length > 0 && renderDirectoryNav()}
+          <div className="file-preview-error">{t('filePreview.fileNotFound')}</div>
+        </div>
       </div>
     );
   }
@@ -140,22 +179,7 @@ function FilePreviewItem({ filePath }) {
             <span className="directory-header-hint">{t('filePreview.folderNavigationHint')}</span>
           </div>
 
-          <div className="directory-nav">
-            <button
-              type="button"
-              className="directory-nav-back"
-              onClick={handleNavigateBack}
-              disabled={pathStack.length === 0}
-              title={t('filePreview.back')}
-            >
-              <ArrowLeft size={14} />
-              <span>{t('filePreview.back')}</span>
-            </button>
-            <div className="directory-nav-path" title={currentPath}>
-              <span className="directory-nav-path-label">{t('filePreview.pathLabel')}</span>
-              <span className="directory-nav-path-value">{currentPath}</span>
-            </div>
-          </div>
+          {renderDirectoryNav()}
 
           {data.directory_items.length === 0 ? (
             <div className="directory-empty">
@@ -166,9 +190,18 @@ function FilePreviewItem({ filePath }) {
             <div className="directory-items">
               {data.directory_items.map((entry, idx) => (
                 <div
-                  key={idx}
+                  key={`${entry.path}-${idx}`}
                   className={`directory-item ${entry.is_directory ? 'directory-item-folder' : ''}`}
+                  role="button"
+                  tabIndex={0}
                   onClick={(event) => handleDirectoryItemClick(entry, event.detail)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      handleDirectoryItemClick(entry, 1);
+                    }
+                  }}
+                  onDoubleClick={(event) => event.stopPropagation()}
                   title={entry.path}
                 >
                   <div className="directory-item-icon">
@@ -191,8 +224,11 @@ function FilePreviewItem({ filePath }) {
         return <img src={assetSrc} alt={data.file_name} loading="lazy" />;
 
       case 'text':
-        if (!data.text_content) {
+        if (data.text_content == null) {
           return <div className="file-preview-error">{t('filePreview.fileTooLarge')}</div>;
+        }
+        if (data.text_content.length === 0) {
+          return <div className="file-preview-text">{t('filePreview.emptyFile')}</div>;
         }
         if (isMarkdownFile(renderFileName)) {
           return (
@@ -242,7 +278,10 @@ function FilePreviewItem({ filePath }) {
         <span className="file-name">{data.file_name}</span>
         <span className="file-size">{formatFileSize(renderFileSize)}</span>
       </div>
-      <div className="file-preview-body">
+      <div
+        className="file-preview-body"
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
         {renderBody()}
       </div>
     </div>

@@ -90,6 +90,33 @@ fn verify_password_hash(stored_hash: &str, password: &str) -> bool {
     constant_time_eq_bytes(computed.as_bytes(), stored_hash.as_bytes())
 }
 
+#[derive(serde::Serialize)]
+pub struct LockStatus {
+    pub has_password: bool,
+    pub is_locked: bool,
+}
+
+#[tauri::command]
+pub async fn get_lock_status(
+    ai_state: State<'_, AIState>,
+    lock_state: State<'_, Arc<AppLockState>>,
+) -> Result<LockStatus, String> {
+    let config = ai_state
+        .config_repo
+        .load_general_config()
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let has_password = config.lock_password_hash.is_some();
+    if !has_password {
+        lock_state.unlock();
+    }
+    Ok(LockStatus {
+        has_password,
+        is_locked: has_password && lock_state.is_locked(),
+    })
+}
+
 #[tauri::command]
 pub async fn has_lock_password(ai_state: State<'_, AIState>) -> Result<bool, String> {
     let config = ai_state
@@ -127,8 +154,9 @@ pub async fn verify_lock_password(
     lock_state: State<'_, Arc<AppLockState>>,
     password: String,
 ) -> Result<bool, String> {
+    let _verify_guard = lock_state.lock_verify_gate().await;
     lock_state.check_rate_limit()?;
-    let mut config = ai_state
+    let config = ai_state
         .config_repo
         .load_general_config()
         .await
@@ -152,8 +180,15 @@ pub async fn verify_lock_password(
                         tokio::task::spawn_blocking(move || encode_password_hash(&pwd_upgrade))
                             .await
                     {
-                        config.lock_password_hash = Some(upgraded_hash);
-                        let _ = ai_state.config_repo.save_general_config(&config).await;
+                        let _general_guard = ai_state.config_repo.lock_general_config().await;
+                        if let Ok(Some(mut latest)) =
+                            ai_state.config_repo.load_general_config().await
+                        {
+                            if latest.lock_password_hash.as_deref() == Some(hash.as_str()) {
+                                latest.lock_password_hash = Some(upgraded_hash);
+                                let _ = ai_state.config_repo.save_general_config(&latest).await;
+                            }
+                        }
                     }
                 }
                 lock_state.record_success();
@@ -178,6 +213,9 @@ pub async fn set_lock_password(
     new_password: String,
 ) -> Result<(), String> {
     lock_state.ensure_unlocked()?;
+    let _verify_guard = lock_state.lock_verify_gate().await;
+    lock_state.check_rate_limit()?;
+    let _general_guard = ai_state.config_repo.lock_general_config().await;
     let mut config = ai_state
         .config_repo
         .load_general_config()
@@ -192,8 +230,10 @@ pub async fn set_lock_password(
                 .await
                 .map_err(|e| format!("password verification task failed: {}", e))?;
         if !verified {
+            lock_state.record_failure();
             return Err("旧密码不正确".to_string());
         }
+        lock_state.reset_rate_limit();
     }
 
     // 设置或清除密码
@@ -237,11 +277,13 @@ pub async fn reset_all_data(
         .await
         .map_err(|e| format!("Failed to clear sensitive configs: {}", e))?;
 
-    // Shut down running MCP server and rotate/reset all in-memory credential states.
-    if let Some(server) = &mcp_state.server {
-        server.shutdown().await;
-    }
+    // Shut down running MCP server (under lifecycle_lock) and rotate/reset all in-memory credential states.
     {
+        let _mcp_lifecycle_guard = mcp_state.lifecycle_lock.lock().await;
+        let old_mcp_server = mcp_state.server.lock().await.take();
+        if let Some(server) = old_mcp_server {
+            server.shutdown().await;
+        }
         let mut mcp_cfg = mcp_state.config.lock().await;
         *mcp_cfg = McpConfig::default();
     }
@@ -260,6 +302,7 @@ pub async fn reset_all_data(
 
     secure_store::purge_master_key()?;
 
+    let _general_guard = ai_state.config_repo.lock_general_config().await;
     let mut config = ai_state
         .config_repo
         .load_general_config()

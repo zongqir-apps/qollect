@@ -1,6 +1,9 @@
 import { useEffect, useCallback, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { getOverlayPortalTarget } from '../../utils/domHelpers';
+import useModalLayer from '../hooks/useModalLayer';
 import './ImageLightbox.css';
 
 function ImageLightbox({ src, onClose }) {
@@ -8,25 +11,36 @@ function ImageLightbox({ src, onClose }) {
   const [scale, setScale] = useState(1);
   const [translate, setTranslate] = useState({ x: 0, y: 0 });
   const [isPointerDragging, setIsPointerDragging] = useState(false);
+  const overlayRef = useRef(null);
+  const scaleRef = useRef(1);
   const isDragging = useRef(false);
   const dragStart = useRef({ x: 0, y: 0 });
   const translateStart = useRef({ x: 0, y: 0 });
 
-  const handleKeyDown = useCallback((e) => {
-    if (e.key === 'Escape') onClose();
-  }, [onClose]);
+  useEffect(() => {
+    scaleRef.current = scale;
+  }, [scale]);
+
+  useModalLayer({
+    isOpen: Boolean(src),
+    containerRef: overlayRef,
+    onDismiss: onClose,
+    autoFocus: true,
+    priority: 30,
+  });
 
   useEffect(() => {
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [handleKeyDown]);
-
-  const handleWheel = useCallback((e) => {
-    e.preventDefault();
-    setScale((prev) => {
-      const delta = e.deltaY > 0 ? -0.1 : 0.1;
-      return Math.min(10, Math.max(0.1, prev + delta * prev));
-    });
+    const el = overlayRef.current;
+    if (!el) return undefined;
+    const handleWheel = (e) => {
+      e.preventDefault();
+      setScale((prev) => {
+        const delta = e.deltaY > 0 ? -0.1 : 0.1;
+        return Math.min(10, Math.max(0.1, prev + delta * prev));
+      });
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
   }, []);
 
   const handlePointerDown = useCallback((e) => {
@@ -58,22 +72,31 @@ function ImageLightbox({ src, onClose }) {
 
   const handleImageDoubleClick = useCallback((e) => {
     e.preventDefault();
-    setScale((prev) => {
-      if (prev > 1.05) {
-        setTranslate({ x: 0, y: 0 });
-        return 1;
-      }
-      return 2;
-    });
+    if (scaleRef.current > 1.05) {
+      setScale(1);
+      setTranslate({ x: 0, y: 0 });
+      return;
+    }
+    setScale(2);
   }, []);
 
   const handleOverlayClick = useCallback((e) => {
     if (e.target === e.currentTarget) onClose();
   }, [onClose]);
 
-  return (
-    <div className="image-lightbox-overlay" onClick={handleOverlayClick} onWheel={handleWheel}>
-      <button className="image-lightbox-close" onClick={onClose}>
+  const portalTarget = getOverlayPortalTarget();
+  if (!portalTarget) return null;
+
+  return createPortal(
+    <div
+      ref={overlayRef}
+      className="image-lightbox-overlay"
+      data-modal-overlay="true"
+      role="dialog"
+      aria-modal="true"
+      onClick={handleOverlayClick}
+    >
+      <button type="button" className="image-lightbox-close" onClick={onClose} aria-label={t('common.close')}>
         <X size={20} />
       </button>
       <img
@@ -95,7 +118,8 @@ function ImageLightbox({ src, onClose }) {
       <div className="image-lightbox-hint" role="status" aria-live="polite">
         {t('item.imageLightboxHint')}
       </div>
-    </div>
+    </div>,
+    portalTarget,
   );
 }
 

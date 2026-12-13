@@ -4,8 +4,9 @@ import { saveQuickNote } from '../../services/quickNoteService';
 import { QUICK_INPUT_SOURCE } from '../../utils/sourceConstants';
 import { getTags, hasReservedTagPrefix } from '../../utils/tagHelpers';
 import { pushCopyFeedback } from './copyFeedback';
-import { hydrateItemsIfNeeded } from './itemHydration';
-import { buildItemDerivations } from './itemsIndex';
+import { hydrateItemsIfNeeded } from './itemHydration.js';
+import { applyItemDeletionToState } from './itemPatchHelper.js';
+import { mutateItemSerialized } from './itemMutationHelper.js';
 
 const sortItemsByChronologicalAscending = (items) => (
   [...items].sort((a, b) => {
@@ -16,237 +17,217 @@ const sortItemsByChronologicalAscending = (items) => (
   })
 );
 
-export const createSelectionActions = (set, get) => ({
-  setSelectedItemIds: (itemIds) => {
-    if (!Array.isArray(itemIds)) {
-      set({ selectedItemIds: [] });
-      return;
-    }
-    const normalized = Array.from(new Set(itemIds.filter(Boolean)));
-    set({ selectedItemIds: normalized });
-  },
+const resolveSelectedItems = (state, sourceItems = null) => {
+  const { selectedItemIds, items, itemsById } = state;
+  if (!Array.isArray(selectedItemIds) || selectedItemIds.length === 0) {
+    return [];
+  }
+  const preferredItems = Array.isArray(sourceItems) && sourceItems.length > 0 ? sourceItems : items;
+  const preferredById = new Map(preferredItems.map((item) => [item.id, item]));
+  return selectedItemIds
+    .map((id) => preferredById.get(id) || itemsById?.get(id))
+    .filter(Boolean);
+};
 
-  toggleSelectItem: (itemId) => {
-    const { selectedItemIds } = get();
-    if (selectedItemIds.includes(itemId)) {
-      set({ selectedItemIds: selectedItemIds.filter((id) => id !== itemId) });
-    } else {
-      set({ selectedItemIds: [...selectedItemIds, itemId] });
-    }
-  },
+const buildMergedTextFromSelection = async (selectedItems) => {
+  const chronologicalItems = sortItemsByChronologicalAscending(selectedItems);
+  const hydratedItems = await hydrateItemsIfNeeded(chronologicalItems, { requireFullPayload: true });
+  const merged = hydratedItems
+    .map((item) => (item.type_ === 'image' ? (item.ocr_text || '') : (item.content || '')).trim())
+    .filter(Boolean)
+    .join('\n\n');
+  return { merged, count: hydratedItems.length };
+};
 
-  clearSelection: () => {
-    set({ selectedItemIds: [] });
-  },
+export const createSelectionActions = (set, get) => {
+  let deletingSelectionInFlight = false;
 
-  addTagToSelectedItems: async (tagToAdd, sourceItems = null) => {
-    const normalizedTag = typeof tagToAdd === 'string' ? tagToAdd.trim() : '';
-    if (!normalizedTag) {
-      return { ok: false, reason: 'empty-tag' };
-    }
-
-    if (hasReservedTagPrefix(normalizedTag)) {
-      return { ok: false, reason: 'reserved-prefix' };
-    }
-
-    const { selectedItemIds, items } = get();
-    if (selectedItemIds.length === 0) {
-      return { ok: false, reason: 'empty-selection' };
-    }
-
-    const preferredItems = Array.isArray(sourceItems) && sourceItems.length > 0 ? sourceItems : items;
-    const preferredById = new Map(preferredItems.map((item) => [item.id, item]));
-    const fallbackById = get().itemsById;
-    const selectedItems = selectedItemIds
-      .map((id) => preferredById.get(id) || fallbackById.get(id))
-      .filter(Boolean);
-
-    if (selectedItems.length === 0) {
-      return { ok: false, reason: 'items-not-found' };
-    }
-
-    const updatedAt = Math.floor(Date.now() / 1000);
-    const settledResults = await Promise.allSettled(selectedItems.map(async (item) => {
-      const existingTags = getTags(item.tags);
-      if (existingTags.includes(normalizedTag)) {
-        return { id: item.id, changed: false };
+  return ({
+    setSelectedItemIds: (itemIds) => {
+      if (!Array.isArray(itemIds)) {
+        set({ selectedItemIds: [] });
+        return;
       }
+      const normalized = Array.from(new Set(itemIds.filter(Boolean)));
+      set({ selectedItemIds: normalized });
+    },
 
-      const tags = JSON.stringify([...existingTags, normalizedTag]);
-      const updatedItem = {
-        ...item,
-        tags,
-        updated_at: updatedAt,
-      };
-      await invoke('update_item', { item: updatedItem });
-      return { id: item.id, changed: true, tags, updated_at: updatedAt };
-    }));
-
-    const updates = [];
-    let updatedCount = 0;
-    let unchangedCount = 0;
-    let failedCount = 0;
-    let firstError = null;
-
-    settledResults.forEach((result) => {
-      if (result.status === 'fulfilled') {
-        if (result.value.changed) {
-          updatedCount += 1;
-          updates.push(result.value);
-        } else {
-          unchangedCount += 1;
-        }
+    toggleSelectItem: (itemId) => {
+      if (!itemId) return;
+      const { selectedItemIds } = get();
+      if (selectedItemIds.includes(itemId)) {
+        set({ selectedItemIds: selectedItemIds.filter((id) => id !== itemId) });
       } else {
-        failedCount += 1;
-        if (!firstError) firstError = result.reason;
+        set({ selectedItemIds: [...selectedItemIds, itemId] });
       }
-    });
+    },
 
-    if (updates.length > 0) {
-      const updatesById = new Map(updates.map((update) => [update.id, update]));
-      set((state) => {
-        const nextItems = state.items.map((item) => {
-          const updated = updatesById.get(item.id);
-          if (!updated) return item;
-          return {
-            ...item,
-            tags: updated.tags,
-            updated_at: updated.updated_at,
-          };
-        });
-
-        const nextPreviewItem = state.previewItem && updatesById.has(state.previewItem.id)
-          ? {
-            ...state.previewItem,
-            tags: updatesById.get(state.previewItem.id).tags,
-            updated_at: updatesById.get(state.previewItem.id).updated_at,
-          }
-          : state.previewItem;
-
-        return {
-          items: nextItems,
-          ...buildItemDerivations(nextItems),
-          previewItem: nextPreviewItem,
-          itemsRevision: state.itemsRevision + 1,
-        };
-      });
-    }
-
-    return {
-      ok: true,
-      tag: normalizedTag,
-      updatedCount,
-      unchangedCount,
-      failedCount,
-      updates,
-      error: firstError ? String(firstError) : null,
-    };
-  },
-
-  deleteSelectedItems: async () => {
-    const selectedIdsSnapshot = [...get().selectedItemIds];
-    if (selectedIdsSnapshot.length === 0) return;
-    const deletedIds = [];
-    try {
-      for (const id of selectedIdsSnapshot) {
-        await deleteItemSvc(id);
-        deletedIds.push(id);
-      }
-    } catch (error) {
-      console.error('batch delete failed:', error);
-    } finally {
-      if (deletedIds.length > 0) {
-        const deletedIdSet = new Set(deletedIds);
-        set((state) => {
-          const nextItems = state.items.filter((item) => !deletedIdSet.has(item.id));
-          const deletedActivePreview = state.previewItem && deletedIdSet.has(state.previewItem.id);
-          const nextCompareCandidates = (state.compareCandidateIds || []).filter((id) => !deletedIdSet.has(id));
-          const nextCompareItems = (state.compareItemIds || []).filter((id) => !deletedIdSet.has(id));
-          const compareCleared = state.panelMode === 'compare' && nextCompareItems.length < 2;
-          return {
-            items: nextItems,
-            ...buildItemDerivations(nextItems),
-            selectedItemIds: (state.selectedItemIds || []).filter((id) => !deletedIdSet.has(id)),
-            panelMode: (deletedActivePreview || compareCleared) ? 'idle' : state.panelMode,
-            previewItem: deletedActivePreview ? null : state.previewItem,
-            previewReturnMode: deletedActivePreview ? 'idle' : state.previewReturnMode,
-            compareCandidateIds: nextCompareCandidates,
-            compareItemIds: compareCleared ? [] : nextCompareItems,
-            itemsRevision: state.itemsRevision + 1,
-          };
-        });
-      }
-    }
-  },
-
-  copySelectedItemsMerged: async (sourceItems = null) => {
-    const { selectedItemIds, items } = get();
-    if (selectedItemIds.length === 0) return { ok: false, count: 0 };
-    try {
-      const preferredItems = Array.isArray(sourceItems) && sourceItems.length > 0 ? sourceItems : items;
-      const preferredById = new Map(preferredItems.map((item) => [item.id, item]));
-      const fallbackById = get().itemsById;
-      const selectedItems = selectedItemIds
-        .map((id) => preferredById.get(id) || fallbackById.get(id))
-        .filter(Boolean);
-      if (selectedItems.length === 0) return { ok: false, count: 0 };
-
-      // 时间正序（最早复制的排在最前面，最新复制的排在最后面）
-      const chronologicalItems = sortItemsByChronologicalAscending(selectedItems);
-      const hydratedSelectedItems = await hydrateItemsIfNeeded(chronologicalItems);
-      const merged = hydratedSelectedItems
-        .map((item) => (item.content || (item.type_ === 'image' ? item.ocr_text || '' : '')).trim())
-        .filter(Boolean)
-        .join('\n\n');
-      if (!merged) return { ok: false, count: 0 };
-
-      await invoke('copy_plain_text', { text: merged });
-      pushCopyFeedback(set, {
-        itemId: `merged-${hydratedSelectedItems.length}`,
-        source: 'history',
-        autoPaste: false,
-        clearAfterMs: 1200,
-        extraState: {
-          selectedItemIds: [],
-        },
-      });
-      return { ok: true, count: hydratedSelectedItems.length };
-    } catch (error) {
-      console.error('merge copy failed:', error);
-      return { ok: false, count: 0 };
-    }
-  },
-
-  mergeSelectedItemsToNote: async (sourceItems = null) => {
-    const { selectedItemIds, items } = get();
-    if (selectedItemIds.length === 0) return { ok: false, count: 0 };
-    try {
-      const preferredItems = Array.isArray(sourceItems) && sourceItems.length > 0 ? sourceItems : items;
-      const preferredById = new Map(preferredItems.map((item) => [item.id, item]));
-      const fallbackById = get().itemsById;
-      const selectedItems = selectedItemIds
-        .map((id) => preferredById.get(id) || fallbackById.get(id))
-        .filter(Boolean);
-      if (selectedItems.length === 0) return { ok: false, count: 0 };
-
-      // 时间正序（最早复制的排在最前面，最新复制的排在最后面）
-      const chronologicalItems = sortItemsByChronologicalAscending(selectedItems);
-      const hydratedSelectedItems = await hydrateItemsIfNeeded(chronologicalItems);
-      const mergedContent = hydratedSelectedItems
-        .map((item) => (item.content || (item.type_ === 'image' ? item.ocr_text || '' : '')).trim())
-        .filter(Boolean)
-        .join('\n\n');
-      if (!mergedContent) return { ok: false, count: 0 };
-
-      await saveQuickNote(mergedContent, QUICK_INPUT_SOURCE, {
-        autoFavorite: true,
-      });
+    clearSelection: () => {
+      if (get().selectedItemIds.length === 0) return;
       set({ selectedItemIds: [] });
-      await get().loadItems();
-      return { ok: true, count: hydratedSelectedItems.length };
-    } catch (error) {
-      console.error('merge to note failed:', error);
-      return { ok: false, count: 0 };
-    }
-  },
-});
+    },
+
+    addTagToSelectedItems: async (tagToAdd, sourceItems = null) => {
+      const normalizedTag = typeof tagToAdd === 'string' ? tagToAdd.trim() : '';
+      if (!normalizedTag) {
+        return { ok: false, reason: 'empty-tag' };
+      }
+
+      if (hasReservedTagPrefix(normalizedTag)) {
+        return { ok: false, reason: 'reserved-prefix' };
+      }
+
+      if (get().selectedItemIds.length === 0) {
+        return { ok: false, reason: 'empty-selection' };
+      }
+
+      const selectedItems = resolveSelectedItems(get(), sourceItems);
+      if (selectedItems.length === 0) {
+        return { ok: false, reason: 'items-not-found' };
+      }
+
+      const aiPrefixed = `AI:${normalizedTag}`;
+      const updates = [];
+      let updatedCount = 0;
+      let unchangedCount = 0;
+      let failedCount = 0;
+      let firstError = null;
+
+      for (const item of selectedItems) {
+        try {
+          const result = await mutateItemSerialized({
+            itemId: item.id,
+            fallbackItem: item,
+            get,
+            set,
+            reorder: true,
+            mutate: (baseItem) => {
+              const existingTags = getTags(baseItem.tags);
+              if (existingTags.includes(normalizedTag)) {
+                return { changed: false };
+              }
+              const nextTagList = [
+                ...existingTags.filter((entry) => entry !== aiPrefixed),
+                normalizedTag,
+              ];
+              const tags = JSON.stringify(nextTagList);
+              const updatedAt = Math.floor(Date.now() / 1000);
+              return {
+                changed: true,
+                tags,
+                updated_at: updatedAt,
+                updatedItem: {
+                  ...baseItem,
+                  tags,
+                  content_updated: false,
+                  updated_at: updatedAt,
+                },
+                statePatch: {
+                  tags,
+                  updated_at: updatedAt,
+                },
+              };
+            },
+          });
+
+          if (result?.changed) {
+            updatedCount += 1;
+            updates.push({ id: item.id, tags: result.tags, updated_at: result.updated_at });
+          } else {
+            unchangedCount += 1;
+          }
+        } catch (error) {
+          failedCount += 1;
+          if (!firstError) firstError = error;
+        }
+      }
+
+      return {
+        ok: updatedCount > 0 || failedCount === 0,
+        tag: normalizedTag,
+        updatedCount,
+        unchangedCount,
+        failedCount,
+        updates,
+        error: firstError ? String(firstError) : null,
+      };
+    },
+
+    deleteSelectedItems: async () => {
+      if (deletingSelectionInFlight) return { deletedCount: 0, failedCount: 0 };
+      const selectedIdsSnapshot = [...get().selectedItemIds];
+      if (selectedIdsSnapshot.length === 0) return { deletedCount: 0, failedCount: 0 };
+      deletingSelectionInFlight = true;
+      const deletedIds = [];
+      let failedCount = 0;
+      try {
+        for (const id of selectedIdsSnapshot) {
+          try {
+            await deleteItemSvc(id);
+            deletedIds.push(id);
+          } catch (error) {
+            failedCount += 1;
+            console.error('batch delete failed for item:', id, error);
+          }
+        }
+        if (deletedIds.length > 0) {
+          const activeShareId = get().shareModalItem?.id;
+          if (activeShareId && deletedIds.includes(activeShareId)) {
+            get().cancelShareRequests?.();
+          }
+          set((state) => applyItemDeletionToState(state, deletedIds));
+        }
+        return { deletedCount: deletedIds.length, failedCount };
+      } finally {
+        deletingSelectionInFlight = false;
+      }
+    },
+
+    copySelectedItemsMerged: async (sourceItems = null) => {
+      if (get().selectedItemIds.length === 0) return { ok: false, count: 0 };
+      try {
+        const selectedItems = resolveSelectedItems(get(), sourceItems);
+        if (selectedItems.length === 0) return { ok: false, count: 0 };
+
+        const { merged, count } = await buildMergedTextFromSelection(selectedItems);
+        if (!merged) return { ok: false, count: 0 };
+
+        await invoke('copy_plain_text', { text: merged });
+        const feedbackChannel = get().showFavoritesOnly ? 'collection' : 'history';
+        pushCopyFeedback(set, {
+          itemId: `merged-${count}`,
+          source: feedbackChannel,
+          autoPaste: false,
+          clearAfterMs: 1200,
+          extraState: {
+            selectedItemIds: [],
+          },
+        });
+        return { ok: true, count };
+      } catch (error) {
+        console.error('merge copy failed:', error);
+        return { ok: false, count: 0 };
+      }
+    },
+
+    mergeSelectedItemsToNote: async (sourceItems = null) => {
+      if (get().selectedItemIds.length === 0) return { ok: false, count: 0 };
+      try {
+        const selectedItems = resolveSelectedItems(get(), sourceItems);
+        if (selectedItems.length === 0) return { ok: false, count: 0 };
+
+        const { merged, count } = await buildMergedTextFromSelection(selectedItems);
+        if (!merged) return { ok: false, count: 0 };
+
+        await saveQuickNote(merged, QUICK_INPUT_SOURCE, {
+          autoFavorite: true,
+        });
+        set({ selectedItemIds: [] });
+        return { ok: true, count };
+      } catch (error) {
+        console.error('merge to note failed:', error);
+        return { ok: false, count: 0 };
+      }
+    },
+  });
+};

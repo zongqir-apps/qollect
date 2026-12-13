@@ -132,6 +132,12 @@ fn show_main_window_near_cursor(app: &tauri::AppHandle) {
         }
     };
 
+    // Unminimize before reading outer_size/setting position so Windows doesn't report
+    // the minimized (-32000, -32000) / 160x28 bounds.
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+
     if let Ok(size) = window.outer_size() {
         let cursor = platform::cursor::get_cursor_position();
         let mon = window
@@ -150,9 +156,13 @@ fn show_main_window_near_cursor(app: &tauri::AppHandle) {
             .or_else(|| window.primary_monitor().ok().flatten());
 
         let (scr_x, scr_y, scr_w, scr_h) = if let Some(m) = mon {
-            let pos = m.position();
-            let sz = m.size();
-            (pos.x, pos.y, sz.width as i32, sz.height as i32)
+            let work_area = m.work_area();
+            (
+                work_area.position.x,
+                work_area.position.y,
+                work_area.size.width as i32,
+                work_area.size.height as i32,
+            )
         } else {
             (0, 0, 3840, 2160)
         };
@@ -168,7 +178,6 @@ fn show_main_window_near_cursor(app: &tauri::AppHandle) {
     }
 
     let _ = window.show();
-    let _ = window.unminimize();
     let _ = window.set_focus();
 }
 
@@ -354,6 +363,7 @@ pub fn run() {
 
             std::fs::create_dir_all(&app_dir).expect("Failed to create app directory");
             config::secure_store::init_secure_store(&app_dir);
+            crash_log::refresh_log_paths();
             setup_meter.mark("ensure_app_dir");
 
             let db_path = app_dir.join("qollect.db");
@@ -383,6 +393,11 @@ pub fn run() {
                 let mut repo_result = None;
                 let mut last_db_err = String::new();
                 for attempt in 1..=6usize {
+                    if attempt > 1 {
+                        if let Err(err) = core::db_obfuscate::deobfuscate_db(&db_path) {
+                            eprintln!("[Startup] DB deobfuscate retry warning (attempt {}): {}", attempt, err);
+                        }
+                    }
                     match ClipboardRepository::new(db_path.clone()).await {
                         Ok(repo) => {
                             repo_result = Some(repo);
@@ -453,23 +468,29 @@ pub fn run() {
                     crash_log::record_lifecycle_event("STARTUP_CONFIG_WARN", &format!("ocr_config: {}", e));
                     None
                 });
-                let mcp_config_opt = mcp_config_res.unwrap_or_else(|e| {
-                    eprintln!("[Startup] load_mcp_config failed, using default: {}", e);
-                    crash_log::record_lifecycle_event("STARTUP_CONFIG_WARN", &format!("mcp_config: {}", e));
-                    None
-                });
-                let general_config_opt = general_config_res.unwrap_or_else(|e| {
-                    eprintln!("[Startup] load_general_config failed, using default: {}", e);
-                    crash_log::record_lifecycle_event("STARTUP_CONFIG_WARN", &format!("general_config: {}", e));
-                    None
-                });
+                let (mcp_config_opt, mcp_config_load_failed) = match mcp_config_res {
+                    Ok(opt) => (opt, false),
+                    Err(e) => {
+                        eprintln!("[Startup] load_mcp_config failed, using default without overwriting DB: {}", e);
+                        crash_log::record_lifecycle_event("STARTUP_CONFIG_WARN", &format!("mcp_config: {}", e));
+                        (None, true)
+                    }
+                };
+                let (general_config_opt, general_config_load_failed) = match general_config_res {
+                    Ok(opt) => (opt, false),
+                    Err(e) => {
+                        eprintln!("[Startup] load_general_config failed, failing closed without overwriting DB: {}", e);
+                        crash_log::record_lifecycle_event("STARTUP_CONFIG_WARN", &format!("general_config: {}", e));
+                        (None, true)
+                    }
+                };
                 let email_config_opt = email_config_res.unwrap_or_else(|e| {
                     eprintln!("[Startup] load_email_relay_config failed, using default: {}", e);
                     crash_log::record_lifecycle_event("STARTUP_CONFIG_WARN", &format!("email_config: {}", e));
                     None
                 });
                 init_meter.mark("load_startup_configs");
-                let is_first_run_general_config = general_config_opt.is_none();
+                let is_first_run_general_config = !general_config_load_failed && general_config_opt.is_none();
                 let general_config = general_config_opt.unwrap_or_default();
                 if is_first_run_general_config {
                     if let Err(error) = config_repo.save_general_config(&general_config).await {
@@ -503,17 +524,20 @@ pub fn run() {
                     config_repo: config_repo.clone(),
                 };
 
+                // Fail closed if general_config failed to load so a transient DB/decode error
+                // can never bypass an existing lock password.
                 let app_lock_state = Arc::new(core::app_lock::AppLockState::new(
-                    general_config.lock_password_hash.is_some(),
+                    general_config_load_failed || general_config.lock_password_hash.is_some(),
                 ));
                 platform::clipboard_trait::set_ignore_sensitive_clipboard(
                     general_config.ignore_sensitive_clipboard_enabled,
                 );
 
                 // MCP config.
+                let is_first_run_mcp_config = !mcp_config_load_failed && mcp_config_opt.is_none();
                 let mut mcp_config = mcp_config_opt.unwrap_or_default();
                 let generated_mcp_token = mcp_config.ensure_auth_token();
-                if generated_mcp_token {
+                if !mcp_config_load_failed && (is_first_run_mcp_config || generated_mcp_token) {
                     if let Err(error) = config_repo.save_mcp_config(&mcp_config).await {
                         eprintln!(
                             "[MCP] failed to persist auto-generated auth token: {}",
@@ -536,18 +560,19 @@ pub fn run() {
                     ai_config_arc,
                     ocr_service_arc,
                     app.app_handle().clone(),
+                    app_lock_state.clone(),
                 ));
 
                 let drag_out_backend = platform::drag_out::create_drag_out_backend();
                 init_meter.mark("create_drag_out_backend");
 
                 // Start MCP server if enabled.
-                let mcp_state = if mcp_config.enabled {
+                let mcp_server_slot = if mcp_config.enabled {
                     let mcp_server = Arc::new(mcp::McpServer::new(
                         mcp_config_arc.clone(),
                         manager.clone(),
                         app_lock_state.clone(),
-                        app_dir_for_mcp,
+                        app_dir_for_mcp.clone(),
                     ));
 
                     let server_clone = mcp_server.clone();
@@ -559,17 +584,18 @@ pub fn run() {
                     });
 
                     println!("[MCP] server started");
-                    McpState {
-                        config: mcp_config_arc.clone(),
-                        config_repo: config_repo.clone(),
-                        server: Some(mcp_server),
-                    }
+                    Arc::new(TokioMutex::new(Some(mcp_server)))
                 } else {
-                    McpState {
-                        config: mcp_config_arc.clone(),
-                        config_repo: config_repo.clone(),
-                        server: None,
-                    }
+                    Arc::new(TokioMutex::new(None))
+                };
+                let mcp_state = McpState {
+                    config: mcp_config_arc.clone(),
+                    config_repo: config_repo.clone(),
+                    server: mcp_server_slot,
+                    lifecycle_lock: Arc::new(TokioMutex::new(())),
+                    clipboard_manager: manager.clone(),
+                    lock_state: app_lock_state.clone(),
+                    app_dir: app_dir_for_mcp,
                 };
                 init_meter.mark("prepare_mcp_state");
 
@@ -599,7 +625,7 @@ pub fn run() {
                 }
 
                 app.manage(manager.clone());
-                app.manage(app_lock_state);
+                app.manage(app_lock_state.clone());
                 let input_capture_state = Arc::new(InputCaptureState::new(
                     general_config.input_capture_enabled,
                 ));
@@ -614,6 +640,8 @@ pub fn run() {
                     general_config.copy_on_select_double_click_enabled,
                     general_config.copy_on_select_smart_replace_enabled,
                     general_config.copy_on_select_key_fallback_enabled,
+                    manager.paused.clone(),
+                    app_lock_state.clone(),
                 ));
                 app.manage(copy_on_select_state.clone());
                 app.manage(drag_out_backend);
@@ -714,15 +742,23 @@ pub fn run() {
                         "shortcut",
                         &format!("global shortcut plugin init failed: {}", error),
                     );
-                } else if let Err(error) =
-                    apply_shortcut_config(&app_handle, &shortcut_binding_state, &startup_general_config)
-                {
-                    eprintln!("[Shortcut] Failed to apply startup shortcut config: {}", error);
-                    crash_log::log_runtime(
-                        "WARN",
-                        "shortcut",
-                        &format!("failed to apply startup shortcut config: {}", error),
-                    );
+                } else {
+                    shortcut_binding_state.mark_plugin_ready();
+                    if let Err(error) = apply_shortcut_config(
+                        &app_handle,
+                        &shortcut_binding_state,
+                        &startup_general_config,
+                    ) {
+                        eprintln!(
+                            "[Shortcut] Failed to apply startup shortcut config: {}",
+                            error
+                        );
+                        crash_log::log_runtime(
+                            "WARN",
+                            "shortcut",
+                            &format!("failed to apply startup shortcut config: {}", error),
+                        );
+                    }
                 }
                 setup_meter.mark("register_global_shortcuts");
             }
@@ -800,12 +836,6 @@ pub fn run() {
             get_recent_items,
             get_recent_items_light,
             get_more_items,
-            get_workbenches,
-            create_workbench,
-            rename_workbench,
-            delete_workbench,
-            get_workbench_pinned_items,
-            reorder_workbench_pinned_items,
             get_collection_favorite_items,
             reorder_collection_favorite_items,
             get_item_by_id,
@@ -814,23 +844,17 @@ pub fn run() {
             update_item,
             update_item_code_language,
             delete_item,
-            toggle_pin_item,
-            pin_item,
             get_ai_config,
             update_ai_config,
             generate_ai_tags,
-            translate_clipboard_item,
             test_ai_connection,
             get_ai_models,
             get_default_ai_model,
             fetch_remote_models,
-            init_ocr_service,
             get_ocr_config,
             update_ocr_config,
-            recognize_image,
             recognize_and_update,
-            check_ocr_available,
-            get_ocr_providers,
+            test_ocr_config,
             add_clipboard_item_manual,
             add_image_file,
             start_native_file_drag,
@@ -844,19 +868,15 @@ pub fn run() {
             search_items,
             search_item_ids,
             get_user_tags,
-            get_items_by_date_range,
-            get_history_group_counts,
-            generate_timeline_summary,
             run_prompt_assistant_task,
             run_custom_ai_action,
             get_mcp_config,
-            get_mcp_port,
             update_mcp_config,
-            test_mcp_connection,
-            shutdown_mcp_server,
             get_mcp_current_port,
             get_general_config,
             update_general_config,
+            prepare_for_relaunch,
+            was_launched_minimized,
             probe_focused_text,
             crate::chat_context_capture::probe_and_send_chat_context,
             get_collector_config,
@@ -865,13 +885,12 @@ pub fn run() {
             get_collector_upload_status,
             sync_collector_items,
             get_startup_metrics,
-            get_runtime_diagnostics,
             get_health_report,
-            open_devtools,
             toggle_devtools,
             open_external_url,
             send_http_request,
             has_lock_password,
+            get_lock_status,
             lock_app,
             verify_lock_password,
             set_lock_password,
@@ -901,7 +920,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             match event {
-                tauri::RunEvent::ExitRequested { api, .. } => {
+                tauri::RunEvent::ExitRequested { code, api, .. } => {
                     if cfg!(debug_assertions) {
                         println!("[Shutdown] Exit requested in debug mode, allowing app exit");
                         return;
@@ -911,17 +930,25 @@ pub fn run() {
                         .try_state::<AppExitState>()
                         .map(|state| state.is_user_requested_exit())
                         .unwrap_or(false);
-                    if !user_requested_exit {
+                    // Only suppress implicit background exit when all windows have been closed
+                    // (`webview_windows().is_empty()`). When the main window still exists (hidden
+                    // or visible), an ExitRequested with code == None comes from explicit OS/user
+                    // termination (macOS Cmd+Q, Dock Quit, OS logout) and must not be blocked.
+                    let no_windows_remaining = app.webview_windows().is_empty();
+                    if code.is_none() && !user_requested_exit && no_windows_remaining {
                         api.prevent_exit();
                         println!("[Shutdown] Exit requested without explicit quit, keeping app alive");
                         crash_log::record_lifecycle_event(
                             "EXIT_REQUESTED_PREVENTED",
-                            "RunEvent::ExitRequested arrived without explicit user quit; kept alive",
+                            "RunEvent::ExitRequested arrived with no windows remaining; kept alive",
                         );
                     } else {
                         crash_log::record_lifecycle_event(
                             "EXIT_REQUESTED_ALLOWED",
-                            "User explicitly requested quit",
+                            &format!(
+                                "Exit allowed (code={:?}, user_requested={}, windows_empty={})",
+                                code, user_requested_exit, no_windows_remaining
+                            ),
                         );
                     }
                 }

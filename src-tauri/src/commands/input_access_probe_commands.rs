@@ -206,8 +206,12 @@ async fn flush_pending_capture(
 
     match result {
         Ok(item_id) => {
-            store_breaker.record_success();
-            pending.saved_item_id = Some(item_id);
+            if !item_id.is_empty() {
+                store_breaker.record_success();
+                pending.saved_item_id = Some(item_id);
+            } else {
+                store_breaker.cancel_probe();
+            }
             pending.dirty = false;
         }
         Err(error) => {
@@ -233,7 +237,11 @@ pub fn start_input_capture_monitor(
         loop {
             tokio::time::sleep(CAPTURE_POLL_INTERVAL).await;
 
-            if !state.is_enabled() {
+            if manager.is_shutting_down() {
+                break;
+            }
+
+            if !state.is_enabled() || manager.is_capture_suppressed() {
                 pending = None;
                 uia_breaker.reset();
                 store_breaker.reset();
@@ -270,7 +278,9 @@ pub fn start_input_capture_monitor(
             let metadata = match manager.get_active_window_info() {
                 Ok(metadata) if !metadata.is_self => metadata,
                 _ => {
-                    pending = None;
+                    if let Some(mut previous) = pending.take() {
+                        flush_pending_capture(&manager, &mut previous, &store_breaker).await;
+                    }
                     continue;
                 }
             };

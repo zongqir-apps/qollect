@@ -11,6 +11,8 @@ pub struct CopyOnSelectState {
     double_click_enabled: AtomicBool,
     smart_replace_enabled: AtomicBool,
     key_fallback_enabled: AtomicBool,
+    paused: Arc<AtomicBool>,
+    app_lock: Arc<crate::core::app_lock::AppLockState>,
 }
 
 impl CopyOnSelectState {
@@ -19,13 +21,22 @@ impl CopyOnSelectState {
         double_click_enabled: bool,
         smart_replace_enabled: bool,
         key_fallback_enabled: bool,
+        paused: Arc<AtomicBool>,
+        app_lock: Arc<crate::core::app_lock::AppLockState>,
     ) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
             double_click_enabled: AtomicBool::new(double_click_enabled),
             smart_replace_enabled: AtomicBool::new(smart_replace_enabled),
             key_fallback_enabled: AtomicBool::new(key_fallback_enabled),
+            paused,
+            app_lock,
         }
+    }
+
+    /// True only when Copy-on-Select is enabled AND recording is neither paused nor locked.
+    pub fn is_active(&self) -> bool {
+        self.is_enabled() && !self.paused.load(Ordering::Relaxed) && !self.app_lock.is_locked()
     }
 
     pub fn update(
@@ -85,8 +96,8 @@ mod windows_impl {
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-        SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+        OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Threading::{
@@ -100,16 +111,17 @@ mod windows_impl {
         VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetClassNameW, GetClientRect, GetCursorInfo,
-        GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowRect,
-        GetWindowThreadProcessId, LoadCursorW, PeekMessageW, PostThreadMessageW,
-        SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, CURSORINFO,
-        GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
-        HHOOK, IDC_APPSTARTING, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-        IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-        SMTO_ABORTIFHUNG, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_REMOTESESSION, WH_KEYBOARD_LL,
-        WH_MOUSE_LL, WM_COPY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetClientRect,
+        GetCursorInfo, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
+        GetWindowRect, GetWindowThreadProcessId, LoadCursorW, PeekMessageW, PostThreadMessageW,
+        SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WindowFromPoint, CURSORINFO, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE,
+        GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, HHOOK, IDC_APPSTARTING, IDC_IBEAM, IDC_NO,
+        IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+        KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXDOUBLECLK,
+        SM_CYDOUBLECLK, SM_REMOTESESSION, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_COPY, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_QUIT,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     /// Unique marker tag placed in KEYBDINPUT.dwExtraInfo so our own hooks can
@@ -207,6 +219,17 @@ mod windows_impl {
         "ctyundesk.exe",
         "ctyunclient.exe",
         "qaxvdi.exe",
+        // Password managers & secret vaults (never auto-copy or bypass sensitive-format flags)
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        "lastpass.exe",
+        "dashlane.exe",
+        "enpass.exe",
+        "roboform.exe",
+        "nordpass.exe",
+        "protonpass.exe",
     ];
 
     /// Chromium / Electron / modern apps that lazily initialize their UIA accessibility tree
@@ -242,6 +265,10 @@ mod windows_impl {
     /// Any pending copy task compares its captured generation against this counter and aborts
     /// immediately if the user started typing, released a modifier, or clicked again.
     static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    /// Monotonic counter bumped only on non-modifier keydowns (actual typing), so pressing
+    /// Ctrl right after selecting text (to hit Ctrl+V) does not disarm Smart Replace.
+    static TYPING_GENERATION: AtomicU64 = AtomicU64::new(0);
 
     /// Global lock serializing ALL synthetic keyboard injection in Qollect (`Ctrl+C` and `Ctrl+V`)
     /// so two chords can never interleave and drop `VK_LCONTROL` mid-sequence.
@@ -716,6 +743,12 @@ mod windows_impl {
                 }
             }
 
+            // Mark restore sequence BEFORE CloseClipboard() so WM_CLIPBOARDUPDATE fired on close
+            // cannot race ahead of SMART_REPLACE_SKIP_SEQUENCE and recapture the restored text.
+            if success {
+                let seq = GetClipboardSequenceNumber();
+                crate::platform::windows::windows::mark_smart_replace_restore_sequence(seq);
+            }
             let _ = CloseClipboard();
             success
         }
@@ -1038,6 +1071,16 @@ mod windows_impl {
             .map(|e| collect_ancestor_chain(&automation, e, MAX_UIA_ANCESTOR_DEPTH))
             .unwrap_or_default();
 
+        for elem in hit_up_chain
+            .iter()
+            .chain(focused_chain.iter())
+            .chain(hit_down_chain.iter())
+        {
+            if elem.is_password().unwrap_or(false) {
+                return UiaProbeOutcome::AbortHard;
+            }
+        }
+
         let mut checked: Vec<&UIElement> = Vec::with_capacity(
             hit_up_chain.len() + focused_chain.len() + hit_down_chain.len(),
         );
@@ -1318,6 +1361,9 @@ mod windows_impl {
                 if INPUT_GENERATION.load(Ordering::SeqCst) != req.expected_gen {
                     return CopyOutcome::Aborted;
                 }
+                if crate::core::content_policy::is_sensitive_credential_candidate(&selected) {
+                    return CopyOutcome::Aborted;
+                }
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     if cb.set_text(selected.clone()).is_ok() {
                         return CopyOutcome::CopiedDirectly(selected);
@@ -1428,19 +1474,64 @@ mod windows_impl {
             return;
         }
 
-        // Capture previous clipboard text only after settle & exclusion gates pass,
-        // avoiding unnecessary OpenClipboard contention on cancelled/excluded clicks.
-        // Cap preserved smart-replace text at 64 KiB so huge payloads are never retained in memory.
+        let is_still_active = COPY_ON_SELECT_STATE
+            .try_lock()
+            .and_then(|g| g.clone())
+            .map(|s| s.is_active())
+            .unwrap_or(false);
+        if !is_still_active {
+            return;
+        }
+
+        // Capture previous clipboard text only after settle & exclusion gates pass.
+        // In Smart Replace mode, inspect clipboard formats first so we NEVER clobber a user's
+        // copied image, file list (CF_HDROP), or >64 KiB text that we cannot restore.
         const MAX_SMART_REPLACE_PRESERVED_BYTES: usize = 64 * 1024;
         let preserved_text = if req.is_smart_replace {
-            arboard::Clipboard::new()
+            const CF_BITMAP_FMT: u32 = 2;
+            const CF_DIB_FMT: u32 = 8;
+            const CF_HDROP_FMT: u32 = 15;
+            const CF_UNICODETEXT_FMT: u32 = 13;
+            let has_non_text_only = unsafe {
+                (IsClipboardFormatAvailable(CF_HDROP_FMT).is_ok()
+                    || IsClipboardFormatAvailable(CF_DIB_FMT).is_ok()
+                    || IsClipboardFormatAvailable(CF_BITMAP_FMT).is_ok())
+                    && IsClipboardFormatAvailable(CF_UNICODETEXT_FMT).is_err()
+            };
+            if has_non_text_only {
+                return;
+            }
+            let current_text = arboard::Clipboard::new()
                 .ok()
-                .and_then(|mut cb| cb.get_text().ok())
-                .filter(|t| t.len() <= MAX_SMART_REPLACE_PRESERVED_BYTES)
+                .and_then(|mut cb| cb.get_text().ok());
+            if let Some(ref text) = current_text {
+                if text.len() > MAX_SMART_REPLACE_PRESERVED_BYTES {
+                    return;
+                }
+            }
+            current_text.filter(|t| !t.trim().is_empty())
         } else {
             None
         };
 
+        // Arm Smart Replace BEFORE overwriting the clipboard so a rapid Ctrl+V during the
+        // 60ms WM_COPY/Ctrl+C settle window still restores the previous clipboard text.
+        let armed_early = if req.is_smart_replace {
+            if let Some(ref old_text) = preserved_text {
+                let mut r_tracker = REPLACE_TRACKER.lock();
+                r_tracker.armed = true;
+                r_tracker.target_hwnd = req.target_hwnd;
+                r_tracker.preserved_text = Some(old_text.clone());
+                r_tracker.trigger_time = Instant::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let typing_gen_before_copy = TYPING_GENERATION.load(Ordering::SeqCst);
         let outcome = execute_copy(&req);
         if !req.is_smart_replace {
             return;
@@ -1449,12 +1540,22 @@ mod windows_impl {
         let Some(old_text) = preserved_text else {
             return;
         };
-        if old_text.trim().is_empty() {
-            return;
-        }
+
+        let disarm_smart_replace = || {
+            let mut r_tracker = REPLACE_TRACKER.lock();
+            if r_tracker.armed && r_tracker.target_hwnd == req.target_hwnd {
+                r_tracker.armed = false;
+                r_tracker.preserved_text = None;
+            }
+        };
 
         let new_text = match outcome {
-            CopyOutcome::Aborted => return,
+            CopyOutcome::Aborted => {
+                if armed_early {
+                    disarm_smart_replace();
+                }
+                return;
+            }
             CopyOutcome::CopiedDirectly(text) => Some(text),
             CopyOutcome::TriggeredViaMessageOrKey => {
                 // Wait briefly for host app to populate clipboard with selected text.
@@ -1465,19 +1566,26 @@ mod windows_impl {
             }
         };
 
-        // Arm smart-replace only if new selection actually changed clipboard content
-        // and user did not already start typing during the copy.
-        if INPUT_GENERATION.load(Ordering::SeqCst) != req.expected_gen {
+        // If user started typing non-modifier keys or nothing new was copied, disarm.
+        if TYPING_GENERATION.load(Ordering::SeqCst) != typing_gen_before_copy {
+            if armed_early {
+                disarm_smart_replace();
+            }
             return;
         }
-        if let Some(new_t) = new_text {
-            if new_t != old_text && !new_t.trim().is_empty() {
-                let mut r_tracker = REPLACE_TRACKER.lock();
+        let valid_new = new_text
+            .as_deref()
+            .is_some_and(|new_t| new_t != old_text && !new_t.trim().is_empty());
+        if valid_new {
+            let mut r_tracker = REPLACE_TRACKER.lock();
+            if r_tracker.armed || !armed_early {
                 r_tracker.armed = true;
                 r_tracker.target_hwnd = req.target_hwnd;
                 r_tracker.preserved_text = Some(old_text);
                 r_tracker.trigger_time = Instant::now();
             }
+        } else if armed_early {
+            disarm_smart_replace();
         }
     }
 
@@ -1491,7 +1599,7 @@ mod windows_impl {
                 .try_lock()
                 .and_then(|guard| guard.clone());
             if let Some(state) = state_opt {
-                if state.is_enabled() {
+                if state.is_active() {
                     let msg = w_param.0 as u32;
                     let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
                     let pt = (info.pt.x, info.pt.y);
@@ -1519,7 +1627,19 @@ mod windows_impl {
                             WM_LBUTTONDOWN => {
                                 let now = Instant::now();
                                 let new_gen = INPUT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-                                let fg = GetForegroundWindow();
+                                // Resolve the window actually under the cursor so drag-selecting in
+                                // an unfocused side-by-side window matches WM_LBUTTONUP's foreground window.
+                                let pt_hwnd = WindowFromPoint(POINT { x: pt.0, y: pt.1 });
+                                let root_hwnd = if !pt_hwnd.is_invalid() {
+                                    GetAncestor(pt_hwnd, GA_ROOT)
+                                } else {
+                                    HWND::default()
+                                };
+                                let fg = if !root_hwnd.is_invalid() {
+                                    root_hwnd
+                                } else {
+                                    GetForegroundWindow()
+                                };
                                 let win_rect = if !fg.is_invalid() {
                                     get_window_rect(fg)
                                 } else {
@@ -1711,7 +1831,7 @@ mod windows_impl {
                 .try_lock()
                 .and_then(|guard| guard.clone());
             if let Some(state) = state_opt {
-                if state.is_enabled() {
+                if state.is_active() {
                     let msg = w_param.0 as u32;
                     let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                     let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -1729,6 +1849,24 @@ mod windows_impl {
 
                             if let Some(mut typing) = TYPING_TRACKER.try_lock() {
                                 typing.last_keyboard_activity = Instant::now();
+                            }
+
+                            if is_key_down {
+                                let vk = kbd.vkCode;
+                                let is_modifier = vk == VK_CONTROL.0 as u32
+                                    || vk == VK_LCONTROL.0 as u32
+                                    || vk == VK_RCONTROL.0 as u32
+                                    || vk == VK_MENU.0 as u32
+                                    || vk == VK_LMENU.0 as u32
+                                    || vk == VK_RMENU.0 as u32
+                                    || vk == VK_SHIFT.0 as u32
+                                    || vk == VK_LSHIFT.0 as u32
+                                    || vk == VK_RSHIFT.0 as u32
+                                    || vk == VK_LWIN.0 as u32
+                                    || vk == VK_RWIN.0 as u32;
+                                if !is_modifier {
+                                    TYPING_GENERATION.fetch_add(1, Ordering::SeqCst);
+                                }
                             }
 
                             if is_key_down && state.is_smart_replace_enabled() {

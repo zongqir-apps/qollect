@@ -16,18 +16,23 @@ use crate::window_lifecycle::{
 pub struct TrayLanguage(pub Mutex<String>);
 
 /// Detect the OS UI language and map it to our supported language codes.
-fn get_system_language() -> String {
-    if let Some(lang) = detect_os_language() {
-        return lang;
-    }
-    // Fallback: LANG / LANGUAGE env vars (Linux, some CI environments)
-    if let Ok(val) = std::env::var("LANG").or_else(|_| std::env::var("LANGUAGE")) {
-        let lower = val.to_lowercase();
-        if lower.starts_with("zh") {
-            return "zh-CN".to_string();
-        }
-    }
-    "en-US".to_string()
+pub(crate) fn get_system_language() -> String {
+    static CACHED_SYSTEM_LANG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED_SYSTEM_LANG
+        .get_or_init(|| {
+            if let Some(lang) = detect_os_language() {
+                return lang;
+            }
+            // Fallback: LANG / LANGUAGE env vars (Linux, some CI environments)
+            if let Ok(val) = std::env::var("LANG").or_else(|_| std::env::var("LANGUAGE")) {
+                let lower = val.to_lowercase();
+                if lower.starts_with("zh") {
+                    return "zh-CN".to_string();
+                }
+            }
+            "en-US".to_string()
+        })
+        .clone()
 }
 
 #[cfg(target_os = "windows")]
@@ -101,6 +106,13 @@ fn t<'a>(key: &'a str, lang: &str) -> &'a str {
                 "Resume Recording"
             }
         }
+        "lock" => {
+            if is_zh {
+                "立即锁定"
+            } else {
+                "Lock App"
+            }
+        }
         "quit" => {
             if is_zh {
                 "退出"
@@ -170,6 +182,7 @@ fn build_tray_menu(
         t("pause", lang)
     };
     let pause = MenuItemBuilder::with_id("pause", pause_text).build(app)?;
+    let lock = MenuItemBuilder::with_id("lock", t("lock", lang)).build(app)?;
     let quit = MenuItemBuilder::with_id("quit", t("quit", lang)).build(app)?;
 
     let builder = MenuBuilder::new(app)
@@ -181,6 +194,7 @@ fn build_tray_menu(
 
     builder
         .item(&pause)
+        .item(&lock)
         .separator()
         .item(&quit)
         .build()
@@ -283,6 +297,30 @@ pub fn setup_tray(
                         }
                     }
                 }
+                "lock" => {
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let has_password = match app_handle.try_state::<crate::commands::ai_commands::AIState>() {
+                            Some(ai_state) => ai_state
+                                .config_repo
+                                .load_general_config()
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|cfg| cfg.lock_password_hash.is_some())
+                                .unwrap_or(false),
+                            None => false,
+                        };
+                        if has_password {
+                            if let Some(lock_state) =
+                                app_handle.try_state::<Arc<crate::core::app_lock::AppLockState>>()
+                            {
+                                lock_state.lock();
+                            }
+                            let _ = app_handle.emit("app-locked", ());
+                        }
+                    });
+                }
                 "quit" => {
                     if let Some(exit_state) = app.try_state::<AppExitState>() {
                         exit_state.mark_user_requested_exit();
@@ -361,24 +399,79 @@ fn toggle_main_window(app: &tauri::AppHandle) {
     });
 }
 
-pub fn perform_shutdown(app: &tauri::AppHandle) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShutdownPhase {
+    Idle,
+    InProgress,
+    Complete,
+}
+
+static SHUTDOWN_BARRIER: std::sync::LazyLock<(parking_lot::Mutex<ShutdownPhase>, parking_lot::Condvar)> =
+    std::sync::LazyLock::new(|| (parking_lot::Mutex::new(ShutdownPhase::Idle), parking_lot::Condvar::new()));
+
+pub async fn perform_shutdown_async(app: &tauri::AppHandle) {
+    let should_run = {
+        let (lock, _) = &*SHUTDOWN_BARRIER;
+        let mut phase = lock.lock();
+        if *phase == ShutdownPhase::Idle {
+            *phase = ShutdownPhase::InProgress;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_run {
+        // Wait off the async worker until the in-flight shutdown finishes WAL checkpoint + DB obfuscation.
+        let _ = tokio::task::spawn_blocking(|| {
+            let (lock, cvar) = &*SHUTDOWN_BARRIER;
+            let mut phase = lock.lock();
+            while *phase != ShutdownPhase::Complete {
+                cvar.wait(&mut phase);
+            }
+        })
+        .await;
+        return;
+    }
+
+    struct ShutdownCompleteGuard;
+    impl Drop for ShutdownCompleteGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*SHUTDOWN_BARRIER;
+            let mut phase = lock.lock();
+            *phase = ShutdownPhase::Complete;
+            cvar.notify_all();
+        }
+    }
+    let _complete_guard = ShutdownCompleteGuard;
+
     crate::crash_log::record_lifecycle_event("SHUTDOWN_START", "perform_shutdown entered");
     crate::copy_on_select::stop_copy_on_select_monitor();
     crate::window_lifecycle::stop_external_window_tracker();
     #[cfg(target_os = "windows")]
     crate::platform::windows::windows::stop_windows_clipboard_listener();
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::stop_macos_clipboard_listener();
+    #[cfg(target_os = "linux")]
+    crate::platform::linux::stop_linux_clipboard_listener();
 
     println!("[Shutdown] Cleaning up tray icon");
-    if let Some(_tray) = app.tray_by_id("main") {
-        let _ = app.remove_tray_by_id("main");
-    }
+    // Dispatch tray removal asynchronously onto the main thread so calling `perform_shutdown_async`
+    // from a Tokio worker while the main thread waits on SHUTDOWN_BARRIER can never ABBA deadlock.
+    let app_for_tray = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_for_tray.tray_by_id("main").is_some() {
+            let _ = app_for_tray.remove_tray_by_id("main");
+        }
+    });
 
     if let Some(mcp_state) = app.try_state::<crate::commands::mcp_commands::McpState>() {
-        if let Some(server) = &mcp_state.server {
-            let server_clone = Arc::clone(server);
-            tauri::async_runtime::block_on(async move {
-                server_clone.shutdown().await;
-            });
+        let _lifecycle = mcp_state.lifecycle_lock.lock().await;
+        let server = {
+            let mut guard = mcp_state.server.lock().await;
+            guard.take()
+        };
+        if let Some(server) = server {
+            server.shutdown().await;
         }
     }
 
@@ -386,20 +479,61 @@ pub fn perform_shutdown(app: &tauri::AppHandle) {
     // so we never corrupt or race with open SQLite file handles during shutdown.
     if let Some(manager) = app.try_state::<Arc<ClipboardManager>>() {
         let manager_clone = Arc::clone(&manager);
-        tauri::async_runtime::block_on(async move {
-            manager_clone.prepare_shutdown().await;
-        });
+        manager_clone.prepare_shutdown().await;
     }
 
     if let Ok(app_dir) = app.path().app_data_dir() {
         let db_path = app_dir.join("qollect.db");
-        if let Err(err) = crate::core::db_obfuscate::obfuscate_db(&db_path) {
-            eprintln!("[Shutdown] DB obfuscation skipped: {}", err);
-            crate::crash_log::record_lifecycle_event("SHUTDOWN_DB_WARN", &err);
+        match tokio::task::spawn_blocking(move || crate::core::db_obfuscate::obfuscate_db(&db_path))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("[Shutdown] DB obfuscation skipped: {}", err);
+                crate::crash_log::record_lifecycle_event("SHUTDOWN_DB_WARN", &err);
+            }
+            Err(join_err) => {
+                let msg = format!("DB obfuscation task join error: {}", join_err);
+                eprintln!("[Shutdown] {}", msg);
+                crate::crash_log::record_lifecycle_event("SHUTDOWN_DB_WARN", &msg);
+            }
         }
     } else {
         eprintln!("[Shutdown] Failed to resolve app data dir during shutdown");
     }
 
     crate::crash_log::record_lifecycle_event("SHUTDOWN_COMPLETE", "perform_shutdown finished cleanly");
+}
+
+pub fn perform_shutdown(app: &tauri::AppHandle) {
+    // Called synchronously on the main thread during RunEvent::Exit; remove the tray icon
+    // immediately before waiting on SHUTDOWN_BARRIER or block_on so Windows never leaves a ghost icon.
+    if app.tray_by_id("main").is_some() {
+        let _ = app.remove_tray_by_id("main");
+    }
+
+    let already_started = {
+        let (lock, _) = &*SHUTDOWN_BARRIER;
+        *lock.lock() != ShutdownPhase::Idle
+    };
+    if already_started {
+        // Wait with a bounded deadline so the main UI thread can never hang indefinitely on exit.
+        let (lock, cvar) = &*SHUTDOWN_BARRIER;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut phase = lock.lock();
+        while *phase != ShutdownPhase::Complete {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                eprintln!("[Shutdown] Timed out waiting for in-flight shutdown after 5s");
+                break;
+            }
+            let wait_res = cvar.wait_for(&mut phase, deadline.saturating_duration_since(now));
+            if wait_res.timed_out() && *phase != ShutdownPhase::Complete {
+                eprintln!("[Shutdown] Timed out waiting for in-flight shutdown");
+                break;
+            }
+        }
+        return;
+    }
+    tauri::async_runtime::block_on(perform_shutdown_async(app));
 }

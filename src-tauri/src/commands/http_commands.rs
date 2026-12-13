@@ -36,7 +36,7 @@ fn is_cloud_metadata_target(parsed: &url::Url) -> bool {
     match parsed.host() {
         Some(Host::Ipv4(v4)) => v4.is_link_local(),
         Some(Host::Ipv6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return v4.is_link_local();
             }
             // AWS IPv6 IMDS (fd00:ec2::254) and IPv6 link-local (fe80::/10)
@@ -62,7 +62,7 @@ fn is_loopback_host(parsed: &url::Url) -> bool {
             if v6.is_loopback() || v6.is_unspecified() {
                 return true;
             }
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return v4.is_loopback() || v4.is_unspecified();
             }
             false
@@ -79,7 +79,7 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return v4.is_link_local();
             }
             let segs = v6.segments();
@@ -95,7 +95,7 @@ fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
             if v6.is_loopback() || v6.is_unspecified() {
                 return true;
             }
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return v4.is_loopback() || v4.is_unspecified();
             }
             false
@@ -152,7 +152,8 @@ async fn send_http_request_with_policy(
         return Err("URL cannot be empty".to_string());
     }
 
-    if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+    let lower_url = raw_url.to_ascii_lowercase();
+    if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
         return Err("URL must start with http:// or https://".to_string());
     }
 
@@ -186,20 +187,24 @@ async fn send_http_request_with_policy(
             if trimmed_k.is_empty() {
                 continue;
             }
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_str(trimmed_k),
-                HeaderValue::from_str(&v),
-            ) {
-                current_headers.insert(name, val);
-            }
+            let name = HeaderName::from_str(trimmed_k)
+                .map_err(|e| format!("Invalid HTTP header name '{}': {}", trimmed_k, e))?;
+            let val = HeaderValue::from_str(&v)
+                .map_err(|e| format!("Invalid HTTP header value for '{}': {}", trimmed_k, e))?;
+            current_headers.append(name, val);
         }
     }
     let mut current_body = request.body.filter(|b| !b.is_empty());
 
     let start_time = Instant::now();
+    let deadline = start_time + timeout;
     let mut response = {
         let mut hop_resp = None;
         for hop in 0..=MAX_REDIRECTS {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| "Request timed out".to_string())?;
             validate_http_request_target(&current_url, &blocked_loopback_ports)?;
             let host_str = current_url
                 .host_str()
@@ -209,16 +214,20 @@ async fn send_http_request_with_policy(
                 .port_or_known_default()
                 .ok_or_else(|| "URL must include a valid port".to_string())?;
 
-            // Resolve DNS up-front and validate EVERY returned IP against link-local/metadata
-            // and MCP loopback port bans, then pin the validated addrs into reqwest so DNS
-            // rebinding or wildcard DNS (e.g. *.nip.io) cannot bypass SSRF checks.
+            // Resolve DNS up-front with bounded timeout and validate EVERY returned IP against
+            // link-local/metadata and MCP loopback port bans, then pin the validated addrs into
+            // reqwest with `.no_proxy()` so env proxies or DNS rebinding cannot bypass SSRF checks.
             let resolved_addrs: Vec<SocketAddr> = match current_url.host() {
                 Some(Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
                 Some(Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
-                Some(Host::Domain(domain)) => tokio::net::lookup_host((domain, port))
-                    .await
-                    .map_err(|e| format!("DNS resolution failed for {}: {}", domain, e))?
-                    .collect(),
+                Some(Host::Domain(domain)) => tokio::time::timeout(
+                    remaining,
+                    tokio::net::lookup_host((domain, port)),
+                )
+                .await
+                .map_err(|_| format!("DNS resolution timed out for {}", domain))?
+                .map_err(|e| format!("DNS resolution failed for {}: {}", domain, e))?
+                .collect(),
                 None => return Err("URL must include a host".to_string()),
             };
             if resolved_addrs.is_empty() {
@@ -228,9 +237,15 @@ async fn send_http_request_with_policy(
                 validate_resolved_ip(addr.ip(), port, &blocked_loopback_ports)?;
             }
 
+            let req_remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| "Request timed out".to_string())?;
+
             let mut client_builder = reqwest::Client::builder()
-                .timeout(timeout)
-                .connect_timeout(Duration::from_secs(10))
+                .no_proxy()
+                .timeout(req_remaining)
+                .connect_timeout(Duration::from_secs(10).min(req_remaining))
                 .user_agent("Qollect/1.0")
                 .redirect(reqwest::redirect::Policy::none());
             if matches!(current_url.host(), Some(Host::Domain(_))) {
@@ -242,7 +257,7 @@ async fn send_http_request_with_policy(
 
             let mut req_builder = client
                 .request(current_method.clone(), current_url.clone())
-                .timeout(timeout)
+                .timeout(req_remaining)
                 .headers(current_headers.clone());
 
             if let Some(ref body_text) = current_body {
@@ -256,12 +271,15 @@ async fn send_http_request_with_policy(
                 .await
                 .map_err(|e| format!("Request failed: {}", e))?;
 
-            if resp.status().is_redirection() && hop < MAX_REDIRECTS {
+            if resp.status().is_redirection() {
                 if let Some(location) = resp
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                 {
+                    if hop >= MAX_REDIRECTS {
+                        return Err("Too many redirects".to_string());
+                    }
                     let next_url = current_url
                         .join(location)
                         .map_err(|e| format!("Invalid redirect URL: {}", e))?;
@@ -273,6 +291,7 @@ async fn send_http_request_with_policy(
                         current_headers.remove(reqwest::header::AUTHORIZATION);
                         current_headers.remove(reqwest::header::COOKIE);
                         current_headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+                        current_headers.remove(reqwest::header::HOST);
                     }
                     let status_u16 = resp.status().as_u16();
                     if matches!(status_u16, 301 | 302 | 303)
@@ -345,22 +364,24 @@ pub async fn send_http_request(
     request: HttpRequestOptions,
     mcp_state: State<'_, McpState>,
 ) -> Result<HttpResponsePayload, String> {
-    let mut blocked_ports = Vec::new();
+    // Always block the entire Qollect default MCP loopback port range (38470..=38475)
+    // in addition to any custom configured/live port so SSRF cannot reach local MCP.
+    let mut blocked_ports: Vec<u16> = (38470..=38475).collect();
     {
         let cfg = mcp_state.config.lock().await;
         if let Some(p) = cfg.port {
-            blocked_ports.push(p);
+            if !blocked_ports.contains(&p) {
+                blocked_ports.push(p);
+            }
         }
     }
-    if let Some(server) = &mcp_state.server {
+    let active_server = mcp_state.server.lock().await.clone();
+    if let Some(server) = active_server {
         if let Some(active_port) = server.get_current_port().await {
             if !blocked_ports.contains(&active_port) {
                 blocked_ports.push(active_port);
             }
         }
-    }
-    if blocked_ports.is_empty() {
-        blocked_ports.push(38470);
     }
 
     send_http_request_with_policy(request, blocked_ports).await

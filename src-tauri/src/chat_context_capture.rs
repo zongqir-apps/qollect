@@ -69,8 +69,13 @@ pub struct ContextSnapshotPayload<'a> {
 #[cfg(target_os = "windows")]
 mod platform_impl {
     use std::io::Cursor;
+    use windows::core::PWSTR;
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     extern "system" {
@@ -111,7 +116,59 @@ mod platform_impl {
             || app.contains("wecom")
     }
 
+    /// Atomically verify that `hwnd_val` actually belongs to a whitelisted messaging executable
+    /// right before screenshotting, preventing foreground-window TOCTOU and title-spoofing leaks.
+    pub fn is_hwnd_chat_process(hwnd_val: isize) -> bool {
+        unsafe {
+            let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+            if hwnd.is_invalid() {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return false;
+            }
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut buf = vec![0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if !ok || size == 0 {
+                return false;
+            }
+            let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+            let exe_name = std::path::Path::new(&full_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(
+                exe_name.as_str(),
+                "wechat.exe" | "weixin.exe" | "wxwork.exe" | "wecom.exe"
+            )
+        }
+    }
+
     pub fn capture_window(hwnd_val: isize) -> Option<WindowCaptureResult> {
+        capture_window_if_changed(hwnd_val, None)
+    }
+
+    pub fn capture_window_if_changed(
+        hwnd_val: isize,
+        skip_jpeg_if_hash: Option<&str>,
+    ) -> Option<WindowCaptureResult> {
+        if !is_hwnd_chat_process(hwnd_val) {
+            return None;
+        }
         unsafe {
             let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
             let mut rect = RECT::default();
@@ -206,6 +263,17 @@ mod platform_impl {
             }
             let hash = blake3::hash(&sample).to_hex().to_string();
 
+            // Skip expensive BGRA->RGB8 allocation and JPEG encoding when the window frame is unchanged.
+            if skip_jpeg_if_hash == Some(hash.as_str()) {
+                return Some(WindowCaptureResult {
+                    hash,
+                    sample,
+                    width,
+                    height,
+                    jpeg_bytes: Vec::new(),
+                });
+            }
+
             // 2) Fast convert BGRA to RGB8 for JPEG compression
             let mut rgb_buffer = Vec::with_capacity((width * height * 3) as usize);
             for chunk in buffer.chunks_exact(4) {
@@ -242,7 +310,14 @@ async fn send_context_snapshot_to_collector(
         );
     }
     let url = format!("{}/v1/context-snapshots", endpoint.trim_end_matches('/'));
-    let response = crate::http_client::client()
+    let client = crate::http_client::build_pinned_client_for_url(
+        &url,
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+        true,
+    )
+    .await?;
+    let response = client
         .post(url)
         .header("Authorization", format!("Bearer {}", token))
         .json(payload)
@@ -266,9 +341,6 @@ async fn dispatch_chat_snapshot(
     title: String,
     jpeg_data: Vec<u8>,
 ) {
-    if !upload_breaker.allow_attempt() {
-        return;
-    }
     let Ok(permit) = SNAPSHOT_DISPATCH_SEMAPHORE.clone().try_acquire_owned() else {
         println!("[ChatContextCapture] Dropping snapshot: upload concurrency cap reached");
         return;
@@ -276,6 +348,9 @@ async fn dispatch_chat_snapshot(
     let collector_cfg = manager.config_repo().load_collector_config().await.ok().flatten();
     if let Some(cfg) = collector_cfg {
         if cfg.enabled && !cfg.endpoint.is_empty() && !cfg.token.is_empty() {
+            if !upload_breaker.allow_attempt() {
+                return;
+            }
             let current_mode = state.mode();
             tauri::async_runtime::spawn(async move {
                 let _permit = permit;
@@ -320,6 +395,8 @@ async fn dispatch_chat_snapshot(
                                     upload_breaker.record_success();
                                     println!("[ChatContextCapture] Successfully uploaded local OCR snapshot for {app_name}");
                                 }
+                            } else {
+                                upload_breaker.cancel_probe();
                             }
                         }
                         Err(e) => {
@@ -375,6 +452,8 @@ pub fn start_chat_context_monitor(
                 crate::core::circuit_breaker::CircuitBreaker::new("chat_context_upload", 3, 60, 1800),
             );
             let mut last_hwnd: Option<isize> = None;
+            let mut last_app = String::new();
+            let mut last_title = String::new();
             let mut last_hash = String::new();
             let mut last_sample: Vec<u8> = Vec::new();
             let mut dirty = false;
@@ -387,9 +466,14 @@ pub fn start_chat_context_monitor(
             loop {
                 tokio::time::sleep(MONITOR_POLL_INTERVAL).await;
 
-                if !state.is_enabled() {
+                if manager.is_shutting_down() {
+                    break;
+                }
+
+                if !state.is_enabled() || manager.is_capture_suppressed() {
                     dirty = false;
                     pending_jpeg = None;
+                    last_hwnd = None;
                     capture_breaker.reset();
                     upload_breaker.reset();
                     continue;
@@ -410,26 +494,38 @@ pub fn start_chat_context_monitor(
                                     pending_jpeg = Some(fresh.jpeg_bytes);
                                     dirty = true;
                                 }
+                            } else {
+                                capture_breaker.cancel_probe();
                             }
                         }
                     }
                     if dirty {
                         if let Some(jpeg_data) = pending_jpeg.take() {
-                            let app = std::mem::take(&mut pending_app);
-                            let title = std::mem::take(&mut pending_title);
+                            let app = if pending_app.is_empty() {
+                                last_app.clone()
+                            } else {
+                                std::mem::take(&mut pending_app)
+                            };
+                            let title = if pending_title.is_empty() {
+                                last_title.clone()
+                            } else {
+                                std::mem::take(&mut pending_title)
+                            };
                             dispatch_chat_snapshot(manager.clone(), state.clone(), upload_breaker.clone(), app, title, jpeg_data).await;
                         }
                         dirty = false;
                     }
                     last_hwnd = None;
+                    last_app.clear();
+                    last_title.clear();
                     last_hash.clear();
                     last_sample.clear();
                     continue;
                 }
 
                 let hwnd_val = match platform_impl::get_foreground_hwnd() {
-                    Some(val) => val,
-                    None => continue,
+                    Some(val) if platform_impl::is_hwnd_chat_process(val) => val,
+                    _ => continue,
                 };
 
                 // Scenario 2: Switched to another chat window (different HWND Window Switch Drain)
@@ -442,18 +538,30 @@ pub fn start_chat_context_monitor(
                                     pending_jpeg = Some(fresh.jpeg_bytes);
                                     dirty = true;
                                 }
+                            } else {
+                                capture_breaker.cancel_probe();
                             }
                         }
                     }
                     if dirty {
                         if let Some(jpeg_data) = pending_jpeg.take() {
-                            let app = std::mem::take(&mut pending_app);
-                            let title = std::mem::take(&mut pending_title);
+                            let app = if pending_app.is_empty() {
+                                last_app.clone()
+                            } else {
+                                std::mem::take(&mut pending_app)
+                            };
+                            let title = if pending_title.is_empty() {
+                                last_title.clone()
+                            } else {
+                                std::mem::take(&mut pending_title)
+                            };
                             dispatch_chat_snapshot(manager.clone(), state.clone(), upload_breaker.clone(), app, title, jpeg_data).await;
                         }
                         dirty = false;
                     }
                     last_hwnd = Some(hwnd_val);
+                    last_app = metadata.source_app.clone();
+                    last_title = metadata.window_title.clone();
                     last_hash.clear();
                     last_sample.clear();
                 }
@@ -462,11 +570,21 @@ pub fn start_chat_context_monitor(
                     continue;
                 }
 
-                // Capture window in blocking task
-                let capture = tokio::task::spawn_blocking(move || platform_impl::capture_window(hwnd_val))
-                    .await
-                    .ok()
-                    .flatten();
+                // Capture window in blocking task (skip JPEG encoding when frame hash is unchanged)
+                let prev_hash_for_capture = if last_hash.is_empty() {
+                    None
+                } else {
+                    Some(last_hash.clone())
+                };
+                let capture = tokio::task::spawn_blocking(move || {
+                    platform_impl::capture_window_if_changed(
+                        hwnd_val,
+                        prev_hash_for_capture.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
 
                 let Some(capture) = capture else {
                     capture_breaker.record_failure("capture_window returned None");
@@ -506,6 +624,8 @@ pub fn start_chat_context_monitor(
                     pending_jpeg = Some(capture.jpeg_bytes);
                     pending_app = metadata.source_app.clone();
                     pending_title = metadata.window_title.clone();
+                    last_app = metadata.source_app.clone();
+                    last_title = metadata.window_title.clone();
                 } else if dirty {
                     let settled = now.duration_since(changed_at) >= SETTLE_DELAY;
                     let max_reached = now.duration_since(first_changed_at) >= MAX_SETTLE_DELAY;
@@ -627,10 +747,10 @@ pub async fn probe_and_send_chat_context(
             });
         }
         let hwnd_val = match platform_impl::get_foreground_hwnd() {
-            Some(v) => v,
-            None => {
+            Some(v) if platform_impl::is_hwnd_chat_process(v) => v,
+            _ => {
                 return Ok(ChatContextProbeResult {
-                    is_chat_target: is_target,
+                    is_chat_target: false,
                     source_app: metadata.source_app,
                     window_title: metadata.window_title,
                     window_width: 0,
@@ -644,7 +764,7 @@ pub async fn probe_and_send_chat_context(
                     uploaded: false,
                     message_count: 0,
                     messages_preview: Vec::new(),
-                    error: Some("GetForegroundWindow returned invalid HWND".to_string()),
+                    error: Some("Foreground window changed or is not a verified chat executable".to_string()),
                 });
             }
         };

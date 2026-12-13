@@ -27,21 +27,20 @@ pub async fn update_ai_config(
             crate::ai::validate_ai_base_url(base_url).map_err(|e| e.to_string())?;
         }
     }
-    // 更新内存中的配置
+    // 先持久化到数据库，成功后再同步更新内存配置，避免持久化失败导致内存与磁盘漂移
+    state
+        .config_repo
+        .save_ai_config(&config)
+        .await
+        .map_err(|e| format!("保存配置失败: {}", e))?;
+
     {
         let mut current_config = state.config.lock();
         *current_config = config.clone();
     }
 
     // 同步更新 ClipboardManager 中的配置
-    manager.update_ai_config(config.clone());
-
-    // 持久化到数据库
-    state
-        .config_repo
-        .save_ai_config(&config)
-        .await
-        .map_err(|e| format!("保存配置失败: {}", e))?;
+    manager.update_ai_config(config);
 
     Ok(())
 }
@@ -53,8 +52,11 @@ pub async fn generate_ai_tags(
 ) -> Result<(Vec<String>, Option<String>, Option<String>, Vec<String>), String> {
     let config = state.config.lock().clone();
 
-    if !config.enabled || config.get_current_api_key().is_empty() {
-        return Ok((Vec::new(), None, None, Vec::new()));
+    if !config.enabled {
+        return Err("AI is not enabled".to_string());
+    }
+    if config.get_current_api_key().is_empty() {
+        return Err("AI API key is not configured".to_string());
     }
 
     let language = state
@@ -67,13 +69,13 @@ pub async fn generate_ai_tags(
         .unwrap_or_else(|| "zh-CN".to_string());
 
     let service = AIService::new(config);
-    match service.generate_tags(&content, &language).await {
-        Ok(result) => Ok(result),
-        Err(e) => {
-            eprintln!("AI tag generation failed (silent): {}", e);
-            Ok((Vec::new(), None, None, Vec::new()))
-        }
-    }
+    service
+        .generate_tags(&content, &language)
+        .await
+        .map_err(|e| {
+            eprintln!("AI tag generation failed: {}", e);
+            e.to_string()
+        })
 }
 
 #[tauri::command]
@@ -129,95 +131,4 @@ pub async fn fetch_remote_models(base_url: String, api_key: String) -> Result<Ve
     crate::ai::fetch_models(&base_url, &api_key)
         .await
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn generate_timeline_summary(
-    state: State<'_, AIState>,
-    items: Vec<crate::core::models::ClipboardItem>,
-) -> Result<String, String> {
-    let config = state.config.lock().clone();
-
-    if !config.enabled {
-        return Err("AI feature is disabled".to_string());
-    }
-
-    if config.get_current_api_key().is_empty() {
-        return Err("AI not configured".to_string());
-    }
-
-    let language = state
-        .config_repo
-        .load_general_config()
-        .await
-        .ok()
-        .flatten()
-        .map(|c| c.language)
-        .unwrap_or_else(|| "zh-CN".to_string());
-
-    let service = AIService::new(config);
-    service
-        .generate_timeline_summary(&items, &language)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn translate_clipboard_item(
-    state: State<'_, AIState>,
-    manager: State<'_, Arc<ClipboardManager>>,
-    item_id: String,
-    target_lang: Option<String>,
-) -> Result<String, String> {
-    let config = state.config.lock().clone();
-    if !config.enabled || config.get_current_api_key().is_empty() {
-        return Err("AI is not configured or enabled".to_string());
-    }
-
-    let item = manager
-        .get_item_by_id(&item_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Item not found".to_string())?;
-
-    let content = item
-        .content
-        .as_deref()
-        .or(item.ocr_text.as_deref())
-        .ok_or_else(|| "Item has no translatable text".to_string())?;
-
-    let source = config.auto_translate_source_lang.as_str();
-    let target = target_lang
-        .as_deref()
-        .unwrap_or(config.auto_translate_target_lang.as_str());
-
-    let service = AIService::new(config.clone());
-    let translated = service
-        .translate_text(content, source, target)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Re-read the latest item metadata after the network call so concurrent updates
-    // (tags, link preview, notes, share cache) are never clobbered by a lost update.
-    let latest_metadata = manager
-        .get_item_by_id(&item_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Item was deleted during translation".to_string())?
-        .metadata;
-
-    if let Some(next_metadata) = ClipboardManager::merge_translation_metadata(
-        latest_metadata.as_deref(),
-        source,
-        target,
-        &translated,
-        &config.get_current_model(),
-    ) {
-        manager
-            .update_metadata(&item_id, &next_metadata)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(translated)
 }

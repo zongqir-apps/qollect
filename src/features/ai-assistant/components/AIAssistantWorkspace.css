@@ -61,7 +61,7 @@
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
   flex-shrink: 0;
 }
 
@@ -106,7 +106,7 @@
   font-size: 11px;
   font-weight: 500;
   flex-shrink: 0;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-scenario-badge.code-mode {
@@ -141,7 +141,7 @@
   background: transparent;
   color: var(--text-tertiary);
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-close-btn:hover {
@@ -189,19 +189,35 @@
 .ai-workspace-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   height: 27px;
-  padding: 0 11px;
+  padding: 0 8px 0 11px;
   border-radius: 9999px;
   border: 1px solid var(--surface-border-soft);
   background: color-mix(in srgb, var(--surface-muted) 85%, var(--surface-elevated));
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
-  cursor: pointer;
   user-select: none;
   flex-shrink: 0;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
+}
+
+.ai-workspace-chip-run-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 3px 0 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.ai-workspace-chip-run-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .ai-workspace-chip:hover {
@@ -218,7 +234,7 @@
   color: var(--surface-strong);
   border-color: var(--text-primary);
   font-weight: 600;
-  box-shadow: 0 1.5px 4px rgba(0, 0, 0, 0.16);
+  box-shadow: 0 1.5px 4px var(--shadow-xl);
 }
 
 .ai-workspace-chip.active .ai-workspace-chip-name {
@@ -235,7 +251,7 @@
 }
 
 .ai-workspace-chip.running {
-  animation: aiWorkspacePulse 1.2s infinite ease-in-out;
+  animation: aiWorkspacePulse var(--motion-anchor-pulse) infinite var(--ease-pulse);
 }
 
 @keyframes aiWorkspacePulse {
@@ -271,10 +287,11 @@
   padding: 0;
   margin: 0;
   overflow: hidden;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
-.ai-workspace-chip:hover .ai-workspace-chip-edit-btn {
+.ai-workspace-chip:hover .ai-workspace-chip-edit-btn,
+.ai-workspace-chip:focus-within .ai-workspace-chip-edit-btn {
   width: 16px;
   max-width: 16px;
   opacity: 0.75;
@@ -312,7 +329,7 @@
   background: var(--surface-muted);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-track-icon-btn:hover,
@@ -337,13 +354,13 @@
   background: var(--surface-elevated);
   border: 1px solid var(--surface-border-soft);
   border-radius: var(--radius-md, 10px);
-  box-shadow: 0 8px 24px var(--shadow-lg, rgba(0, 0, 0, 0.28));
+  box-shadow: 0 8px 24px var(--shadow-lg);
   padding: 5px;
   z-index: 100;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  animation: aiWorkspaceFadeIn var(--motion-fast) var(--ease-out);
+  animation: aiWorkspaceFadeIn var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-dropdown-item {
@@ -358,7 +375,7 @@
   font-size: 12px;
   text-align: left;
   cursor: pointer;
-  transition: background var(--motion-fast) var(--ease-out);
+  transition: background var(--motion-fast) var(--ease-standard);
   white-space: nowrap;
 }
 
@@ -371,8 +388,8 @@
 }
 
 .ai-workspace-dropdown-item.danger:hover {
-  background: color-mix(in srgb, #ef4444 12%, transparent);
-  color: #ef4444;
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  color: var(--color-danger);
 }
 
 .ai-workspace-dropdown-divider {
@@ -402,7 +419,7 @@
   font-size: 11px;
   cursor: pointer;
   gap: 8px;
-  transition: color var(--motion-fast) var(--ease-out);
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-source-toggle:hover {
@@ -470,15 +487,15 @@
 }
 
 .ai-workspace-status.error {
-  border: 1px solid color-mix(in srgb, #ef4444 30%, transparent);
-  background: color-mix(in srgb, #ef4444 8%, var(--surface-elevated));
+  border: 1px solid color-mix(in srgb, var(--color-danger) 30%, transparent);
+  background: color-mix(in srgb, var(--color-danger) 8%, var(--surface-elevated));
   color: var(--text-primary);
 }
 
 .ai-workspace-error-msg {
   font-size: 13px;
   text-align: center;
-  color: #ef4444;
+  color: var(--color-danger);
   line-height: 1.5;
 }
 
@@ -493,7 +510,7 @@
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-retry-btn:hover {
@@ -607,7 +624,7 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
   white-space: nowrap;
 }
 
@@ -633,7 +650,7 @@
 .ai-workspace-btn.primary {
   border: 1px solid transparent;
   background: var(--accent-color);
-  color: #ffffff;
+  color: var(--text-on-accent);
   box-shadow: 0 2px 8px color-mix(in srgb, var(--accent-color) 28%, transparent);
 }
 
@@ -650,23 +667,23 @@
 }
 
 .ai-workspace-btn.success {
-  background: color-mix(in srgb, #10b981 16%, var(--surface-muted));
-  color: #10b981;
-  border-color: #10b981;
+  background: color-mix(in srgb, var(--state-success-fg) 16%, var(--surface-muted));
+  color: var(--state-success-fg);
+  border-color: var(--state-success-fg);
 }
 
-/* 编辑 / 新增弹层（防误触，防穿透） */
+/* 编辑 / 新增弹层（Portal 挂载至 body，防误触防穿透） */
 .ai-workspace-modal-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  background: color-mix(in srgb, #000000 45%, transparent);
+  background: var(--shadow-overlay);
   backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 200;
+  z-index: var(--z-modal);
   padding: 16px;
-  animation: aiWorkspaceFadeIn var(--motion-fast) var(--ease-out);
+  animation: aiWorkspaceFadeIn var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-modal-card {
@@ -675,7 +692,7 @@
   background: var(--surface-elevated);
   border: 1px solid var(--surface-border-soft);
   border-radius: var(--radius-lg, 14px);
-  box-shadow: 0 16px 36px var(--shadow-lg, rgba(0, 0, 0, 0.35));
+  box-shadow: 0 16px 36px var(--shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -706,7 +723,7 @@
   background: transparent;
   color: var(--text-tertiary);
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-modal-close:hover {
@@ -742,7 +759,7 @@
   color: var(--text-primary);
   font-size: 12px;
   outline: none;
-  transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-modal-input:focus {
@@ -761,7 +778,7 @@
   outline: none;
   resize: vertical;
   min-height: 80px;
-  transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-modal-textarea:focus {
@@ -771,7 +788,7 @@
 
 .ai-workspace-modal-error {
   font-size: 11px;
-  color: #ef4444;
+  color: var(--color-danger);
   line-height: 1.4;
 }
 
@@ -800,15 +817,17 @@
 .ai-workspace-modal-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 12px;
+  min-height: 28px;
+  height: auto;
+  padding: 4px 12px;
   border-radius: 9999px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   border: 1px solid transparent;
-  transition: all var(--motion-fast) var(--ease-out);
+  transition: all var(--motion-fast) var(--ease-standard);
 }
 
 .ai-workspace-modal-btn.secondary {
@@ -823,7 +842,7 @@
 
 .ai-workspace-modal-btn.primary {
   background: var(--accent-color);
-  color: #ffffff;
+  color: var(--text-on-accent);
   box-shadow: 0 2px 6px color-mix(in srgb, var(--accent-color) 25%, transparent);
 }
 
@@ -833,7 +852,7 @@
 
 .ai-workspace-modal-btn.danger-link {
   background: transparent;
-  color: #ef4444;
+  color: var(--color-danger);
   padding: 0 6px;
 }
 
@@ -868,22 +887,41 @@
   }
 
   .ai-workspace-footer-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
+    display: flex;
+    flex-wrap: wrap;
     gap: 6px;
     width: 100%;
   }
 
   .ai-workspace-footer-actions .ai-workspace-btn {
-    padding: 0 6px;
+    flex: 1 1 88px;
+    min-width: 0;
+    padding: 4px 8px;
     font-size: 11px;
-    height: 30px;
+    min-height: 30px;
+    height: auto;
     justify-content: center;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.25;
     border-radius: 9999px;
   }
 
   .ai-workspace-modal-card {
     max-width: 100%;
-    border-radius: var(--radius-md, 10px);
+    max-height: 100%;
+    overflow-y: auto;
+    border-radius: var(--radius-md);
+  }
+
+  .ai-workspace-modal-footer {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .ai-workspace-modal-footer-right {
+    width: 100%;
+    justify-content: flex-end;
   }
 }

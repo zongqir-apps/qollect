@@ -31,6 +31,8 @@ export const INTERACTIVE_SUB_ELEMENT_SELECTOR = [
 export const TEXT_SELECTION_SUB_ELEMENT_SELECTOR = [
   '.compact-card-text',
   '.compact-card-note',
+  '.collection-card-text',
+  '.panel-card-content-text',
 ].join(', ');
 
 const DRAG_AND_LONG_PRESS_IGNORE_SELECTOR = [
@@ -38,14 +40,26 @@ const DRAG_AND_LONG_PRESS_IGNORE_SELECTOR = [
   TEXT_SELECTION_SUB_ELEMENT_SELECTOR,
 ].join(', ');
 
-export const shouldIgnoreLongPressTarget = (target) => {
+export const shouldIgnoreLongPressTarget = (target, currentTarget = null) => {
   if (typeof Element === 'undefined') return false;
-  return target instanceof Element && Boolean(target.closest(DRAG_AND_LONG_PRESS_IGNORE_SELECTOR));
+  if (!(target instanceof Element)) return false;
+  const ignoredTarget = target.closest(DRAG_AND_LONG_PRESS_IGNORE_SELECTOR);
+  if (!ignoredTarget) return false;
+  if (currentTarget instanceof Element && ignoredTarget === currentTarget) {
+    return false;
+  }
+  return true;
 };
 
-export const shouldIgnoreDragStartTarget = (target) => {
+export const shouldIgnoreDragStartTarget = (target, currentTarget = null) => {
   if (typeof Element === 'undefined') return false;
-  return target instanceof Element && Boolean(target.closest(DRAG_AND_LONG_PRESS_IGNORE_SELECTOR));
+  if (!(target instanceof Element)) return false;
+  const ignoredTarget = target.closest(DRAG_AND_LONG_PRESS_IGNORE_SELECTOR);
+  if (!ignoredTarget) return false;
+  if (currentTarget instanceof Element && ignoredTarget === currentTarget) {
+    return false;
+  }
+  return true;
 };
 
 export const shouldIgnoreCardDoubleClickTarget = (target, currentTarget = null) => {

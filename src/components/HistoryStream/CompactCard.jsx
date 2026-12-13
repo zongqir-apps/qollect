@@ -1,90 +1,39 @@
-import { memo, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Star, FileText, Folder, Image, Type, Link, Code, GripVertical, ExternalLink, Check, FolderOpen, Palette, Terminal, Languages, Copy, Clock3 } from 'lucide-react';
 import {
-  formatDate,
-  formatHistoryCardTime,
-  getTimelineColor,
-  getContentPreview,
-  isContentOverRenderThreshold,
-  getRenderTruncatedContent,
-  getFileName,
-  getFileList,
-  parseUrl,
-  getLinkPreviewTitle,
-  isDateTimeCandidate,
-} from '../../utils/formatters';
-import { isCurlCommand, parseCurl } from '../../utils/curlParser';
-import { getSourceApp, getTags } from '../../utils/tagHelpers';
-import { getImageThumbnail } from '../../utils/imageHelpers';
+  Star,
+  GripVertical,
+  ExternalLink,
+  Check,
+  FolderOpen,
+  Palette,
+  Languages,
+  Copy,
+} from 'lucide-react';
+import { formatDate, getTimelineColor } from '../../utils/formatters';
 import { getCardTagPreviewLimit } from '../../utils/cardDensity';
-import {
-  CARD_BACKGROUND_DEFAULT_ID,
-  CARD_BACKGROUND_PRESETS,
-  getCardBackgroundIdFromMetadata,
-  getCardBackgroundPreset,
-} from '../../utils/cardBackgrounds';
-import { getTranslationFromMetadata } from '../../utils/translationHelpers';
 import useAppStore from '../../store/useAppStore';
 import { INTERNAL_DRAG_MIME } from '../../constants/dragDrop';
 import { shouldIgnoreDragStartTarget } from '../../utils/previewInteractionPolicy';
-
-const CodeBlock = lazy(() => import('../CodeBlock/CodeBlock'));
-const FileIconLazy = lazy(() =>
-  import('react-file-icon').then(module => ({
-    default: ({ extension, ...props }) => {
-      const { FileIcon, defaultStyles } = module;
-      return <FileIcon extension={extension} {...(defaultStyles[extension] || {})} {...props} />;
-    }
-  }))
-);
-
-const getExt = (filename) => {
-  const parts = String(filename || '').split('.');
-  return parts.length > 1 ? parts.pop().toLowerCase() : '';
-};
-
-const isFolderPath = (path) => {
-  const raw = String(path || '');
-  if (!raw) return false;
-  if (raw.endsWith('/') || raw.endsWith('\\')) return true;
-  const name = raw.split(/[/\\]/).pop() || '';
-  return !name.includes('.');
-};
-
-const looksLikeFileLine = (line) => {
-  const raw = String(line || '').trim();
-  if (!raw) return false;
-  const normalized = raw.replace(/^file:\/\//i, '');
-  const name = getFileName(normalized);
-  if (!name) return false;
-  if (normalized.includes('\\') || normalized.includes('/')) return true;
-  return /\.[a-z0-9]{1,8}$/i.test(name);
-};
+import useEscapeDismiss from '../hooks/useEscapeDismiss';
+import useIsMounted from '../hooks/useIsMounted';
+import useCardViewModel from '../shared/useCardViewModel';
+import CardContentBody from '../shared/CardContentBody';
+import {
+  CardColorPicker,
+  CardTypeIcon,
+  preventActionDrag,
+  stopActionClick,
+  stopActionPointerDown,
+} from '../shared/cardRenderHelpers';
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const TypeIcon = ({ type, hasCodeLanguage, isCurl, isDateTime, hasTranslation }) => {
-  const size = 11;
-  if (isCurl) return <Terminal size={size} />;
-  if (hasCodeLanguage) return <Code size={size} />;
-  if (isDateTime && (type === 'text' || !type)) return <Clock3 size={size} />;
-  if (hasTranslation && (type === 'text' || !type)) return <Languages size={size} />;
-  switch (type) {
-    case 'image': return <Image size={size} />;
-    case 'file': return <FileText size={size} />;
-    case 'link': return <Link size={size} />;
-    default: return <Type size={size} />;
-  }
-};
-
 function CompactCard({
   item,
-  isSelected,
+  index,
   isMultiSelected,
   isSelectionMode,
-  isFocused,
-  isCopied,
   timeTick,
   searchExplain,
   supportsNativeExternalDrag,
@@ -99,42 +48,67 @@ function CompactCard({
   onOpenQuickNote,
 }) {
   const { t, i18n } = useTranslation();
-  const isMiniMode = useAppStore(s => s.isMiniMode);
-  const handleCopyPlainText = useAppStore(s => s.handleCopyPlainText);
+  const isMiniMode = useAppStore((s) => s.isMiniMode);
+  const handleCopyPlainText = useAppStore((s) => s.handleCopyPlainText);
+  const copyFeedbackKind = useAppStore((s) => (
+    s.copiedItemId === item.id && s.copyFeedbackSource === 'history'
+      ? (s.lastCopyWasAutoPaste ? 'auto' : 'copied')
+      : null
+  ));
+  const isSelected = useAppStore((s) => s.panelMode === 'preview' && s.previewItem?.id === item.id);
+  const isFocused = useAppStore((s) => s.focusedIndex === index);
+  const isCopied = copyFeedbackKind !== null;
+
   const [showColorPicker, setShowColorPicker] = useState(false);
   const [showTranslation, setShowTranslation] = useState(false);
   const [copiedTranslation, setCopiedTranslation] = useState(false);
   const [isContentExpanded, setIsContentExpanded] = useState(false);
   const colorPickerRef = useRef(null);
   const copyTranslationTimerRef = useRef(null);
-  const translation = useMemo(() => getTranslationFromMetadata(item.metadata), [item.metadata]);
-  const timelineColor = getTimelineColor(item.updated_at);
-  const timeLabel = formatHistoryCardTime(
-    item.updated_at,
-    i18n.language,
+  const dragOutCleanupRef = useRef(null);
+  const draggingSelfRef = useRef(false);
+  const mountedRef = useIsMounted();
+
+  const viewModel = useCardViewModel({
+    item,
+    language: i18n.language,
     timeTick,
-    t('item.justNow'),
-  );
-  const sourceApp = useMemo(() => getSourceApp(item.metadata), [item.metadata]);
-  const userTags = useMemo(
-    () => getTags(item.tags).filter(tag => !tag.startsWith('AI:')),
-    [item.tags],
-  );
+    justNowLabel: t('item.justNow'),
+    isContentExpanded,
+    showTranslation,
+    includeLegacyExplorerFiles: true,
+    fallbackToOcrText: false,
+  });
+
+  const {
+    effectiveTimestamp,
+    timeLabel,
+    translation,
+    sourceApp,
+    userTags,
+    cardBackground,
+    hasCustomCardBackground,
+    isCurl,
+    parsedCurl,
+    isDateTime,
+    parsedLink,
+    renderableFiles,
+    rawContent,
+    isTooLong,
+    contentToDisplay,
+    contentPreview,
+    translatedPreview,
+    userNote,
+  } = viewModel;
+
+  const timelineColor = getTimelineColor(effectiveTimestamp);
   const tagPreviewLimit = getCardTagPreviewLimit('history', { isMiniMode });
   const visibleUserTags = useMemo(
     () => userTags.slice(0, tagPreviewLimit),
     [userTags, tagPreviewLimit],
   );
   const hiddenUserTagsCount = Math.max(userTags.length - tagPreviewLimit, 0);
-  const isCurl = useMemo(() => {
-    if (item.type_ !== 'text' || !item.content) return false;
-    return isCurlCommand(item.content);
-  }, [item.type_, item.content]);
-  const isDateTime = useMemo(() => {
-    if (item.type_ !== 'text' || !item.content) return false;
-    return isDateTimeCandidate(item.content);
-  }, [item.type_, item.content]);
-  const userNote = typeof item.user_note === 'string' ? item.user_note.trim() : '';
+
   const canDragOut = supportsNativeExternalDrag
     && (
       item.type_ === 'file'
@@ -142,11 +116,6 @@ function CompactCard({
       || (item.type_ === 'text' && typeof item.content === 'string' && item.content.trim().length > 0)
     );
   const canOpen = item.type_ === 'link' || item.type_ === 'file';
-  const cardBackground = useMemo(
-    () => getCardBackgroundPreset(getCardBackgroundIdFromMetadata(item.metadata)),
-    [item.metadata],
-  );
-  const hasCustomCardBackground = cardBackground.id !== CARD_BACKGROUND_DEFAULT_ID;
   const itemTypeClass = item.code_language ? 'type-code' : `type-${item.type_ || 'text'}`;
   const searchSources = Array.isArray(searchExplain?.sources) ? searchExplain.sources : [];
   const searchSnippet = typeof searchExplain?.snippet === 'string' ? searchExplain.snippet : '';
@@ -157,7 +126,17 @@ function CompactCard({
       clearTimeout(copyTranslationTimerRef.current);
       copyTranslationTimerRef.current = null;
     }
+    if (dragOutCleanupRef.current) {
+      dragOutCleanupRef.current();
+      dragOutCleanupRef.current = null;
+    }
+    if (draggingSelfRef.current) {
+      draggingSelfRef.current = false;
+      document.documentElement.removeAttribute('data-internal-drag');
+    }
   }, []);
+
+  useEscapeDismiss(showColorPicker, () => setShowColorPicker(false));
 
   useEffect(() => {
     if (!showColorPicker) return undefined;
@@ -176,19 +155,44 @@ function CompactCard({
     setShowColorPicker(false);
   }, [item, onSetCardBackground]);
 
-  const stopActionPointerDown = useCallback((event) => {
-    event.stopPropagation();
+  const toggleExpand = useCallback(() => {
+    setIsContentExpanded((prev) => !prev);
   }, []);
 
-  const stopActionClick = useCallback((event) => {
-    event.preventDefault();
-    event.stopPropagation();
-  }, []);
-
-  const preventActionDrag = useCallback((event) => {
-    event.preventDefault();
-    event.stopPropagation();
-  }, []);
+  const handleDragOutMouseDown = useCallback((e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (dragOutCleanupRef.current) {
+      dragOutCleanupRef.current();
+      dragOutCleanupRef.current = null;
+    }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let triggered = false;
+    function onMove(moveEvent) {
+      if (triggered) return;
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (dx * dx + dy * dy >= 16) {
+        triggered = true;
+        cleanup();
+        onStartExternalDrag?.(item);
+      }
+    }
+    function cleanup() {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', cleanup, true);
+      window.removeEventListener('blur', cleanup);
+      if (dragOutCleanupRef.current === cleanup) {
+        dragOutCleanupRef.current = null;
+      }
+    }
+    dragOutCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', cleanup, true);
+    window.addEventListener('blur', cleanup);
+  }, [item, onStartExternalDrag]);
 
   const cardClasses = [
     'compact-card',
@@ -212,208 +216,13 @@ function CompactCard({
     const fragments = normalizedText.split(regex);
     if (fragments.length <= 1) return normalizedText;
 
-    return fragments.map((fragment, index) => {
+    return fragments.map((fragment, idx) => {
       if (fragment.toLowerCase() === normalizedTerm.toLowerCase()) {
-        return <mark key={`${fragment}-${index}`}>{fragment}</mark>;
+        return <mark key={`${fragment}-${idx}`}>{fragment}</mark>;
       }
-      return <span key={`${fragment}-${index}`}>{fragment}</span>;
+      return <span key={`${fragment}-${idx}`}>{fragment}</span>;
     });
   }, []);
-
-  const renderContent = () => {
-    const getRenderableFileLines = () => {
-      if (item.type_ === 'file') {
-        return getFileList(item.content || '');
-      }
-
-      // Compatibility: some old Windows Explorer captures were stored as text.
-      if (item.type_ !== 'text') return [];
-      const source = String(sourceApp || '').toLowerCase();
-      const likelyFileSource = source.includes('windows')
-        || source.includes('explorer')
-        || source.includes('finder')
-        || source.includes('file manager')
-        || source.includes('文件资源管理器');
-      if (!likelyFileSource) return [];
-
-      const lines = getFileList(item.content || '');
-      if (lines.length === 0) return [];
-      const fileLikeCount = lines.reduce((count, line) => (
-        count + (looksLikeFileLine(line) ? 1 : 0)
-      ), 0);
-      if (fileLikeCount === 0) return [];
-      if (lines.length === 1 && fileLikeCount !== 1) return [];
-      if (lines.length > 1 && fileLikeCount < Math.ceil(lines.length / 2)) return [];
-      return lines;
-    };
-
-    const renderableFiles = getRenderableFileLines();
-    if (renderableFiles.length > 0) {
-      const visibleCount = isMiniMode ? 1 : 2;
-      const visibleFiles = renderableFiles.slice(0, visibleCount);
-      return (
-        <div className="compact-card-files panel-card-content-files">
-          {visibleFiles.map((filePath, index) => {
-            const name = getFileName(filePath);
-            const isFolder = isFolderPath(filePath);
-            const ext = getExt(name);
-            return (
-              <div key={`${filePath}-${index}`} className="compact-card-file-item panel-card-file-item">
-                {isFolder ? (
-                  <Folder size={14} className="compact-card-file-icon panel-card-file-icon file-icon-folder" />
-                ) : (
-                  <Suspense fallback={<FileText size={14} className="compact-card-file-icon panel-card-file-icon" />}>
-                    <span className="compact-card-file-icon panel-card-file-icon">
-                      <FileIconLazy extension={ext} />
-                    </span>
-                  </Suspense>
-                )}
-                <span className="compact-card-file-name panel-card-file-name" title={name}>{name}</span>
-                {!isFolder && ext && <span className="compact-card-file-ext panel-card-file-ext">{ext}</span>}
-              </div>
-            );
-          })}
-          {renderableFiles.length > visibleCount && (
-            <div className="compact-card-file-more panel-card-file-more">+{renderableFiles.length - visibleCount}</div>
-          )}
-        </div>
-      );
-    }
-
-    if (item.type_ === 'image' && item.image_paths) {
-      return (
-        <div className="compact-card-image panel-card-content-image">
-          <img
-            className="panel-card-content-image-media"
-            src={getImageThumbnail(item.image_paths)}
-            alt=""
-            loading="lazy"
-          />
-        </div>
-      );
-    }
-    if (item.type_ === 'link') {
-      const parsed = parseUrl(item.content);
-      if (parsed) {
-        const title = getLinkPreviewTitle(item);
-        let decodedPath = parsed.path;
-        try {
-          decodedPath = parsed.path ? decodeURIComponent(parsed.path) : '';
-        } catch {
-          decodedPath = parsed.path;
-        }
-        return (
-          <div className="compact-card-link panel-card-content-link">
-            {parsed.favicon ? (
-              <img
-                className="compact-link-favicon"
-                src={parsed.favicon}
-                alt=""
-                loading="lazy"
-                onError={(e) => {
-                  const img = e.currentTarget;
-                  if (img) img.style.display = 'none';
-                  const fallback = img?.nextElementSibling;
-                  if (fallback && fallback.style) {
-                    fallback.style.display = 'inline';
-                  }
-                }}
-              />
-            ) : null}
-            <Link
-              size={14}
-              className="compact-link-fallback"
-              style={parsed.favicon ? { display: 'none' } : undefined}
-            />
-            <div className="compact-link-info">
-              <span className="compact-link-title panel-card-link-title">{title || parsed.domain}</span>
-              <span className="compact-link-domain panel-card-link-meta">{parsed.domain}</span>
-              {decodedPath && <span className="compact-link-path panel-card-link-aux">{decodedPath}</span>}
-            </div>
-          </div>
-        );
-      }
-    }
-    const rawContent = item.content || '';
-    const isTooLong = isContentOverRenderThreshold(rawContent);
-    const contentToDisplay = (!isTooLong || isContentExpanded)
-      ? rawContent
-      : getRenderTruncatedContent(rawContent);
-
-    const renderTruncationBanner = () => {
-      if (!isTooLong) return null;
-      const sizeKb = (rawContent.length / 1024).toFixed(1);
-      return (
-        <div className="compact-card-truncated-banner">
-          <span className="compact-card-truncated-tip">
-            {t('item.contentTooLongCollapsed', { size: sizeKb })}
-          </span>
-          <button
-            type="button"
-            className="compact-card-expand-btn"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setIsContentExpanded((prev) => !prev);
-            }}
-          >
-            {isContentExpanded ? t('item.collapseContent') : t('item.expandFullContent')}
-          </button>
-        </div>
-      );
-    };
-
-    if (item.code_language && item.content) {
-      return (
-        <div className="compact-card-text-wrapper">
-          <Suspense fallback={<div className="compact-card-text panel-card-content-text">{getContentPreview(contentToDisplay)}</div>}>
-            <CodeBlock code={contentToDisplay} language={item.code_language} maxLines={isContentExpanded ? 100 : 3} compact />
-          </Suspense>
-          {renderTruncationBanner()}
-        </div>
-      );
-    }
-    if (isCurl) {
-      const parsed = parseCurl(item.content);
-      if (parsed) {
-        return (
-          <div className="compact-card-curl panel-card-content-curl">
-            <div className="compact-curl-header">
-              <span className={`compact-curl-badge method-${(parsed.method || 'GET').toLowerCase()}`}>
-                {parsed.method || 'GET'}
-              </span>
-              <span className="compact-curl-path" title={parsed.url}>
-                {parsed.pathname || '/'}
-              </span>
-            </div>
-            <div className="compact-curl-preview">
-              {getContentPreview(contentToDisplay)}
-            </div>
-            {renderTruncationBanner()}
-          </div>
-        );
-      }
-    }
-    if (showTranslation && translation?.text) {
-      return (
-        <div className="compact-card-text panel-card-content-text compact-card-translated">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '4px', fontSize: '10px', color: 'var(--primary-color)', fontWeight: 500 }}>
-            <Languages size={10} />
-            <span>{t('item.translatedText')} ({translation.source_lang} ➔ {translation.target_lang})</span>
-          </div>
-          {getContentPreview(translation.text)}
-        </div>
-      );
-    }
-    return (
-      <div className="compact-card-text-wrapper">
-        <div className="compact-card-text panel-card-content-text">
-          {getContentPreview(contentToDisplay)}
-        </div>
-        {renderTruncationBanner()}
-      </div>
-    );
-  };
 
   return (
     <div
@@ -422,20 +231,22 @@ function CompactCard({
         '--timeline-color': timelineColor,
         ...(hasCustomCardBackground ? { '--compact-card-accent': cardBackground.accent } : {}),
       }}
-      title={`${formatDate(item.updated_at, i18n.language)} - ${sourceApp}`}
+      title={`${formatDate(effectiveTimestamp, i18n.language)} - ${sourceApp}`}
       onDoubleClick={onDoubleClick}
       draggable={!isSelectionMode}
       onDragStart={(e) => {
-        if (shouldIgnoreDragStartTarget(e.target)) {
+        if (shouldIgnoreDragStartTarget(e.target, e.currentTarget)) {
           e.preventDefault();
           return;
         }
         e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify({ id: item.id }));
         e.dataTransfer.setData('text/plain', item.content || '');
         e.dataTransfer.effectAllowed = 'copyMove';
+        draggingSelfRef.current = true;
         document.documentElement.setAttribute('data-internal-drag', 'true');
       }}
       onDragEnd={() => {
+        draggingSelfRef.current = false;
         document.documentElement.removeAttribute('data-internal-drag');
       }}
     >
@@ -464,9 +275,9 @@ function CompactCard({
         )}
         <div className="compact-card-head-main panel-card-head-main">
           <span className="compact-card-type-icon panel-card-type-icon" aria-hidden="true">
-            <TypeIcon
+            <CardTypeIcon
               type={item.type_}
-              hasCodeLanguage={!!item.code_language}
+              hasCodeLanguage={Boolean(item.code_language)}
               isCurl={isCurl}
               isDateTime={isDateTime}
               hasTranslation={Boolean(translation)}
@@ -496,15 +307,8 @@ function CompactCard({
               <button
                 type="button"
                 className="badge-btn panel-card-action-btn badge-dragout"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onStartExternalDrag?.(item);
-                }}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }}
+                onMouseDown={handleDragOutMouseDown}
+                onClick={stopActionClick}
                 title={t('toolbar.dragToApp')}
                 aria-label={t('toolbar.dragToApp')}
               >
@@ -560,7 +364,7 @@ function CompactCard({
                 onDragStart={preventActionDrag}
                 onClick={(e) => {
                   stopActionClick(e);
-                  setShowTranslation(prev => !prev);
+                  setShowTranslation((prev) => !prev);
                 }}
                 title={showTranslation ? t('item.showOriginal') : t('item.showTranslation')}
                 aria-label={showTranslation ? t('item.showOriginal') : t('item.showTranslation')}
@@ -577,15 +381,18 @@ function CompactCard({
                 onPointerDown={stopActionPointerDown}
                 onMouseDown={stopActionPointerDown}
                 onDragStart={preventActionDrag}
-                onClick={(e) => {
+                onClick={async (e) => {
                   stopActionClick(e);
-                  void handleCopyPlainText(translation.text, 'history');
+                  const ok = await handleCopyPlainText(translation.text, 'history');
+                  if (!ok || !mountedRef.current) return;
                   setCopiedTranslation(true);
                   if (copyTranslationTimerRef.current) {
                     clearTimeout(copyTranslationTimerRef.current);
                   }
                   copyTranslationTimerRef.current = setTimeout(() => {
-                    setCopiedTranslation(false);
+                    if (mountedRef.current) {
+                      setCopiedTranslation(false);
+                    }
                     copyTranslationTimerRef.current = null;
                   }, 1500);
                 }}
@@ -605,7 +412,7 @@ function CompactCard({
               onDragStart={preventActionDrag}
               onClick={(e) => {
                 stopActionClick(e);
-                setShowColorPicker(prev => !prev);
+                setShowColorPicker((prev) => !prev);
               }}
               title={t('item.cardBackground.button')}
               aria-label={t('item.cardBackground.button')}
@@ -624,51 +431,18 @@ function CompactCard({
                 stopActionClick(e);
                 onToggleFavorite?.(item);
               }}
-              title={t('item.favorite')}
+              title={item.is_favorite ? t('item.unfavorite') : t('item.favorite')}
               aria-label={item.is_favorite ? t('item.unfavorite') : t('item.favorite')}
             >
               <Star size={10} fill={item.is_favorite ? 'currentColor' : 'none'} />
             </button>
           </div>
           {showColorPicker && (
-            <div
-              className="compact-card-color-picker"
-              data-longpress-ignore="true"
-              onPointerDown={stopActionPointerDown}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-              }}
-              onDragStart={preventActionDrag}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {CARD_BACKGROUND_PRESETS.map((preset) => {
-                const isActive = preset.id === cardBackground.id;
-                const isDefault = preset.id === CARD_BACKGROUND_DEFAULT_ID;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={`compact-card-color-dot ${isActive ? 'active' : ''} ${isDefault ? 'default' : ''}`}
-                    style={!isDefault ? { '--card-color-dot': preset.dot } : undefined}
-                    title={t(preset.labelKey)}
-                    aria-label={t(preset.labelKey)}
-                    draggable={false}
-                    data-longpress-ignore="true"
-                    onPointerDown={stopActionPointerDown}
-                    onMouseDown={stopActionPointerDown}
-                    onDragStart={preventActionDrag}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleBackgroundSelect(preset.id);
-                    }}
-                  >
-                    {isDefault && <span className="compact-card-color-dot-reset"></span>}
-                  </button>
-                );
-              })}
-            </div>
+            <CardColorPicker
+              activeBackgroundId={cardBackground.id}
+              onSelect={handleBackgroundSelect}
+              t={t}
+            />
           )}
         </div>
       </div>
@@ -693,7 +467,7 @@ function CompactCard({
       <div className="compact-card-body panel-card-body">
         {isCopied && (
           <div className="copy-success-toast">
-            <Check size={16} /> {useAppStore.getState().lastCopyWasAutoPaste ? t('item.autoPasted') : t('item.copied')}
+            <Check size={16} /> {copyFeedbackKind === 'auto' ? t('item.autoPasted') : t('item.copied')}
           </div>
         )}
         {userNote && (
@@ -711,25 +485,42 @@ function CompactCard({
             <span className="compact-card-alias-tag">{userNote}</span>
           </div>
         )}
-        {renderContent()}
+        <CardContentBody
+          variant="history"
+          item={item}
+          isMiniMode={isMiniMode}
+          renderableFiles={renderableFiles}
+          parsedLink={parsedLink}
+          parsedCurl={parsedCurl}
+          translation={translation}
+          showTranslation={showTranslation}
+          translatedPreview={translatedPreview}
+          rawContent={rawContent}
+          contentToDisplay={contentToDisplay}
+          contentPreview={contentPreview}
+          isTooLong={isTooLong}
+          isContentExpanded={isContentExpanded}
+          onToggleExpand={toggleExpand}
+          t={t}
+        />
       </div>
       {visibleUserTags.length > 0 && (
         <div className="compact-card-footer panel-card-footer">
           <div className="compact-card-tags panel-card-tags">
-              {visibleUserTags.map(tag => (
-                <span
-                  key={tag}
-                  className="compact-tag panel-card-tag clickable"
-                  onClick={(e) => { e.stopPropagation(); onTagClick?.(tag); }}
-                  onDoubleClick={(e) => { e.stopPropagation(); }}
-                >
-                  {tag}
-                </span>
-              ))}
-              {hiddenUserTagsCount > 0 && (
-                <span className="compact-tag panel-card-tag more">+{hiddenUserTagsCount}</span>
-              )}
-            </div>
+            {visibleUserTags.map((tag) => (
+              <span
+                key={tag}
+                className="compact-tag panel-card-tag clickable"
+                onClick={(e) => { e.stopPropagation(); onTagClick?.(tag); }}
+                onDoubleClick={(e) => { e.stopPropagation(); }}
+              >
+                {tag}
+              </span>
+            ))}
+            {hiddenUserTagsCount > 0 && (
+              <span className="compact-tag panel-card-tag more">+{hiddenUserTagsCount}</span>
+            )}
+          </div>
         </div>
       )}
     </div>

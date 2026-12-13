@@ -1,15 +1,22 @@
-import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { useEffect, useRef, useState } from 'react';
+import { detectClientPlatform } from '../../../store/modules/platformSupport';
+import useIsMounted from '../../hooks/useIsMounted';
+
+const SHORTCUT_CONFIG_FIELDS = [
+  'toggle_window_shortcut_enabled',
+  'toggle_window_shortcut',
+  'history_tag_shortcut_enabled',
+];
 
 function useShortcutSettings({
   t,
   activeTab,
   generalConfig,
-  setGeneralConfig,
-  reloadConfigs,
+  patchGeneralConfig,
 }) {
   const [shortcutError, setShortcutError] = useState('');
   const [recordingTarget, setRecordingTarget] = useState(null);
+  const mountedRef = useIsMounted();
 
   const normalizeShortcutText = (value) => (value || '').trim().toLowerCase();
 
@@ -35,25 +42,13 @@ function useShortcutSettings({
     return Array.from(new Set(tokens)).sort().join('+');
   };
 
-  const getShortcutPlatform = () => {
-    if (typeof navigator === 'undefined') return 'other';
-    const rawPlatform = (
-      navigator.userAgentData?.platform
-      || navigator.platform
-      || navigator.userAgent
-      || ''
-    ).toLowerCase();
-    if (rawPlatform.includes('mac')) return 'macos';
-    if (rawPlatform.includes('win')) return 'windows';
-    if (rawPlatform.includes('linux')) return 'linux';
-    return 'other';
-  };
+  const getShortcutPlatform = () => detectClientPlatform();
 
   const getPlatformLabel = (platform) => {
     if (platform === 'macos') return 'macOS';
     if (platform === 'windows') return 'Windows';
     if (platform === 'linux') return 'Linux';
-    return 'Current OS';
+    return t('settings.shortcuts.currentOs');
   };
 
   const getDefaultSuggestedShortcut = () => {
@@ -95,36 +90,41 @@ function useShortcutSettings({
     return '';
   };
 
-  const saveShortcutConfig = async (updated, target = null) => {
-    setGeneralConfig(updated);
+  const saveShortcutConfig = async (updated) => {
     setShortcutError('');
     const shortcutValidationError = validateShortcutConfigDraft(updated);
     if (shortcutValidationError) {
       setShortcutError(shortcutValidationError);
       return false;
     }
-    try {
-      await invoke('update_general_config', { config: updated });
-      return true;
-    } catch (error) {
-      const message = typeof error === 'string' ? error : String(error);
-      const enrichedMessage = message.includes('Failed to register shortcut')
-        ? `${message} ${t('settings.shortcuts.occupiedHintOne', {
-          platform: getPlatformLabel(getShortcutPlatform()),
-          shortcut: getDefaultSuggestedShortcut(target),
-        })}`
-        : message;
-      setShortcutError(enrichedMessage);
-      console.error('Failed to save shortcut config:', error);
-      if (typeof reloadConfigs === 'function') {
-        try {
-          await reloadConfigs();
-        } catch (reloadError) {
-          console.error('Failed to reload configs after shortcut save failure:', reloadError);
-        }
+    const patch = {};
+    SHORTCUT_CONFIG_FIELDS.forEach((field) => {
+      if (Object.prototype.hasOwnProperty.call(updated, field)) {
+        patch[field] = updated[field];
       }
+    });
+    const result = await patchGeneralConfig(patch);
+    if (result?.ok) {
+      return true;
+    }
+    if (result?.skipped) {
       return false;
     }
+    const error = result?.error;
+    const message = typeof error === 'string'
+      ? error
+      : String(error || t('settings.shortcuts.saveFailed'));
+    const enrichedMessage = message.includes('Failed to register shortcut')
+      ? `${message} ${t('settings.shortcuts.occupiedHintOne', {
+        platform: getPlatformLabel(getShortcutPlatform()),
+        shortcut: getDefaultSuggestedShortcut(),
+      })}`
+      : message;
+    if (mountedRef.current) {
+      setShortcutError(enrichedMessage);
+    }
+    console.error('Failed to save shortcut config:', error);
+    return false;
   };
 
   const getShortcutPrimaryKey = (event) => {
@@ -230,8 +230,17 @@ function useShortcutSettings({
     });
   };
 
+  const effectiveRecordingTarget = activeTab === 'shortcuts' ? recordingTarget : null;
+
+  const toRecordedShortcutRef = useRef(toRecordedShortcut);
+  const saveShortcutConfigRef = useRef(saveShortcutConfig);
   useEffect(() => {
-    if (!recordingTarget) return undefined;
+    toRecordedShortcutRef.current = toRecordedShortcut;
+    saveShortcutConfigRef.current = saveShortcutConfig;
+  });
+
+  useEffect(() => {
+    if (!effectiveRecordingTarget) return undefined;
 
     const onRecordKeyDown = async (event) => {
       event.preventDefault();
@@ -243,7 +252,7 @@ function useShortcutSettings({
         return;
       }
 
-      const { shortcut, error } = toRecordedShortcut(event);
+      const { shortcut, error } = toRecordedShortcutRef.current(event);
       if (!shortcut) {
         setShortcutError(error);
         return;
@@ -251,11 +260,11 @@ function useShortcutSettings({
 
       stopShortcutRecording();
 
-      if (recordingTarget === 'toggle_window_shortcut') {
-        await saveShortcutConfig({
+      if (effectiveRecordingTarget === 'toggle_window_shortcut') {
+        await saveShortcutConfigRef.current({
           ...generalConfig,
           toggle_window_shortcut: shortcut,
-        }, 'toggle_window_shortcut');
+        });
       }
     };
 
@@ -263,18 +272,12 @@ function useShortcutSettings({
     return () => {
       window.removeEventListener('keydown', onRecordKeyDown, true);
     };
-  }, [generalConfig, recordingTarget, t]);
-
-  useEffect(() => {
-    if (activeTab !== 'shortcuts' && recordingTarget) {
-      setRecordingTarget(null);
-    }
-  }, [activeTab, recordingTarget]);
+  }, [generalConfig, effectiveRecordingTarget]);
 
   return {
     normalizeShortcutText,
     shortcutError,
-    recordingTarget,
+    recordingTarget: effectiveRecordingTarget,
     startShortcutRecording,
     stopShortcutRecording,
     getTagShortcutDisplay,

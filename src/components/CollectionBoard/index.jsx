@@ -1,161 +1,29 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  ArrowUpDown,
-  Check,
-  Code,
-  FileText,
-  Folder,
-  GripVertical,
-  Image,
-  Link,
-  Palette,
-  Plus,
-  Search,
-  Star,
-  Type,
-  X,
-  Copy,
-  Languages,
-  Terminal,
-  Clock3,
-} from 'lucide-react';
-import {
-  formatHistoryCardTime,
-  getContentPreview,
-  getFileList,
-  getFileName,
-  getLinkPreviewTitle,
-  parseUrl,
-  isDateTimeCandidate,
-} from '../../utils/formatters';
-import { isCurlCommand } from '../../utils/curlParser';
-import { getImageThumbnail } from '../../utils/imageHelpers';
-import {
-  getCollectionFavoriteItems,
-  getUserTags as getUserTagsSvc,
-  reorderCollectionFavoriteItems,
-  searchItemIds,
-} from '../../services/clipboardService';
-import { getTranslationFromMetadata } from '../../utils/translationHelpers';
+import { Virtuoso } from 'react-virtuoso';
 import useAppStore from '../../store/useAppStore';
-import { getSourceApp, getTags } from '../../utils/tagHelpers';
-import {
-  DndContext,
-  closestCenter,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
-} from '@dnd-kit/core';
-import {
-  SortableContext,
-  sortableKeyboardCoordinates,
-  rectSortingStrategy,
-  arrayMove,
-  useSortable,
-} from '@dnd-kit/sortable';
-import { CSS } from '@dnd-kit/utilities';
-import {
-  CARD_BACKGROUND_DEFAULT_ID,
-  CARD_BACKGROUND_PRESETS,
-  getCardBackgroundIdFromMetadata,
-  getCardBackgroundPreset,
-  withCardBackgroundInMetadata,
-} from '../../utils/cardBackgrounds';
-import {
-  PREVIEW_CLICK_DELAY_MS,
-  SORT_MODE_LONG_PRESS_MOVE_PX,
-  SORT_MODE_LONG_PRESS_MS,
-  shouldIgnoreCardDoubleClickTarget,
-  shouldIgnoreLongPressTarget,
-} from '../../utils/previewInteractionPolicy';
+import useEscapeDismiss from '../hooks/useEscapeDismiss';
+import { withCardBackgroundInMetadata } from '../../utils/cardBackgrounds';
 import { getCardTagPreviewLimit } from '../../utils/cardDensity';
-import {
-  PanelSummaryActionButton,
-  PanelSummaryBadge,
-  PanelSummaryFeedback,
-  PanelSummaryRow,
-  PanelSummaryText,
-} from '../shared/PanelSummaryRow';
+import CollectionCard from './CollectionCard';
+import CollectionTagRail from './CollectionTagRail';
+import useCollectionBackendData, {
+  getCollectionUserTags,
+  normalizeCollectionTag,
+} from './hooks/useCollectionBackendData';
+import useCollectionCardInteractions from './hooks/useCollectionCardInteractions';
 
-const normalizeTag = (value) => (typeof value === 'string' ? value.trim() : '');
+const CollectionSortableGrid = lazy(() => import('./CollectionSortableGrid'));
 
-const getUserTags = (item) => getTags(item?.tags).filter(tag => !tag.startsWith('AI:'));
-const COLLECTION_QUERY_PAGE_SIZE = 200;
-const COLLECTION_SEARCH_DEBOUNCE_MS = 150;
-const OPEN_ENDED_DATE_MAX_TS = 253402300799;
+const VIRTUOSO_INCREASE_VIEWPORT = { top: 200, bottom: 400 };
 
-// Keep same file visual language as Workbench to reduce cognitive switching cost.
-const FileIconLazy = lazy(() =>
-  import('react-file-icon').then(module => ({
-    default: ({ extension, ...props }) => {
-      const { FileIcon, defaultStyles } = module;
-      return <FileIcon extension={extension} {...(defaultStyles[extension] || {})} {...props} />;
-    }
-  }))
+const CollectionVirtuosoScroller = forwardRef(
+  /** @param {any} props @param {any} ref */
+  function CollectionVirtuosoScroller(props, ref) {
+    const { className = '', ...rest } = props;
+    return <div ref={ref} className={`collection-grid list-mode ${className}`.trim()} {...rest} />;
+  },
 );
-const CodeBlock = lazy(() => import('../CodeBlock/CodeBlock'));
-
-const getExt = (filename) => {
-  const parts = String(filename || '').split('.');
-  return parts.length > 1 ? parts.pop().toLowerCase() : '';
-};
-
-const isFolderPath = (path) => {
-  const raw = String(path || '');
-  if (!raw) return false;
-  if (raw.endsWith('/') || raw.endsWith('\\')) return true;
-  const name = raw.split(/[/\\]/).pop() || '';
-  return !name.includes('.');
-};
-
-const CardTypeIcon = ({ type, hasCodeLanguage, isCurl, isDateTime, hasTranslation }) => {
-  const size = 11;
-  if (isCurl) return <Terminal size={size} />;
-  if (hasCodeLanguage) return <Code size={size} />;
-  if (isDateTime && (type === 'text' || !type)) return <Clock3 size={size} />;
-  if (hasTranslation && (type === 'text' || !type)) return <Languages size={size} />;
-  switch (type) {
-    case 'image': return <Image size={size} />;
-    case 'file': return <FileText size={size} />;
-    case 'link': return <Link size={size} />;
-    default: return <Type size={size} />;
-  }
-};
-
-function SortableCollectionItem({ id, disabled, className, children }) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id, disabled });
-
-  const sortableAttributes = { ...attributes };
-  delete sortableAttributes.role;
-  delete sortableAttributes.tabIndex;
-
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    opacity: isDragging ? 0.6 : 1,
-    zIndex: isDragging ? 200 : 'auto',
-    touchAction: 'none',
-  };
-
-  return (
-    <div ref={setNodeRef} className={className} style={style} {...sortableAttributes} {...listeners}>
-      {children}
-    </div>
-  );
-}
-
-function StaticCollectionItem({ className, children }) {
-  return <div className={className}>{children}</div>;
-}
 
 function CollectionBoard({
   searchQuery,
@@ -164,6 +32,7 @@ function CollectionBoard({
   itemsRevision = 0,
   isMiniMode = false,
   timeTick,
+  focusedIndex = -1,
   selectedItemIds = [],
   onToggleFavorite,
   onSetCardBackground,
@@ -173,259 +42,68 @@ function CollectionBoard({
   onAddTagToItem,
   onOpenQuickNote,
   onCopy,
+  onCopyPlainText,
   onCopyAndAutoPaste,
   onSetSelectedItemIds,
   onToggleSelectItem,
+  onClearSelection,
+  onResetFilters,
+  onFilterStatusChange,
 }) {
   const { t, i18n } = useTranslation();
-  const [selectedCollectionTags, setSelectedCollectionTags] = useState([]);
-  const [translatedItemIds, setTranslatedItemIds] = useState(() => new Set());
-  const [copiedTranslationItemId, setCopiedTranslationItemId] = useState(null);
-  const [activeItemId, setActiveItemId] = useState(null);
-  const [collectionTagQuery, setCollectionTagQuery] = useState('');
-  const [debouncedCollectionTagQuery, setDebouncedCollectionTagQuery] = useState('');
-  const [backendCollectionUserTags, setBackendCollectionUserTags] = useState([]);
+  const deletedItemIds = useAppStore((s) => s.deletedItemIds);
+
+  const [userActiveItemId, setUserActiveItemId] = useState(null);
+  const [prevFocusedIndex, setPrevFocusedIndex] = useState(focusedIndex);
   const [showTagEditor, setShowTagEditor] = useState(false);
   const [draftTag, setDraftTag] = useState('');
   const [tagEditorBusy, setTagEditorBusy] = useState(false);
   const [tagEditorFeedback, setTagEditorFeedback] = useState('');
   const [openColorPickerItemId, setOpenColorPickerItemId] = useState(null);
-  const [collectionSortMode, setCollectionSortMode] = useState(false);
-  const [collectionSortAnchorItemId, setCollectionSortAnchorItemId] = useState(null);
-  const [backendLimit, setBackendLimit] = useState(COLLECTION_QUERY_PAGE_SIZE);
-  const [backendItems, setBackendItems] = useState([]);
-  const [backendLoading, setBackendLoading] = useState(false);
-  const [backendFiltering, setBackendFiltering] = useState(false);
-  const [backendError, setBackendError] = useState('');
-  const [backendFilterError, setBackendFilterError] = useState('');
-  const [collectionRefreshNonce, setCollectionRefreshNonce] = useState(0);
-  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
-  const [backendFilteredFavoriteIds, setBackendFilteredFavoriteIds] = useState(null);
-  const [showSortEntryToast, setShowSortEntryToast] = useState(false);
+
   const colorPickerRef = useRef(null);
   const collectionGridRef = useRef(null);
+  const virtuosoRef = useRef(null);
   const collectionCardRefsRef = useRef(new Map());
-  const collectionSortAnchorRef = useRef(null);
-  const collectionSortLongPressTimerRef = useRef(null);
-  const collectionSortEntryToastTimerRef = useRef(null);
-  const collectionCardClickTimerRef = useRef(null);
-  const lastCollectionCardClickRef = useRef({ itemId: null, timestamp: 0 });
-  const lastCollectionDoubleClickRef = useRef({ itemId: null, timestamp: 0 });
-  const collectionSortLongPressPointerRef = useRef({ pointerId: null, x: 0, y: 0 });
-  const suppressNextCardClickRef = useRef(false);
-  const reorderSeqRef = useRef(0);
-  const isMountedRef = useRef(true);
-  const copiedTranslationTimerRef = useRef(null);
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      if (copiedTranslationTimerRef.current) {
-        clearTimeout(copiedTranslationTimerRef.current);
-      }
-    };
-  }, []);
-  const isCollectionSortMode = !isMiniMode && collectionSortMode;
-  const shouldUseDndLayout = !isMiniMode && isCollectionSortMode;
-  const effectiveSelectedCollectionTags = useMemo(
-    () => (isMiniMode ? [] : selectedCollectionTags),
-    [isMiniMode, selectedCollectionTags],
-  );
 
-  const normalizedSearchQuery = useMemo(
-    () => (typeof searchQuery === 'string' ? searchQuery.trim() : ''),
-    [searchQuery],
-  );
-  const normalizedSelectedType = useMemo(
-    () => (typeof selectedType === 'string' ? selectedType.trim() : 'all'),
-    [selectedType],
-  );
-  const selectedDateSignature = useMemo(() => (
-    selectedDateRange
-      ? `${selectedDateRange.start ?? ''}:${selectedDateRange.end ?? ''}`
-      : ''
-  ), [selectedDateRange]);
-
-  const selectedTagSignature = useMemo(
-    () => [...effectiveSelectedCollectionTags].sort((left, right) => left.localeCompare(right)).join('\u0001'),
-    [effectiveSelectedCollectionTags],
-  );
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedSearchQuery(normalizedSearchQuery);
-    }, COLLECTION_SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [normalizedSearchQuery]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedCollectionTagQuery(collectionTagQuery.trim());
-    }, 180);
-    return () => clearTimeout(timer);
-  }, [collectionTagQuery]);
-
-  useEffect(() => {
-    setBackendLimit(COLLECTION_QUERY_PAGE_SIZE);
-  }, [selectedTagSignature, normalizedSearchQuery, normalizedSelectedType, selectedDateSignature]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setBackendLoading(true);
-    setBackendError('');
-    setBackendFilterError('');
-    getCollectionFavoriteItems()
-      .then((results) => {
-        if (cancelled) return;
-        setBackendItems(Array.isArray(results) ? results : []);
-        setBackendError('');
-      })
-      .catch((error) => {
-        if (cancelled) return;
-        const message = typeof error === 'string' ? error : String(error?.message || error || '');
-        setBackendError(message);
-        setBackendFilterError('');
-        setBackendItems([]);
-      })
-      .finally(() => {
-        if (!cancelled) setBackendLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [itemsRevision, collectionRefreshNonce]);
-
-  useEffect(() => {
-    let cancelled = false;
-    getUserTagsSvc(debouncedCollectionTagQuery, 200, { onlyFavorite: true })
-      .then((tags) => {
-        if (cancelled) return;
-        if (!Array.isArray(tags)) {
-          setBackendCollectionUserTags([]);
-          return;
-        }
-        setBackendCollectionUserTags(
-          tags.filter(tag => typeof tag === 'string' && tag.trim() && !tag.startsWith('AI:')),
-        );
-      })
-      .catch((error) => {
-        console.error('[CollectionBoard] load favorite user tags failed:', error);
-        if (!cancelled) setBackendCollectionUserTags([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [debouncedCollectionTagQuery, backendItems]);
-
-  const collectionBackendFilterRequest = useMemo(() => {
-    const query = debouncedSearchQuery.trim();
-    const filters = { is_favorite: true };
-
-    if (normalizedSelectedType === 'code') {
-      filters.require_code_language = true;
-    } else if (normalizedSelectedType !== 'all') {
-      filters.type_filter = normalizedSelectedType;
-    }
-    if (effectiveSelectedCollectionTags.length > 0) {
-      filters.tag_filter = Array.from(new Set(effectiveSelectedCollectionTags));
-    }
-
-    const rawStart = selectedDateRange?.start;
-    const rawEnd = selectedDateRange?.end;
-    const rangeStart = (rawStart !== null && rawStart !== undefined && rawStart !== '')
-      ? Number(rawStart)
-      : Number.NaN;
-    const rangeEnd = (rawEnd !== null && rawEnd !== undefined && rawEnd !== '')
-      ? Number(rawEnd)
-      : Number.NaN;
-    const hasStart = Number.isFinite(rangeStart);
-    const hasEnd = Number.isFinite(rangeEnd);
-    if (hasStart || hasEnd) {
-      filters.date_range = {
-        start: hasStart ? rangeStart : 0,
-        end: hasEnd ? rangeEnd : OPEN_ENDED_DATE_MAX_TS,
-      };
-    }
-
-    const shouldQueryBackend = query.length > 0
-      || normalizedSelectedType !== 'all'
-      || effectiveSelectedCollectionTags.length > 0
-      || hasStart
-      || hasEnd;
-
-    return {
-      query,
-      filters,
-      shouldQueryBackend,
-    };
-  }, [
-    debouncedSearchQuery,
+  const {
+    selectedCollectionTags,
+    setSelectedCollectionTags,
+    markReorderStart,
+    markReorderEnd,
+    collectionTagQuery,
+    setCollectionTagQuery,
+    normalizedSearchQuery,
     normalizedSelectedType,
-    effectiveSelectedCollectionTags,
-    selectedDateRange,
-  ]);
-
-  useEffect(() => {
-    if (!collectionBackendFilterRequest.shouldQueryBackend) {
-      setBackendFilteredFavoriteIds(null);
-      setBackendFiltering(false);
-      setBackendFilterError('');
-      return;
-    }
-
-    let cancelled = false;
-    setBackendFiltering(true);
-    const limit = Math.max(COLLECTION_QUERY_PAGE_SIZE, Math.min(6000, backendItems.length + 400));
-    searchItemIds(collectionBackendFilterRequest.query, limit, collectionBackendFilterRequest.filters)
-      .then((matchedIds) => {
-        if (cancelled) return;
-        const ids = new Set(Array.isArray(matchedIds) ? matchedIds : []);
-        setBackendFilteredFavoriteIds(ids);
-        setBackendFilterError('');
-      })
-      .catch((error) => {
-        console.error('[CollectionBoard] backend filter search failed:', error);
-        if (!cancelled) {
-          const message = typeof error === 'string' ? error : String(error?.message || error || '');
-          setBackendFilteredFavoriteIds(null);
-          setBackendFilterError(message || t('collection.queryFailed'));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setBackendFiltering(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    collectionBackendFilterRequest,
-    backendItems.length,
-    itemsRevision,
+    backendItems,
+    setBackendItems,
+    backendLoading,
+    backendFiltering,
+    backendError,
+    backendFilterError,
+    allFavoriteItems,
+    collectionItems,
+    totalCollectionTagsCount,
+    visibleCollectionTags,
+    collectionTagCounts,
+    sessionUnfavoritedMapRef,
+    patchCollectionItem,
+    handleLoadMore,
+    handleRetryCollectionLoad,
+    toggleRailTag,
+  } = useCollectionBackendData({
     t,
-    collectionRefreshNonce,
-  ]);
+    language: i18n.language,
+    searchQuery,
+    selectedType,
+    selectedDateRange,
+    itemsRevision,
+    isMiniMode,
+    deletedItemIds,
+  });
 
-  const orderedFavoriteItems = useMemo(
-    () => backendItems.filter(item => item.is_favorite !== false),
-    [backendItems],
-  );
-
-  const allFavoriteItems = useMemo(() => {
-    if (!(backendFilteredFavoriteIds instanceof Set)) {
-      return orderedFavoriteItems;
-    }
-    return orderedFavoriteItems.filter((item) => backendFilteredFavoriteIds.has(item.id));
-  }, [orderedFavoriteItems, backendFilteredFavoriteIds]);
-
-  const collectionItems = useMemo(
-    () => allFavoriteItems.slice(0, backendLimit),
-    [allFavoriteItems, backendLimit],
-  );
-  const tagsSourceItems = useMemo(
-    () => orderedFavoriteItems,
-    [orderedFavoriteItems],
-  );
+  const isBackendBusy = backendLoading || backendFiltering;
+  const backendStateError = backendFilterError || backendError;
 
   const itemsById = useMemo(() => {
     const map = new Map();
@@ -433,86 +111,70 @@ function CollectionBoard({
     return map;
   }, [collectionItems]);
   const selectedItemIdSet = useMemo(() => new Set(selectedItemIds), [selectedItemIds]);
-  const selectedCollectionTagSet = useMemo(
-    () => new Set(selectedCollectionTags),
-    [selectedCollectionTags],
-  );
-  const collectionItemIds = useMemo(
-    () => collectionItems.map((item) => item.id),
-    [collectionItems],
-  );
+  const selectedCollectionTagSet = useMemo(() => new Set(selectedCollectionTags), [selectedCollectionTags]);
+  const collectionItemIds = useMemo(() => collectionItems.map((item) => item.id), [collectionItems]);
 
-  const collectionAvailableTags = useMemo(() => {
-    const availableSet = new Set();
-    tagsSourceItems.forEach((item) => {
-      getUserTags(item).forEach((tag) => availableSet.add(tag));
-    });
-    return Array.from(availableSet).sort((left, right) => (
-      left.localeCompare(right, i18n.language || undefined, { sensitivity: 'base' })
-    ));
-  }, [tagsSourceItems, i18n.language]);
-
-  const allCollectionTags = useMemo(() => {
-    const seenBackendTags = new Set();
-    const normalizedBackendTags = [];
-    backendCollectionUserTags.forEach((tag) => {
-      if (typeof tag !== 'string') return;
-      const normalized = tag.trim();
-      if (!normalized || seenBackendTags.has(normalized)) return;
-      seenBackendTags.add(normalized);
-      normalizedBackendTags.push(normalized);
-    });
-
-    if (normalizedBackendTags.length > 0) {
-      return normalizedBackendTags;
+  // Sync keyboard focus updates to active card during render without cascading effects.
+  if (focusedIndex !== prevFocusedIndex) {
+    setPrevFocusedIndex(focusedIndex);
+    if (focusedIndex >= 0 && focusedIndex < collectionItems.length) {
+      const targetItem = collectionItems[focusedIndex];
+      if (targetItem?.id) {
+        setUserActiveItemId(targetItem.id);
+      }
     }
-    if (!debouncedCollectionTagQuery) {
-      return collectionAvailableTags;
-    }
-    return [];
-  }, [collectionAvailableTags, backendCollectionUserTags, debouncedCollectionTagQuery]);
+  }
 
-  const collectionTagCounts = useMemo(() => {
-    const counts = new Map();
-    tagsSourceItems.forEach((item) => {
-      getUserTags(item).forEach((tag) => {
-        counts.set(tag, (counts.get(tag) || 0) + 1);
-      });
-    });
-    return counts;
-  }, [tagsSourceItems]);
+  const activeItemId = (userActiveItemId && itemsById.has(userActiveItemId))
+    ? userActiveItemId
+    : (collectionItems[0]?.id ?? null);
+  const effectiveOpenColorPickerItemId = (openColorPickerItemId && itemsById.has(openColorPickerItemId))
+    ? openColorPickerItemId
+    : null;
 
-  const normalizedTagQuery = useMemo(
-    () => collectionTagQuery.trim().toLowerCase(),
-    [collectionTagQuery],
-  );
+  const {
+    isCollectionSortMode,
+    collectionSortAnchorItemId,
+    showSortEntryToast,
+    handleFinishCollectionSortMode,
+    handleCollectionDragEnd,
+    handleCollectionCardClick,
+    handleCollectionCardDoubleClick,
+    handleCollectionCardContextMenu,
+    handleCollectionCardKeyDown,
+    handleCollectionCardPointerDown,
+    handleCollectionCardPointerMove,
+    handleCollectionCardPointerUp,
+  } = useCollectionCardInteractions({
+    isMiniMode,
+    backendItems,
+    collectionItems,
+    setBackendItems,
+    onReorderStart: markReorderStart,
+    onReorderEnd: markReorderEnd,
+    selectedItemIds,
+    selectedItemIdSet,
+    collectionGridRef,
+    collectionCardRefsRef,
+    setActiveItemId: setUserActiveItemId,
+    setOpenColorPickerItemId,
+    onOpenPreview,
+    onOpenContextMenu,
+    onOpenQuickNote,
+    onCopy,
+    onCopyAndAutoPaste,
+    onSetSelectedItemIds,
+    onToggleSelectItem,
+  });
 
-  const visibleCollectionTags = useMemo(() => {
-    if (!normalizedTagQuery) return allCollectionTags;
-    return allCollectionTags.filter(tag => tag.toLowerCase().includes(normalizedTagQuery));
-  }, [allCollectionTags, normalizedTagQuery]);
+  const shouldUseDndLayout = !isMiniMode && isCollectionSortMode;
+
+  useEscapeDismiss(Boolean(effectiveOpenColorPickerItemId), () => {
+    setOpenColorPickerItemId(null);
+  });
 
   useEffect(() => {
-    if (collectionItems.length === 0) {
-      setActiveItemId(null);
-      return;
-    }
-    if (activeItemId && itemsById.has(activeItemId)) return;
-    setActiveItemId(collectionItems[0].id);
-  }, [collectionItems, itemsById, activeItemId]);
-
-  useEffect(() => {
-    setSelectedCollectionTags((current) => {
-      if (current.length === 0) return current;
-      const allowed = new Set(collectionAvailableTags);
-      const next = current.filter(tag => allowed.has(tag));
-      return next.length === current.length ? current : next;
-    });
-  }, [collectionAvailableTags]);
-
-
-  useEffect(() => {
-    if (!openColorPickerItemId) return undefined;
+    if (!effectiveOpenColorPickerItemId) return undefined;
     const handlePointerDown = (event) => {
       if (colorPickerRef.current?.contains(event.target)) return;
       setOpenColorPickerItemId(null);
@@ -521,17 +183,33 @@ function CollectionBoard({
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown, true);
     };
-  }, [openColorPickerItemId]);
-
-  useEffect(() => {
-    if (!openColorPickerItemId) return;
-    if (itemsById.has(openColorPickerItemId)) return;
-    setOpenColorPickerItemId(null);
-  }, [openColorPickerItemId, itemsById]);
+  }, [effectiveOpenColorPickerItemId]);
 
   useEffect(() => {
     onVisibleItemsChange?.(collectionItems);
   }, [collectionItems, onVisibleItemsChange]);
+
+  useEffect(() => {
+    onFilterStatusChange?.({ busy: isBackendBusy, error: backendStateError });
+  }, [isBackendBusy, backendStateError, onFilterStatusChange]);
+
+  const collectionItemsRef = useRef(collectionItems);
+  useEffect(() => {
+    collectionItemsRef.current = collectionItems;
+  }, [collectionItems]);
+
+  useEffect(() => {
+    const currentItems = collectionItemsRef.current;
+    if (focusedIndex < 0 || focusedIndex >= currentItems.length) return;
+    const targetItem = currentItems[focusedIndex];
+    if (!targetItem?.id) return;
+    if (!shouldUseDndLayout && virtuosoRef.current?.scrollToIndex) {
+      virtuosoRef.current.scrollToIndex({ index: focusedIndex, align: 'auto', behavior: 'auto' });
+      return;
+    }
+    const node = collectionCardRefsRef.current.get(targetItem.id);
+    node?.scrollIntoView?.({ block: 'nearest', behavior: 'auto' });
+  }, [focusedIndex, shouldUseDndLayout]);
 
   const activeItem = activeItemId ? itemsById.get(activeItemId) : null;
   const truncatedCollectionQuery = useMemo(() => {
@@ -553,14 +231,10 @@ function CollectionBoard({
       parts.push(t('toolbar.dateFilterActive'));
     }
     return parts;
-  }, [
-    normalizedSelectedType,
-    selectedDateRange,
-    t,
-    truncatedCollectionQuery,
-  ]);
+  }, [normalizedSelectedType, selectedDateRange, t, truncatedCollectionQuery]);
+
   const hasCollectionFilterSummary = collectionFilterSummaryParts.length > 0;
-  const hasCollectionFilter = effectiveSelectedCollectionTags.length > 0
+  const hasCollectionFilter = selectedCollectionTags.length > 0
     || normalizedSearchQuery.length > 0
     || normalizedSelectedType !== 'all'
     || Boolean(selectedDateRange);
@@ -568,65 +242,6 @@ function CollectionBoard({
     isMiniMode,
     isListMode: true,
   });
-
-  const renderCollectionCardFooter = (item, itemTags) => {
-    const userNote = typeof item?.user_note === 'string' ? item.user_note.trim() : '';
-    const translation = getTranslationFromMetadata(item?.metadata);
-    const isPlainTextBody = !(item?.type_ === 'image' && item?.image_paths)
-      && item?.type_ !== 'link'
-      && item?.type_ !== 'file'
-      && !(item?.code_language && item?.content)
-      && !(translatedItemIds.has(item?.id) && translation?.text);
-    // Plain-text body already renders `.compact-card-alias-header`; avoid rendering userNote twice.
-    const showFooterNote = Boolean(userNote) && !isPlainTextBody;
-    const visibleTags = itemTags.slice(0, collectionTagPreviewLimit);
-    const hiddenTagsCount = Math.max(itemTags.length - collectionTagPreviewLimit, 0);
-    if (!showFooterNote && (isMiniMode || itemTags.length === 0)) return null;
-
-    return (
-      <div className="collection-card-footer panel-card-footer">
-        {showFooterNote && (
-          <div
-            className="collection-card-note panel-card-note"
-            title={`${userNote} (${t('item.editNote')} F2)`}
-            onPointerDown={(e) => e.stopPropagation()}
-            onMouseDown={(e) => e.stopPropagation()}
-            onDragStart={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-            onDoubleClick={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenQuickNote?.(item);
-            }}
-          >
-            {userNote}
-          </div>
-        )}
-        {!isMiniMode && visibleTags.length > 0 && (
-          <div className="collection-card-tags panel-card-tags">
-            {visibleTags.map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                className={`collection-card-tag panel-card-tag ${selectedCollectionTagSet.has(tag) ? 'active' : ''}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  toggleRailTag(tag);
-                }}
-              >
-                {tag}
-              </button>
-            ))}
-            {hiddenTagsCount > 0 && (
-              <span className="collection-card-tag panel-card-tag more">+{hiddenTagsCount}</span>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
 
   const setCollectionCardRef = useCallback((id, node) => {
     if (!id) return;
@@ -637,84 +252,15 @@ function CollectionBoard({
     collectionCardRefsRef.current.delete(id);
   }, []);
 
-  const toggleRailTag = useCallback((tag) => {
-    const normalized = normalizeTag(tag);
-    if (!normalized) return;
-    setSelectedCollectionTags((current) => {
-      if (current.includes(normalized)) {
-        return current.filter(candidate => candidate !== normalized);
-      }
-      return [...current, normalized];
-    });
-  }, []);
-
-  const isBackendBusy = backendLoading || backendFiltering;
-  const backendStateError = backendFilterError || backendError;
-  const shouldShowCollectionMetaRow = isBackendBusy
-    || hasCollectionFilterSummary
-    || Boolean(tagEditorFeedback)
-    || Boolean(backendStateError);
   const canLoadMore = !isBackendBusy && allFavoriteItems.length > collectionItems.length;
+
   const handleCollectionGridScroll = useCallback((event) => {
     if (!canLoadMore) return;
     const target = event.currentTarget;
     const remaining = target.scrollHeight - (target.scrollTop + target.clientHeight);
     if (remaining > 120) return;
-    setBackendLimit(current => current + COLLECTION_QUERY_PAGE_SIZE);
-  }, [canLoadMore]);
-
-  const handleCollectionTagRailWheel = useCallback((event) => {
-    const target = event.currentTarget;
-    if (!target) return;
-
-    const canScrollHorizontally = target.scrollWidth > target.clientWidth + 4;
-    if (!canScrollHorizontally) return;
-
-    const delta = Math.abs(event.deltaX) > 0.5 ? event.deltaX : event.deltaY;
-    if (Math.abs(delta) < 0.5) return;
-
-    target.scrollLeft += delta;
-    event.preventDefault();
-  }, []);
-
-  const collectionDragEnabled = collectionItems.length > 1 && shouldUseDndLayout;
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  );
-
-  const handleCollectionDragEnd = useCallback((event) => {
-    const { active, over } = event;
-    if (!over || active.id === over.id) return;
-
-    const oldIndex = backendItems.findIndex(item => item.id === active.id);
-    const newIndex = backendItems.findIndex(item => item.id === over.id);
-    if (oldIndex < 0 || newIndex < 0) return;
-
-    const nextOrderedItems = arrayMove(backendItems, oldIndex, newIndex);
-    const seq = ++reorderSeqRef.current;
-    setBackendItems(nextOrderedItems);
-    const orderedIds = nextOrderedItems
-      .filter(item => item.is_favorite !== false)
-      .map(item => item.id);
-    reorderCollectionFavoriteItems(orderedIds).catch(async (error) => {
-      console.error('[CollectionBoard] persist favorite order failed:', error);
-      if (!isMountedRef.current || seq !== reorderSeqRef.current) return;
-      try {
-        const latest = await getCollectionFavoriteItems();
-        if (!isMountedRef.current || seq !== reorderSeqRef.current) return;
-        setBackendItems(Array.isArray(latest) ? latest : []);
-      } catch (refreshError) {
-        console.error('[CollectionBoard] refresh favorite items after reorder failed:', refreshError);
-      }
-    });
-  }, [backendItems]);
-
-  const handleRetryCollectionLoad = useCallback(() => {
-    setBackendError('');
-    setBackendFilterError('');
-    setCollectionRefreshNonce((current) => current + 1);
-  }, []);
+    handleLoadMore();
+  }, [canLoadMore, handleLoadMore]);
 
   const handleOpenTagEditor = useCallback(() => {
     if (!activeItem) {
@@ -733,9 +279,9 @@ function CollectionBoard({
   }, []);
 
   const submitTag = useCallback(async () => {
-    const normalized = normalizeTag(draftTag);
+    const normalized = normalizeCollectionTag(draftTag);
     if (!normalized || !activeItem || tagEditorBusy) return;
-    const existingTags = getUserTags(activeItem);
+    const existingTags = getCollectionUserTags(activeItem);
     if (existingTags.includes(normalized)) {
       setTagEditorFeedback(t('multiSelect.addTagNoChanges'));
       return;
@@ -749,14 +295,16 @@ function CollectionBoard({
       closeTagEditor();
     } catch (error) {
       const message = typeof error === 'string' ? error : String(error?.message || error || '');
-      setTagEditorFeedback(t('multiSelect.addTagFailed', { error: message || 'Unknown error' }));
+      setTagEditorFeedback(t('multiSelect.addTagFailed', { error: message || t('item.unknown') }));
       setTagEditorBusy(false);
     }
-  }, [activeItem, closeTagEditor, draftTag, onAddTagToItem, t, tagEditorBusy]);
+  }, [activeItem, closeTagEditor, draftTag, onAddTagToItem, setSelectedCollectionTags, t, tagEditorBusy]);
 
   const handleTagInputKeyDown = useCallback((event) => {
+    if (event.isComposing || event.nativeEvent?.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       closeTagEditor();
       return;
     }
@@ -766,41 +314,42 @@ function CollectionBoard({
     }
   }, [closeTagEditor, submitTag]);
 
-  const patchCollectionItem = useCallback((targetId, patch) => {
-    if (!targetId) return;
-    setBackendItems((current) => current.map((candidate) => (
-      candidate.id === targetId ? { ...candidate, ...patch } : candidate
-    )));
-  }, []);
-
   const handleToggleFavorite = useCallback(async (item) => {
-    if (!item?.id) return;
+    if (!item?.id) return item?.is_favorite;
+    const currentIndex = backendItems.findIndex((candidate) => candidate.id === item.id);
     let nextFavoriteState = !item.is_favorite;
     try {
       const result = await onToggleFavorite?.(item);
       if (typeof result === 'boolean') {
         nextFavoriteState = result;
       }
-      // Keep the card visible in current collection session even after un-favorite,
-      // and only update star state immediately.
-      patchCollectionItem(item.id, { is_favorite: nextFavoriteState });
+      if (!nextFavoriteState) {
+        sessionUnfavoritedMapRef.current.set(item.id, {
+          item: { ...item, is_favorite: false },
+          index: currentIndex >= 0 ? currentIndex : 0,
+        });
+      } else {
+        sessionUnfavoritedMapRef.current.delete(item.id);
+      }
+      patchCollectionItem(item.id, {
+        is_favorite: nextFavoriteState,
+        _sessionUnfavorited: !nextFavoriteState,
+      });
       return nextFavoriteState;
     } catch (error) {
       console.error('[CollectionBoard] toggle favorite failed:', error);
       return item.is_favorite;
     }
-  }, [onToggleFavorite, patchCollectionItem]);
+  }, [backendItems, onToggleFavorite, patchCollectionItem, sessionUnfavoritedMapRef]);
 
   const handleSetCardBackground = useCallback(async (item, backgroundId) => {
     if (!item?.id) return;
     const metadata = withCardBackgroundInMetadata(item.metadata, backgroundId);
     const updatedAt = Math.floor(Date.now() / 1000);
     try {
-      await onSetCardBackground?.(item, backgroundId);
-      patchCollectionItem(item.id, {
-        metadata,
-        updated_at: updatedAt,
-      });
+      const ok = await onSetCardBackground?.(item, backgroundId);
+      if (ok === false) return;
+      patchCollectionItem(item.id, { metadata, updated_at: updatedAt });
     } catch (error) {
       console.error('[CollectionBoard] set card background failed:', error);
     }
@@ -812,841 +361,166 @@ function CollectionBoard({
     void handleSetCardBackground(item, backgroundId);
   }, [handleSetCardBackground]);
 
-  const handleOpenContextMenuFromKeyboard = useCallback((item, index, keyboardEvent) => {
-    if (!item || !onOpenContextMenu) return;
-    const rect = keyboardEvent.currentTarget?.getBoundingClientRect?.();
-    const clientX = rect ? Math.round(rect.left + Math.min(rect.width - 12, 28)) : 0;
-    const clientY = rect ? Math.round(rect.top + Math.min(rect.height - 12, 28)) : 0;
-    onOpenContextMenu(item, index, {
-      preventDefault: () => keyboardEvent.preventDefault(),
-      stopPropagation: () => keyboardEvent.stopPropagation(),
-      clientX,
-      clientY,
-    }, 'collection');
-  }, [onOpenContextMenu]);
-
-
-  const clearCollectionSortLongPressTimer = useCallback(() => {
-    if (collectionSortLongPressTimerRef.current) {
-      clearTimeout(collectionSortLongPressTimerRef.current);
-      collectionSortLongPressTimerRef.current = null;
-    }
+  const handleToggleColorPicker = useCallback((itemId) => {
+    setOpenColorPickerItemId((current) => (current === itemId ? null : itemId));
   }, []);
 
-  const clearCollectionCardClickTimer = useCallback(() => {
-    if (collectionCardClickTimerRef.current) {
-      clearTimeout(collectionCardClickTimerRef.current);
-      collectionCardClickTimerRef.current = null;
+  const handleCopyTranslation = useCallback(async (text) => {
+    if (!text) return false;
+    if (onCopyPlainText) {
+      const ok = await onCopyPlainText(text, 'collection');
+      return ok !== false;
     }
-  }, []);
+    const ok = await useAppStore.getState().handleCopyPlainText(text, 'collection');
+    return ok !== false;
+  }, [onCopyPlainText]);
 
-  const showCollectionSortEntryToast = useCallback(() => {
-    setShowSortEntryToast(true);
-    if (collectionSortEntryToastTimerRef.current) {
-      clearTimeout(collectionSortEntryToastTimerRef.current);
-    }
-    collectionSortEntryToastTimerRef.current = setTimeout(() => {
-      setShowSortEntryToast(false);
-      collectionSortEntryToastTimerRef.current = null;
-    }, 1300);
-  }, []);
+  const rowGap = isMiniMode ? 2 : 4;
+  const collectionDragEnabled = collectionItems.length > 1 && shouldUseDndLayout;
 
-  const handleCollectionCardPointerUp = useCallback(() => {
-    clearCollectionSortLongPressTimer();
-    collectionSortLongPressPointerRef.current.pointerId = null;
-  }, [clearCollectionSortLongPressTimer]);
-
-  const handleCollectionCardPointerMove = useCallback((event) => {
-    if (!collectionSortLongPressTimerRef.current) return;
-    const state = collectionSortLongPressPointerRef.current;
-    if (state.pointerId != null && event.pointerId !== state.pointerId) return;
-    const dx = Math.abs((event.clientX || 0) - state.x);
-    const dy = Math.abs((event.clientY || 0) - state.y);
-    if (dx > SORT_MODE_LONG_PRESS_MOVE_PX || dy > SORT_MODE_LONG_PRESS_MOVE_PX) {
-      clearCollectionSortLongPressTimer();
-    }
-  }, [clearCollectionSortLongPressTimer]);
-
-  const handleCollectionCardPointerDown = useCallback((item, event) => {
-    if (!item?.id) return;
-    if (isMiniMode || isCollectionSortMode) return;
-    if (event.button !== 0) return;
-    if (shouldIgnoreLongPressTarget(event.target)) {
-      return;
-    }
-
-    clearCollectionSortLongPressTimer();
-    collectionSortLongPressPointerRef.current = {
-      pointerId: event.pointerId ?? null,
-      x: event.clientX || 0,
-      y: event.clientY || 0,
-    };
-    collectionSortLongPressTimerRef.current = setTimeout(() => {
-      collectionSortLongPressTimerRef.current = null;
-      suppressNextCardClickRef.current = true;
-      setActiveItemId(item.id);
-      setOpenColorPickerItemId(null);
-      const pointerState = collectionSortLongPressPointerRef.current;
-      const card = collectionCardRefsRef.current.get(item.id);
-      if (card) {
-        const rect = card.getBoundingClientRect();
-        const gridRect = collectionGridRef.current?.getBoundingClientRect?.();
-        const offsetYRatio = rect.height > 0
-          ? Math.min(1, Math.max(0, (pointerState.y - rect.top) / rect.height))
-          : 0.5;
-        collectionSortAnchorRef.current = {
-          itemId: item.id,
-          pointerClientY: pointerState.y,
-          offsetYRatio,
-          pointerYInGrid: gridRect ? (pointerState.y - gridRect.top) : null,
-        };
-      } else {
-        collectionSortAnchorRef.current = null;
-      }
-      setCollectionSortAnchorItemId(item.id);
-      setCollectionSortMode(true);
-      showCollectionSortEntryToast();
-    }, SORT_MODE_LONG_PRESS_MS);
-  }, [
-    clearCollectionSortLongPressTimer,
-    isCollectionSortMode,
-    isMiniMode,
-    showCollectionSortEntryToast,
-  ]);
-
-  const handleFinishCollectionSortMode = useCallback(() => {
-    setCollectionSortMode(false);
-    setCollectionSortAnchorItemId(null);
-    setShowSortEntryToast(false);
-    clearCollectionSortLongPressTimer();
-    collectionSortLongPressPointerRef.current.pointerId = null;
-    collectionSortAnchorRef.current = null;
-  }, [clearCollectionSortLongPressTimer]);
-
-  const triggerCollectionDoubleClickAction = useCallback((item) => {
-    if (!item?.id || isCollectionSortMode) return;
-    const now = Date.now();
-    if (
-      lastCollectionDoubleClickRef.current.itemId === item.id
-      && now - lastCollectionDoubleClickRef.current.timestamp <= 350
-    ) {
-      return;
-    }
-    lastCollectionDoubleClickRef.current = { itemId: item.id, timestamp: now };
-    onCopyAndAutoPaste?.(item, 'collection', { bypassInternalSourceProtection: true });
-  }, [isCollectionSortMode, onCopyAndAutoPaste]);
-
-  const handleCollectionCardClick = useCallback((item, event) => {
-    if (suppressNextCardClickRef.current) {
-      suppressNextCardClickRef.current = false;
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
-    clearCollectionCardClickTimer();
-    setActiveItemId(item.id);
-    setOpenColorPickerItemId(null);
-    if (event.ctrlKey || event.metaKey) {
-      event.preventDefault();
-      onToggleSelectItem?.(item.id);
-      return;
-    }
-    if (selectedItemIds.length > 0) {
-      event.preventDefault();
-      onToggleSelectItem?.(item.id);
-      return;
-    }
-    if (isCollectionSortMode) {
-      return;
-    }
-
-    const now = Date.now();
-    const isIgnored = shouldIgnoreCardDoubleClickTarget(event.target, event.currentTarget);
-    const isFallbackDoubleClick = (
-      !isIgnored
-      && lastCollectionCardClickRef.current.itemId === item.id
-      && now - lastCollectionCardClickRef.current.timestamp <= 450
-    );
-    if (isFallbackDoubleClick) {
-      event.preventDefault();
-      lastCollectionCardClickRef.current = { itemId: null, timestamp: 0 };
-      clearCollectionSortLongPressTimer();
-      window.getSelection()?.removeAllRanges();
-      triggerCollectionDoubleClickAction(item);
-      return;
-    }
-
-    lastCollectionCardClickRef.current = { itemId: item.id, timestamp: now };
-    collectionCardClickTimerRef.current = setTimeout(() => {
-      collectionCardClickTimerRef.current = null;
-      onOpenPreview?.(item);
-    }, PREVIEW_CLICK_DELAY_MS);
-  }, [
-    clearCollectionCardClickTimer,
-    clearCollectionSortLongPressTimer,
-    isCollectionSortMode,
-    onOpenPreview,
-    onToggleSelectItem,
-    selectedItemIds.length,
-    triggerCollectionDoubleClickAction,
-  ]);
-
-  const handleCollectionCardDoubleClick = useCallback((item, event) => {
-    if (!item?.id) return;
-    if (shouldIgnoreCardDoubleClickTarget(event.target, event.currentTarget)) {
-      event.stopPropagation();
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    clearCollectionSortLongPressTimer();
-    clearCollectionCardClickTimer();
-    lastCollectionCardClickRef.current = { itemId: null, timestamp: 0 };
-    collectionSortLongPressPointerRef.current.pointerId = null;
-    setActiveItemId(item.id);
-    setOpenColorPickerItemId(null);
-    window.getSelection()?.removeAllRanges();
-
-    triggerCollectionDoubleClickAction(item);
-  }, [
-    clearCollectionSortLongPressTimer,
-    clearCollectionCardClickTimer,
-    triggerCollectionDoubleClickAction,
-  ]);
-
-  const handleCollectionCardContextMenu = useCallback((item, index, event) => {
-    clearCollectionSortLongPressTimer();
-    clearCollectionCardClickTimer();
-    collectionSortLongPressPointerRef.current.pointerId = null;
-    setActiveItemId(item.id);
-    if (!selectedItemIdSet.has(item.id)) {
-      onSetSelectedItemIds?.([item.id]);
-    }
-    onOpenContextMenu?.(item, index, event, 'collection');
-  }, [
-    clearCollectionSortLongPressTimer,
-    clearCollectionCardClickTimer,
-    onOpenContextMenu,
-    onSetSelectedItemIds,
-    selectedItemIdSet,
-  ]);
-
-  const handleCollectionCardKeyDown = useCallback((item, index, event) => {
-    if (event.target !== event.currentTarget) return;
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      clearCollectionCardClickTimer();
-      setActiveItemId(item.id);
-      setOpenColorPickerItemId(null);
-      if (event.shiftKey) {
-        onOpenPreview?.(item);
-        return;
-      }
-      if (isCollectionSortMode) {
-        return;
-      }
-      if (item.type_ === 'image' || item.type_ === 'file') {
-        onCopy?.(item, 'collection');
-        return;
-      }
-      onCopyAndAutoPaste?.(item, 'collection');
-      return;
-    }
-    if (event.key === ' ') {
-      event.preventDefault();
-      clearCollectionCardClickTimer();
-      setActiveItemId(item.id);
-      setOpenColorPickerItemId(null);
-      onOpenPreview?.(item);
-      return;
-    }
-    if (event.key === 'F2') {
-      event.preventDefault();
-      const rect = event.currentTarget?.getBoundingClientRect?.();
-      const anchorPosition = rect ? {
-        top: rect.top,
-        left: rect.left,
-        bottom: rect.bottom,
-        right: rect.right,
-        width: rect.width,
-        height: rect.height,
-      } : null;
-      onOpenQuickNote?.(item, anchorPosition);
-      return;
-    }
-    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-      event.preventDefault();
-      handleOpenContextMenuFromKeyboard(item, index, event);
-    }
-  }, [
-    clearCollectionCardClickTimer,
-    handleOpenContextMenuFromKeyboard,
-    isCollectionSortMode,
-    onCopy,
-    onCopyAndAutoPaste,
-    onOpenPreview,
-    onOpenQuickNote,
-  ]);
-
-  useEffect(() => (
-    () => {
-      clearCollectionSortLongPressTimer();
-    }
-  ), [clearCollectionSortLongPressTimer]);
-
-  useEffect(() => (
-    () => {
-      clearCollectionCardClickTimer();
-    }
-  ), [clearCollectionCardClickTimer]);
-
-  useEffect(() => (
-    () => {
-      if (collectionSortEntryToastTimerRef.current) {
-        clearTimeout(collectionSortEntryToastTimerRef.current);
-        collectionSortEntryToastTimerRef.current = null;
-      }
-    }
-  ), []);
-
-  useEffect(() => {
-    if (!isCollectionSortMode) return undefined;
-    const handleEscape = (event) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      handleFinishCollectionSortMode();
-    };
-    window.addEventListener('keydown', handleEscape);
-    return () => window.removeEventListener('keydown', handleEscape);
-  }, [handleFinishCollectionSortMode, isCollectionSortMode]);
-
-  const handleCollectionCardPointerDownCapture = useCallback((event) => {
-    if (shouldIgnoreCardDoubleClickTarget(event.target, event.currentTarget)) {
-      event.stopPropagation();
-    }
-  }, []);
-
-  const handleCollectionCardPointerHandlers = useMemo(() => ({
-    onPointerDown: (event, item) => handleCollectionCardPointerDown(item, event),
-    onPointerMove: handleCollectionCardPointerMove,
-    onPointerUp: handleCollectionCardPointerUp,
-    onPointerCancel: handleCollectionCardPointerUp,
-    onPointerLeave: handleCollectionCardPointerUp,
-  }), [handleCollectionCardPointerDown, handleCollectionCardPointerMove, handleCollectionCardPointerUp]);
-
-  const handleCollectionCardCommonEvents = useMemo(() => ({
-    onContextMenu: (item, index, event) => handleCollectionCardContextMenu(item, index, event),
-    onKeyDown: (item, index, event) => handleCollectionCardKeyDown(item, index, event),
-  }), [handleCollectionCardContextMenu, handleCollectionCardKeyDown]);
-
-  const handleCollectionCardClickEvent = useCallback((item, event) => {
-    handleCollectionCardClick(item, event);
-  }, [handleCollectionCardClick]);
-
-  const isCollectionListMode = true;
-
-  const getCardPointerProps = useCallback((item) => ({
-    onPointerDown: (event) => handleCollectionCardPointerHandlers.onPointerDown(event, item),
-    onPointerMove: handleCollectionCardPointerHandlers.onPointerMove,
-    onPointerUp: handleCollectionCardPointerHandlers.onPointerUp,
-    onPointerCancel: handleCollectionCardPointerHandlers.onPointerCancel,
-    onPointerLeave: handleCollectionCardPointerHandlers.onPointerLeave,
-  }), [handleCollectionCardPointerHandlers]);
-
-  const getCardCommonProps = useCallback((item, index) => ({
-    onClick: (event) => handleCollectionCardClickEvent(item, event),
-    onDoubleClick: (event) => handleCollectionCardDoubleClick(item, event),
-    onContextMenu: (event) => handleCollectionCardCommonEvents.onContextMenu(item, index, event),
-    onKeyDown: (event) => handleCollectionCardCommonEvents.onKeyDown(item, index, event),
-    onPointerDownCapture: handleCollectionCardPointerDownCapture,
-    ...getCardPointerProps(item),
-  }), [
-    getCardPointerProps,
-    handleCollectionCardClickEvent,
-    handleCollectionCardDoubleClick,
-    handleCollectionCardCommonEvents,
-    handleCollectionCardPointerDownCapture,
-  ]);
-
-  useLayoutEffect(() => {
-    if (!isCollectionSortMode) return;
-    const anchor = collectionSortAnchorRef.current;
-    if (!anchor) return;
-
-    let rafId = 0;
-    let attemptCount = 0;
-    const maxAttempts = 60;
-    const applyAnchorCompensation = () => {
-      const grid = collectionGridRef.current;
-      const card = collectionCardRefsRef.current.get(anchor.itemId);
-      if (!grid || !card) {
-        collectionSortAnchorRef.current = null;
-        return;
-      }
-
-      const gridRect = grid.getBoundingClientRect();
-      const cardRect = card.getBoundingClientRect();
-      const ratioY = Math.min(1, Math.max(0, anchor.offsetYRatio ?? 0.5));
-      const desiredY = anchor.pointerYInGrid != null
-        ? gridRect.top + anchor.pointerYInGrid
-        : anchor.pointerClientY;
-      const currentY = cardRect.top + (cardRect.height * ratioY);
-      const deltaY = currentY - desiredY;
-
-      if (Math.abs(deltaY) > 0.5) {
-        const prevScrollTop = grid.scrollTop;
-        grid.scrollTop += deltaY;
-        const reachedBoundary = Math.abs(grid.scrollTop - prevScrollTop) < 0.5;
-        if (reachedBoundary) {
-          collectionSortAnchorRef.current = null;
-          return;
-        }
-      }
-
-      const pointerYInGrid = desiredY - gridRect.top;
-      const cardTopInGrid = cardRect.top - gridRect.top;
-      const cardBottomInGrid = cardRect.bottom - gridRect.top;
-      const verticalSearchHit = pointerYInGrid >= cardTopInGrid - 14 && pointerYInGrid <= cardBottomInGrid + 14;
-
-      attemptCount += 1;
-      if (attemptCount < maxAttempts && (!verticalSearchHit || Math.abs(deltaY) > 0.35)) {
-        rafId = requestAnimationFrame(applyAnchorCompensation);
-        return;
-      }
-      collectionSortAnchorRef.current = null;
-    };
-
-    rafId = requestAnimationFrame(applyAnchorCompensation);
-
-    return () => {
-      cancelAnimationFrame(rafId);
-    };
-  }, [isCollectionSortMode]);
-
-  const renderCardBody = useCallback((item) => {
-    if (item.type_ === 'image' && item.image_paths) {
-      return (
-        <div className="collection-card-image panel-card-content-image">
-          <img className="panel-card-content-image-media" src={getImageThumbnail(item.image_paths)} alt="" loading="lazy" />
-          {item.ocr_text && (
-            <div className="collection-card-image-ocr panel-card-image-ocr">{getContentPreview(item.ocr_text, 140)}</div>
-          )}
-        </div>
-      );
-    }
-
-    if (item.type_ === 'link') {
-      const parsed = parseUrl(item.content || '');
-      if (parsed) {
-        const title = getLinkPreviewTitle(item) || parsed.domain;
-        return (
-          <div className="collection-card-link panel-card-content-link">
-            <div className="collection-card-link-title panel-card-link-title">{title}</div>
-            <div className="collection-card-link-meta panel-card-link-meta">{parsed.domain}{parsed.path || ''}</div>
-          </div>
-        );
-      }
-    }
-
-    if (item.type_ === 'file') {
-      const files = getFileList(item.content || '');
-      const visibleCount = isMiniMode ? 1 : 2;
-      const visibleFiles = files.slice(0, visibleCount);
-      return (
-        <div className="collection-card-files panel-card-content-files">
-          {visibleFiles.map((filePath, index) => {
-            const name = getFileName(filePath);
-            const isFolder = isFolderPath(filePath);
-            const ext = getExt(name);
-            return (
-              <div key={`${filePath}-${index}`} className="collection-card-file-item panel-card-file-item">
-                {isFolder ? (
-                  <Folder size={14} color="#f5c542" fill="#f5c542" className="file-icon panel-card-file-icon" />
-                ) : (
-                  <Suspense fallback={<FileText size={14} className="file-icon panel-card-file-icon" />}>
-                    <div className="file-icon panel-card-file-icon" style={{ width: 14 }}>
-                      <FileIconLazy extension={ext} />
-                    </div>
-                  </Suspense>
-                )}
-                <span className="file-name panel-card-file-name" title={name}>{name}</span>
-                {!isFolder && ext && <span className="file-ext panel-card-file-ext">{ext}</span>}
-              </div>
-            );
-          })}
-          {files.length > visibleFiles.length && (
-            <div className="collection-card-file-more panel-card-file-more">+{files.length - visibleFiles.length}</div>
-          )}
-        </div>
-      );
-    }
-
-    if (item.code_language && item.content) {
-      return (
-        <Suspense fallback={<div className="collection-card-text panel-card-content-text">{getContentPreview(item.content || '')}</div>}>
-          <CodeBlock code={item.content} language={item.code_language} maxLines={isCollectionListMode ? 3 : 6} compact />
-        </Suspense>
-      );
-    }
-
-    const translation = getTranslationFromMetadata(item.metadata);
-    if (translatedItemIds.has(item.id) && translation?.text) {
-      return (
-        <div className="collection-card-text panel-card-content-text collection-card-translated">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginBottom: '4px', fontSize: '10px', color: 'var(--primary-color)', fontWeight: 500 }}>
-            <Languages size={10} />
-            <span>{t('item.translatedText')} ({translation.source_lang} ➔ {translation.target_lang})</span>
-          </div>
-          {getContentPreview(translation.text)}
-        </div>
-      );
-    }
-
-    const userNote = typeof item?.user_note === 'string' ? item.user_note.trim() : '';
-    return (
-      <div className="collection-card-text panel-card-content-text">
-        {userNote && (
-          <div
-            className="compact-card-alias-header"
-            title={`${userNote} (${t('item.editNote')} F2)`}
-            onPointerDown={(e) => e.stopPropagation()}
-            onMouseDown={(e) => e.stopPropagation()}
-            onDragStart={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenQuickNote?.(item);
-            }}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-            }}
-          >
-            <span className="compact-card-alias-tag">{userNote}</span>
-          </div>
-        )}
-        {getContentPreview(item.content || item.ocr_text || '')}
-      </div>
-    );
-  }, [isCollectionListMode, isMiniMode, onOpenQuickNote, translatedItemIds, t]);
-
-  const renderCollectionCard = (item, index) => {
-    const itemTags = getUserTags(item);
-    const sourceApp = getSourceApp(item.metadata);
-    const translation = getTranslationFromMetadata(item.metadata);
-    const isTranslated = translatedItemIds.has(item.id);
-    const cardBackground = getCardBackgroundPreset(getCardBackgroundIdFromMetadata(item.metadata));
-    const hasCustomCardBackground = cardBackground.id !== CARD_BACKGROUND_DEFAULT_ID;
-    const showColorPicker = openColorPickerItemId === item.id;
+  const renderCardElement = useCallback((item, index) => {
     const isSelected = selectedItemIdSet.has(item.id);
     const selectionClassName = isSelected
       ? (selectedItemIds.length > 1 ? 'multi-selected' : 'selected')
       : '';
-
-    const isCurl = item.type_ === 'text' && Boolean(item.content) && isCurlCommand(item.content);
-    const isDateTime = item.type_ === 'text' && Boolean(item.content) && isDateTimeCandidate(item.content);
-
     return (
-      <article
-        ref={(node) => setCollectionCardRef(item.id, node)}
-        data-item-id={item.id}
-        className={`
-          collection-card
-          panel-card-shell
-          list-mode
-          ${activeItemId === item.id ? 'active' : ''}
-          ${selectionClassName}
-          ${isCollectionSortMode ? 'sort-mode' : ''}
-          ${isCollectionSortMode && collectionSortAnchorItemId === item.id ? 'sort-anchor' : ''}
-          ${hasCustomCardBackground ? 'custom-bg' : ''}
-        `.trim()}
-        style={hasCustomCardBackground ? { '--collection-card-accent': cardBackground.accent } : undefined}
-        role="button"
-        tabIndex={0}
-        aria-label={t('collection.activeCardHint')}
-        aria-pressed={activeItemId === item.id || isSelected}
-        {...getCardCommonProps(item, index)}
-      >
-        <div className="collection-card-head panel-card-header">
-          <div className="collection-card-head-left panel-card-head-main">
-            {isCollectionSortMode && (
-              <span className="collection-sort-grip" aria-hidden="true" title={t('collection.dragHandle')}>
-                <GripVertical size={12} />
-              </span>
-            )}
-            <span className="collection-card-type-icon panel-card-type-icon" aria-hidden="true">
-              <CardTypeIcon
-                type={item.type_}
-                hasCodeLanguage={Boolean(item.code_language)}
-                isCurl={isCurl}
-                isDateTime={isDateTime}
-                hasTranslation={Boolean(translation)}
-              />
-            </span>
-            <div className="collection-card-meta panel-card-meta">
-              <span className="collection-card-time panel-card-time">
-                {formatHistoryCardTime(item.updated_at, i18n.language, timeTick, t('item.justNow'))}
-              </span>
-              {sourceApp && (
-                <span className="collection-card-source panel-card-source" title={sourceApp}>{sourceApp}</span>
-              )}
-            </div>
-          </div>
-          <div className="collection-card-actions panel-card-actions panel-card-actions--hover-reveal" ref={showColorPicker ? colorPickerRef : null}>
-            {translation && (
-              <button
-                type="button"
-                className={`panel-card-action-btn ${isTranslated ? 'is-active translate' : 'translate'}`}
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setTranslatedItemIds((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(item.id)) next.delete(item.id);
-                    else next.add(item.id);
-                    return next;
-                  });
-                }}
-                title={isTranslated ? t('item.showOriginal') : t('item.showTranslation')}
-                aria-label={isTranslated ? t('item.showOriginal') : t('item.showTranslation')}
-              >
-                <Languages size={12} />
-              </button>
-            )}
-            {translation && (
-              <button
-                type="button"
-                className="panel-card-action-btn copy-trans"
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  navigator.clipboard.writeText(translation.text);
-                  setCopiedTranslationItemId(item.id);
-                  if (copiedTranslationTimerRef.current) clearTimeout(copiedTranslationTimerRef.current);
-                  copiedTranslationTimerRef.current = setTimeout(() => setCopiedTranslationItemId(null), 1500);
-                }}
-                title={t('item.copyTranslation')}
-                aria-label={t('item.copyTranslation')}
-              >
-                {copiedTranslationItemId === item.id ? <Check size={12} /> : <Copy size={12} />}
-              </button>
-            )}
-            <button
-              type="button"
-              className={`panel-card-action-btn ${item.is_favorite ? 'is-active favorite' : 'favorite'}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                void handleToggleFavorite(item);
-              }}
-              title={item.is_favorite ? t('item.unfavorite') : t('item.favorite')}
-              aria-label={item.is_favorite ? t('item.unfavorite') : t('item.favorite')}
-            >
-              <Star size={12} fill={item.is_favorite ? 'currentColor' : 'none'} />
-            </button>
-            <button
-              type="button"
-              className={`panel-card-action-btn ${hasCustomCardBackground ? 'is-active color' : 'color'}`}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                setOpenColorPickerItemId((current) => (
-                  current === item.id ? null : item.id
-                ));
-              }}
-              title={t('item.cardBackground.button')}
-              aria-label={t('item.cardBackground.button')}
-            >
-              <Palette size={12} />
-            </button>
-            {showColorPicker && (
-              <div
-                className="compact-card-color-picker"
-                onPointerDown={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                }}
-                onMouseDown={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                }}
-                onDragStart={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                }}
-                onClick={(event) => event.stopPropagation()}
-              >
-                {CARD_BACKGROUND_PRESETS.map((preset) => {
-                  const isActive = preset.id === cardBackground.id;
-                  const isDefault = preset.id === CARD_BACKGROUND_DEFAULT_ID;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`compact-card-color-dot ${isActive ? 'active' : ''} ${isDefault ? 'default' : ''}`}
-                      style={!isDefault ? { '--card-color-dot': preset.dot } : undefined}
-                      title={t(preset.labelKey)}
-                      aria-label={t(preset.labelKey)}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        handleBackgroundSelect(item, preset.id);
-                      }}
-                    >
-                      {isDefault && <span className="compact-card-color-dot-reset"></span>}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-        <div className="collection-card-body panel-card-body">
-          {renderCardBody(item)}
-        </div>
-        {renderCollectionCardFooter(item, itemTags)}
-      </article>
+      <CollectionCard
+        item={item}
+        index={index}
+        isMiniMode={isMiniMode}
+        timeTick={timeTick}
+        isActive={activeItemId === item.id}
+        isSelected={isSelected}
+        selectionClassName={selectionClassName}
+        isSortMode={isCollectionSortMode}
+        isSortAnchor={collectionSortAnchorItemId === item.id}
+        isColorPickerOpen={effectiveOpenColorPickerItemId === item.id}
+        selectedCollectionTagSet={selectedCollectionTagSet}
+        collectionTagPreviewLimit={collectionTagPreviewLimit}
+        registerCardRef={setCollectionCardRef}
+        colorPickerRef={colorPickerRef}
+        onCardClick={handleCollectionCardClick}
+        onCardDoubleClick={handleCollectionCardDoubleClick}
+        onCardContextMenu={handleCollectionCardContextMenu}
+        onCardKeyDown={handleCollectionCardKeyDown}
+        onCardPointerDown={handleCollectionCardPointerDown}
+        onCardPointerMove={handleCollectionCardPointerMove}
+        onCardPointerUp={handleCollectionCardPointerUp}
+        onToggleFavorite={handleToggleFavorite}
+        onToggleColorPicker={handleToggleColorPicker}
+        onBackgroundSelect={handleBackgroundSelect}
+        onToggleRailTag={toggleRailTag}
+        onOpenQuickNote={onOpenQuickNote}
+        onCopyTranslation={handleCopyTranslation}
+      />
     );
-  };
+  }, [
+    selectedItemIdSet,
+    selectedItemIds.length,
+    isMiniMode,
+    timeTick,
+    activeItemId,
+    isCollectionSortMode,
+    collectionSortAnchorItemId,
+    effectiveOpenColorPickerItemId,
+    selectedCollectionTagSet,
+    collectionTagPreviewLimit,
+    setCollectionCardRef,
+    handleCollectionCardClick,
+    handleCollectionCardDoubleClick,
+    handleCollectionCardContextMenu,
+    handleCollectionCardKeyDown,
+    handleCollectionCardPointerDown,
+    handleCollectionCardPointerMove,
+    handleCollectionCardPointerUp,
+    handleToggleFavorite,
+    handleToggleColorPicker,
+    handleBackgroundSelect,
+    toggleRailTag,
+    onOpenQuickNote,
+    handleCopyTranslation,
+  ]);
+
+  const computeCollectionItemKey = useCallback(
+    (index) => collectionItems[index]?.id ?? index,
+    [collectionItems],
+  );
+
+  const renderVirtualCollectionItem = useCallback((index) => {
+    const item = collectionItems[index];
+    if (!item) return null;
+    return (
+      <div className="collection-grid-item" style={{ paddingBottom: `${rowGap}px` }}>
+        {renderCardElement(item, index)}
+      </div>
+    );
+  }, [collectionItems, rowGap, renderCardElement]);
+
+  const collectionVirtuosoComponents = useMemo(() => ({
+    Scroller: CollectionVirtuosoScroller,
+  }), []);
+
+  const handleCollectionScrollerRef = useCallback((el) => {
+    collectionGridRef.current = el;
+  }, []);
 
   return (
-    <section className={`collection-board ${isMiniMode ? 'mini-list-only' : ''}`.trim()} onClick={(event) => event.stopPropagation()}>
+    <section
+      className={`collection-board ${isMiniMode ? 'mini-list-only' : ''}`.trim()}
+      onClick={(event) => {
+        const clickedInteractive = event.target instanceof Element
+          && event.target.closest('.collection-card, .collection-tag-rail-wrap, .collection-retry-btn');
+        if (clickedInteractive) {
+          event.stopPropagation();
+          return;
+        }
+        if (selectedItemIds.length > 0) {
+          event.stopPropagation();
+          onClearSelection?.();
+          return;
+        }
+        if (useAppStore.getState().panelMode === 'preview') {
+          event.stopPropagation();
+          useAppStore.getState().backFromPreview();
+        }
+      }}
+    >
       {!isMiniMode && (
-        <div className="collection-tag-rail-wrap">
-          <div className="collection-toolbar-row">
-            <div
-              className="collection-tag-rail"
-              role="toolbar"
-              aria-label={t('collection.title')}
-              onWheel={handleCollectionTagRailWheel}
-            >
-              <div className="collection-tag-search" onClick={(event) => event.stopPropagation()}>
-                <Search size={12} />
-                <input
-                  type="text"
-                  value={collectionTagQuery}
-                  onChange={(event) => setCollectionTagQuery(event.target.value)}
-                  placeholder={t('collection.searchTagsPlaceholder')}
-                  aria-label={t('collection.searchTagsPlaceholder')}
-                />
-                {collectionTagQuery && (
-                  <button
-                    type="button"
-                    className="collection-tag-search-clear"
-                    onClick={() => setCollectionTagQuery('')}
-                    title={t('toolbar.clearFilter')}
-                    aria-label={t('toolbar.clearFilter')}
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </div>
-              <button
-                type="button"
-                className={`collection-tag-chip ${selectedCollectionTags.length === 0 ? 'active' : ''}`}
-                onClick={() => setSelectedCollectionTags([])}
-                title={selectedCollectionTags.length > 0 ? t('collection.clearTagFilter') : undefined}
-              >
-                {t('collection.allTags')}
-                <span className="collection-tag-chip-count">{allCollectionTags.length}</span>
-              </button>
-              {visibleCollectionTags.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  className={`collection-tag-chip ${selectedCollectionTagSet.has(tag) ? 'active' : ''}`}
-                  onClick={() => toggleRailTag(tag)}
-                >
-                  {tag}
-                  <span className="collection-tag-chip-count">{collectionTagCounts.get(tag) || 0}</span>
-                </button>
-              ))}
-              <button
-                type="button"
-                className="collection-tag-chip add"
-                onClick={handleOpenTagEditor}
-                title={t('item.addTag')}
-                aria-label={t('item.addTag')}
-              >
-                <Plus size={12} />
-              </button>
-              {showTagEditor && (
-                <div className="collection-tag-editor" onClick={(event) => event.stopPropagation()}>
-                  <input
-                    type="text"
-                    value={draftTag}
-                    onChange={(event) => setDraftTag(event.target.value)}
-                    onKeyDown={handleTagInputKeyDown}
-                    placeholder={t('collection.addTagPlaceholder')}
-                    autoFocus
-                  />
-                  <button
-                    type="button"
-                    className="confirm"
-                    onClick={() => void submitTag()}
-                    disabled={tagEditorBusy || !normalizeTag(draftTag)}
-                    title={t('collection.confirmAddTag')}
-                    aria-label={t('collection.confirmAddTag')}
-                  >
-                    <Check size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="cancel"
-                    onClick={closeTagEditor}
-                    title={t('collection.cancelAddTag')}
-                    aria-label={t('collection.cancelAddTag')}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        {isCollectionSortMode && (
-          <div className="collection-sort-banner" role="status" aria-live="polite">
-            <span className="collection-sort-banner-text">{t('collection.sortModeHint')}</span>
-            <span className="collection-sort-banner-key">Esc</span>
-            <button
-              type="button"
-              className="collection-sort-toggle active"
-              onClick={handleFinishCollectionSortMode}
-              title={t('collection.finishSortMode')}
-              aria-label={t('collection.finishSortMode')}
-              aria-pressed
-            >
-              <ArrowUpDown size={12} />
-              <span>{t('collection.finishSortMode')}</span>
-            </button>
-          </div>
-        )}
-        {shouldShowCollectionMetaRow && (
-          <PanelSummaryRow className="collection-tag-rail-meta">
-            {isBackendBusy && (
-              <PanelSummaryBadge className="is-busy panel-summary-item--status">{t('search.searching')}</PanelSummaryBadge>
-            )}
-            {hasCollectionFilterSummary && (
-              <PanelSummaryText className="collection-filter-summary panel-summary-item--primary">
-                {collectionFilterSummaryParts.join(' · ')}
-              </PanelSummaryText>
-            )}
-            {tagEditorFeedback && (
-              <PanelSummaryFeedback className="collection-tag-feedback panel-summary-item--feedback">{tagEditorFeedback}</PanelSummaryFeedback>
-            )}
-            {backendStateError && (
-              <PanelSummaryFeedback className="collection-tag-feedback panel-summary-item--feedback" title={backendStateError}>
-                {t('collection.queryFailed')}
-              </PanelSummaryFeedback>
-            )}
-          </PanelSummaryRow>
-        )}
-        </div>
+        <CollectionTagRail
+          t={t}
+          collectionTagQuery={collectionTagQuery}
+          setCollectionTagQuery={setCollectionTagQuery}
+          selectedCollectionTags={selectedCollectionTags}
+          selectedCollectionTagSet={selectedCollectionTagSet}
+          onClearSelectedTags={() => setSelectedCollectionTags([])}
+          totalCollectionTagsCount={totalCollectionTagsCount}
+          visibleCollectionTags={visibleCollectionTags}
+          collectionTagCounts={collectionTagCounts}
+          onToggleRailTag={toggleRailTag}
+          showTagEditor={showTagEditor}
+          draftTag={draftTag}
+          setDraftTag={setDraftTag}
+          tagEditorBusy={tagEditorBusy}
+          tagEditorFeedback={tagEditorFeedback}
+          onOpenTagEditor={handleOpenTagEditor}
+          onCloseTagEditor={closeTagEditor}
+          onSubmitTag={submitTag}
+          onTagInputKeyDown={handleTagInputKeyDown}
+          isCollectionSortMode={isCollectionSortMode}
+          onFinishSortMode={handleFinishCollectionSortMode}
+          isBackendBusy={isBackendBusy}
+          hasCollectionFilterSummary={hasCollectionFilterSummary}
+          collectionFilterSummaryParts={collectionFilterSummaryParts}
+          backendStateError={backendStateError}
+        />
       )}
 
       {isBackendBusy && collectionItems.length === 0 ? (
         <div className="collection-loading state-panel state-panel--loading panel-state-stack" role="status" aria-live="polite">
           <div className="loading-spinner"></div>
-          <div className="loading-text state-panel__text panel-state-text">{t('search.searching')}</div>
+          <div className="loading-text state-panel__text panel-state-text">
+            {backendLoading ? t('app.loading') : t('search.searching')}
+          </div>
         </div>
       ) : backendStateError && collectionItems.length === 0 ? (
         <div className="collection-empty error state-panel state-panel--error panel-state-stack" role="status" aria-live="polite">
@@ -1667,38 +541,54 @@ function CollectionBoard({
         </div>
       ) : collectionItems.length === 0 ? (
         <div className="collection-empty state-panel panel-state-stack" role="status" aria-live="polite">
-          <div className="collection-empty-title state-panel__title panel-state-title">{t('collection.noTagMatch')}</div>
+          <div className="collection-empty-title state-panel__title panel-state-title">
+            {selectedCollectionTags.length > 0 ? t('collection.noTagMatch') : t('search.noResults')}
+          </div>
           <div className="collection-empty-hint state-panel__hint panel-state-text">{t('collection.emptyHint')}</div>
+          <button
+            type="button"
+            className="collection-retry-btn state-retry-btn panel-state-action-btn"
+            onClick={() => {
+              setSelectedCollectionTags([]);
+              setCollectionTagQuery('');
+              onResetFilters?.();
+            }}
+          >
+            {t('toolbar.clearFilter')}
+          </button>
         </div>
-      ) : (
+      ) : shouldUseDndLayout ? (
         <div
           ref={collectionGridRef}
           className="collection-grid list-mode"
           onScroll={handleCollectionGridScroll}
         >
-          {shouldUseDndLayout ? (
-            <DndContext
-              sensors={sensors}
-              collisionDetection={closestCenter}
+          <Suspense fallback={null}>
+            <CollectionSortableGrid
+              items={collectionItems}
+              itemIds={collectionItemIds}
+              dragEnabled={collectionDragEnabled}
               onDragEnd={handleCollectionDragEnd}
-            >
-              <SortableContext items={collectionItemIds} strategy={rectSortingStrategy}>
-                {collectionItems.map((item, index) => (
-                  <SortableCollectionItem key={item.id} id={item.id} disabled={!collectionDragEnabled} className="collection-grid-item">
-                    {renderCollectionCard(item, index)}
-                  </SortableCollectionItem>
-                ))}
-              </SortableContext>
-            </DndContext>
-          ) : (
-            <>
-              {collectionItems.map((item, index) => (
-                <StaticCollectionItem key={item.id} className="collection-grid-item">
-                  {renderCollectionCard(item, index)}
-                </StaticCollectionItem>
-              ))}
-            </>
+              renderCard={renderCardElement}
+            />
+          </Suspense>
+          {isBackendBusy && (
+            <div className="collection-load-more-hint">{t('collection.loadingMore')}</div>
           )}
+        </div>
+      ) : (
+        <div className="collection-virtuoso-host">
+          <Virtuoso
+            ref={virtuosoRef}
+            className="collection-virtuoso"
+            scrollerRef={handleCollectionScrollerRef}
+            components={collectionVirtuosoComponents}
+            totalCount={collectionItems.length}
+            computeItemKey={computeCollectionItemKey}
+            itemContent={renderVirtualCollectionItem}
+            endReached={handleLoadMore}
+            increaseViewportBy={VIRTUOSO_INCREASE_VIEWPORT}
+          />
           {isBackendBusy && (
             <div className="collection-load-more-hint">{t('collection.loadingMore')}</div>
           )}

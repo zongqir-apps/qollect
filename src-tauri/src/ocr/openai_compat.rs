@@ -1,10 +1,12 @@
 use super::{provider::OcrProvider, OcrError, OcrResult};
 use crate::ai::validate_ai_base_url;
-use crate::http_client::read_response_text_bounded;
+use crate::http_client::{build_pinned_client_for_url, read_response_text_bounded};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 const MAX_OCR_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_OCR_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const OCR_PROMPT: &str = "请识别图片中的所有文字，直接返回文字内容，不要添加任何解释或格式。如果图片中没有文字，返回空字符串。";
 
 /// OpenAI-compatible Vision Language Model (VLM) OCR provider.
@@ -15,7 +17,6 @@ pub struct OpenAiCompatVisionOcr {
     model: String,
     provider_label: &'static str,
     result_provider: &'static str,
-    client: reqwest::Client,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,7 +71,8 @@ struct Choice {
 
 #[derive(Debug, Deserialize)]
 struct ResponseMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 impl OpenAiCompatVisionOcr {
@@ -83,7 +85,6 @@ impl OpenAiCompatVisionOcr {
     ) -> Result<Self, OcrError> {
         let validated_base_url = validate_ai_base_url(&base_url)
             .map_err(|e| OcrError::ConfigError(e.to_string()))?;
-        let client = crate::http_client::long_running_client().clone();
 
         Ok(Self {
             api_key,
@@ -91,7 +92,6 @@ impl OpenAiCompatVisionOcr {
             model,
             provider_label,
             result_provider,
-            client,
         })
     }
 
@@ -102,7 +102,7 @@ impl OpenAiCompatVisionOcr {
     ) -> Result<Self, OcrError> {
         let selected_model = model
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "deepseek-chat".to_string());
+            .unwrap_or_else(|| "deepseek-ai/DeepSeek-VL2".to_string());
         let resolved_url = base_url
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string());
@@ -136,6 +136,13 @@ impl OpenAiCompatVisionOcr {
     }
 
     async fn read_image_to_base64(&self, image_path: &str) -> Result<String, OcrError> {
+        let metadata = tokio::fs::metadata(image_path).await?;
+        if metadata.len() > MAX_OCR_IMAGE_FILE_BYTES {
+            return Err(OcrError::ImageError(format!(
+                "Image exceeds {}MB OCR size limit",
+                MAX_OCR_IMAGE_FILE_BYTES / (1024 * 1024)
+            )));
+        }
         let image_data = tokio::fs::read(image_path).await?;
         self.bytes_to_base64_async(image_data).await
     }
@@ -169,9 +176,16 @@ impl OpenAiCompatVisionOcr {
         };
 
         let url = format!("{}/chat/completions", self.base_url);
+        let client = build_pinned_client_for_url(
+            &url,
+            Duration::from_secs(120),
+            Duration::from_secs(15),
+            true,
+        )
+        .await
+        .map_err(OcrError::ConfigError)?;
 
-        let response = self
-            .client
+        let response = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
@@ -203,7 +217,13 @@ impl OpenAiCompatVisionOcr {
             .map_err(|e| OcrError::ApiError(format!("Failed to parse response: {}", e)))?;
 
         if let Some(choice) = ocr_response.choices.first() {
-            let text = choice.message.content.trim().to_string();
+            let text = choice
+                .message
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
             Ok(OcrResult::new(text, self.result_provider.to_string()))
         } else {
             Err(OcrError::ApiError(format!(
@@ -232,6 +252,42 @@ impl OcrProvider for OpenAiCompatVisionOcr {
 
     async fn is_available(&self) -> bool {
         !self.api_key.trim().is_empty()
+    }
+
+    async fn test_connection(&self) -> Result<(), OcrError> {
+        if self.api_key.trim().is_empty() {
+            return Err(OcrError::ConfigError(format!(
+                "{} API key is required",
+                self.provider_label
+            )));
+        }
+        let url = format!("{}/models", self.base_url);
+        let client = build_pinned_client_for_url(
+            &url,
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+            true,
+        )
+        .await
+        .map_err(OcrError::ConfigError)?;
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(OcrError::RequestError)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_response_text_bounded(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
+            return Err(OcrError::ApiError(format!(
+                "{} API error ({}): {}",
+                self.result_provider, status, body
+            )));
+        }
+        Ok(())
     }
 }
 

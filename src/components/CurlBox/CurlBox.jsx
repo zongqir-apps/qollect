@@ -14,30 +14,39 @@ import {
   Plus,
   Trash2,
   Terminal,
-  ExternalLink,
   AlertCircle,
   Sliders,
-  Cookie
+  Cookie,
 } from 'lucide-react';
+import useAppStore from '../../store/useAppStore';
 import {
   parseCurl,
   formatAsCleanCurl,
   generateFetchCode,
-  generatePythonCode
+  generatePythonCode,
 } from '../../utils/curlParser';
 import './CurlBox.css';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 
+let nextHeaderRowId = 1;
+const createHeaderRows = (rawHeaders) => (
+  Array.isArray(rawHeaders)
+    ? rawHeaders.map((h) => ({ id: nextHeaderRowId++, name: h.name || '', value: h.value || '' }))
+    : []
+);
+
 export default function CurlBox({ item, onFeedback }) {
   const { t } = useTranslation();
+  const handleCopyPlainText = useAppStore((s) => s.handleCopyPlainText);
   const parsed = useMemo(() => parseCurl(item?.content), [item?.content]);
 
   // Request editable state
-  const [method, setMethod] = useState('GET');
-  const [url, setUrl] = useState('');
-  const [headers, setHeaders] = useState([]);
-  const [body, setBody] = useState('');
+  const [prevParsed, setPrevParsed] = useState(parsed);
+  const [method, setMethod] = useState(() => parsed?.method || 'GET');
+  const [url, setUrl] = useState(() => parsed?.url || '');
+  const [headers, setHeaders] = useState(() => createHeaderRows(parsed?.headers));
+  const [body, setBody] = useState(() => parsed?.formattedJsonBody || parsed?.rawBody || '');
   const [showHeaders, setShowHeaders] = useState(false);
   const [showRunner, setShowRunner] = useState(false);
 
@@ -45,6 +54,19 @@ export default function CurlBox({ item, onFeedback }) {
   const [isSending, setIsSending] = useState(false);
   const [response, setResponse] = useState(null);
   const [sendError, setSendError] = useState(null);
+
+  if (parsed !== prevParsed) {
+    setPrevParsed(parsed);
+    setIsSending(false);
+    if (parsed) {
+      setMethod(parsed.method || 'GET');
+      setUrl(parsed.url || '');
+      setHeaders(createHeaderRows(parsed.headers));
+      setBody(parsed.formattedJsonBody || parsed.rawBody || '');
+      setResponse(null);
+      setSendError(null);
+    }
+  }
 
   // Copy state feedback
   const [copiedAction, setCopiedAction] = useState(null);
@@ -68,33 +90,30 @@ export default function CurlBox({ item, onFeedback }) {
     if (!parsed) return;
     setMethod(parsed.method || 'GET');
     setUrl(parsed.url || '');
-    setHeaders(parsed.headers ? parsed.headers.map(h => ({ ...h })) : []);
+    setHeaders(createHeaderRows(parsed.headers));
     setBody(parsed.formattedJsonBody || parsed.rawBody || '');
     setResponse(null);
     setSendError(null);
   }, [parsed]);
 
   useEffect(() => {
-    resetToParsed();
-  }, [resetToParsed]);
+    requestSeqRef.current += 1;
+  }, [parsed]);
 
   const showCopyToast = useCallback(async (actionKey, text) => {
-    try {
-      await invoke('copy_plain_text', { text: String(text ?? '') });
-    } catch (err) {
-      console.error('[CurlBox] copy_plain_text failed:', err);
+    const ok = await handleCopyPlainText(String(text ?? ''), 'preview');
+    if (!mountedRef.current) return;
+    if (ok === false) {
+      onFeedback?.(t('item.copyFailed'));
       return;
     }
-    if (!mountedRef.current) return;
     setCopiedAction(actionKey);
-    if (onFeedback) {
-      onFeedback(t(`curl.${actionKey}Success`));
-    }
+    onFeedback?.(t(`curl.${actionKey}Success`));
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => {
       if (mountedRef.current) setCopiedAction(null);
     }, 1500);
-  }, [t, onFeedback]);
+  }, [handleCopyPlainText, t, onFeedback]);
 
   const handleCopyBody = () => {
     if (parsed?.formattedJsonBody || parsed?.rawBody) {
@@ -137,25 +156,23 @@ export default function CurlBox({ item, onFeedback }) {
       const obj = JSON.parse(body);
       setBody(JSON.stringify(obj, null, 2));
     } catch {
-      // not valid json, ignore
+      onFeedback?.(t('curl.invalidJsonFormat'));
     }
   };
 
   const handleAddHeader = () => {
-    setHeaders(prev => [...prev, { name: '', value: '' }]);
+    setHeaders((prev) => [...prev, { id: nextHeaderRowId++, name: '', value: '' }]);
     setShowHeaders(true);
   };
 
-  const handleUpdateHeader = (index, field, val) => {
-    setHeaders(prev => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: val };
-      return next;
-    });
+  const handleUpdateHeader = (rowId, field, val) => {
+    setHeaders((prev) => prev.map((row) => (
+      row.id === rowId ? { ...row, [field]: val } : row
+    )));
   };
 
-  const handleRemoveHeader = (index) => {
-    setHeaders(prev => prev.filter((_, i) => i !== index));
+  const handleRemoveHeader = (rowId) => {
+    setHeaders((prev) => prev.filter((row) => row.id !== rowId));
   };
 
   const handleSend = async () => {
@@ -165,8 +182,8 @@ export default function CurlBox({ item, onFeedback }) {
     setSendError(null);
 
     const validHeaders = headers
-      .filter(h => h.name && h.name.trim())
-      .map(h => [h.name.trim(), h.value || '']);
+      .filter((h) => h.name && h.name.trim())
+      .map((h) => [h.name.trim(), h.value || '']);
 
     try {
       const res = await invoke('send_http_request', {
@@ -182,13 +199,23 @@ export default function CurlBox({ item, onFeedback }) {
       setResponse(res);
     } catch (err) {
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
-      setSendError(typeof err === 'string' ? err : err?.message || 'Network request failed');
+      setSendError(typeof err === 'string' ? err : err?.message || t('curl.requestFailed', { defaultValue: 'Network request failed' }));
     } finally {
       if (mountedRef.current && seq === requestSeqRef.current) {
         setIsSending(false);
       }
     }
   };
+
+  const formattedResponseBody = useMemo(() => {
+    if (!response) return '';
+    if (!response.is_json) return response.body;
+    try {
+      return JSON.stringify(JSON.parse(response.body), null, 2);
+    } catch {
+      return response.body;
+    }
+  }, [response]);
 
   if (!parsed) return null;
 
@@ -197,8 +224,8 @@ export default function CurlBox({ item, onFeedback }) {
     ? response.status >= 200 && response.status < 300
       ? 'status-success'
       : response.status >= 400 && response.status < 500
-      ? 'status-warning'
-      : 'status-error'
+        ? 'status-warning'
+        : 'status-error'
     : '';
 
   return (
@@ -213,7 +240,7 @@ export default function CurlBox({ item, onFeedback }) {
             {parsed.pathname || '/'}
             {parsed.queryParams && parsed.queryParams.length > 0 && (
               <span className="curl-endpoint-query">
-                ?{parsed.queryParams.map(q => `${q.key}=${q.value}`).join('&')}
+                ?{parsed.queryParams.map((q) => `${q.key}=${q.value}`).join('&')}
               </span>
             )}
           </span>
@@ -227,7 +254,7 @@ export default function CurlBox({ item, onFeedback }) {
           <button
             type="button"
             className={`curl-action-btn primary ${showRunner ? 'active' : ''}`}
-            onClick={() => setShowRunner(prev => !prev)}
+            onClick={() => setShowRunner((prev) => !prev)}
             title={t('curl.sendRequest')}
           >
             <Play size={13} />
@@ -326,9 +353,9 @@ export default function CurlBox({ item, onFeedback }) {
             <select
               className="curl-runner-method-select"
               value={method}
-              onChange={e => setMethod(e.target.value)}
+              onChange={(e) => setMethod(e.target.value)}
             >
-              {HTTP_METHODS.map(m => (
+              {HTTP_METHODS.map((m) => (
                 <option key={m} value={m}>{m}</option>
               ))}
             </select>
@@ -336,7 +363,7 @@ export default function CurlBox({ item, onFeedback }) {
               type="text"
               className="curl-runner-url-input"
               value={url}
-              onChange={e => setUrl(e.target.value)}
+              onChange={(e) => setUrl(e.target.value)}
               placeholder={t('curl.urlPlaceholder')}
             />
             <button
@@ -377,7 +404,7 @@ export default function CurlBox({ item, onFeedback }) {
               <textarea
                 className="curl-runner-body-textarea"
                 value={body}
-                onChange={e => setBody(e.target.value)}
+                onChange={(e) => setBody(e.target.value)}
                 rows={5}
                 placeholder='{"key": "value"}'
                 spellCheck={false}
@@ -387,14 +414,18 @@ export default function CurlBox({ item, onFeedback }) {
 
           {/* Headers 折叠区 */}
           <div className="curl-runner-headers-section">
-            <div
-              className="curl-runner-section-header clickable"
-              onClick={() => setShowHeaders(prev => !prev)}
-            >
-              <span className="section-title">
-                {t('curl.headers')} ({headers.length})
-              </span>
-              <div className="section-header-actions" onClick={e => e.stopPropagation()}>
+            <div className="curl-runner-section-header">
+              <button
+                type="button"
+                className="curl-runner-section-toggle"
+                onClick={() => setShowHeaders((prev) => !prev)}
+                aria-expanded={showHeaders}
+              >
+                <span className="section-title">
+                  {t('curl.headers')} ({headers.length})
+                </span>
+              </button>
+              <div className="section-header-actions">
                 <button
                   type="button"
                   className="curl-runner-mini-btn"
@@ -406,7 +437,9 @@ export default function CurlBox({ item, onFeedback }) {
                 <button
                   type="button"
                   className="curl-runner-toggle-btn"
-                  onClick={() => setShowHeaders(prev => !prev)}
+                  onClick={() => setShowHeaders((prev) => !prev)}
+                  aria-expanded={showHeaders}
+                  aria-label={t('curl.headers')}
                 >
                   {showHeaders ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                 </button>
@@ -416,28 +449,29 @@ export default function CurlBox({ item, onFeedback }) {
             {showHeaders && (
               <div className="curl-runner-headers-list">
                 {headers.length === 0 ? (
-                  <div className="curl-runner-empty-headers">No custom headers</div>
+                  <div className="curl-runner-empty-headers">{t('curl.noCustomHeaders')}</div>
                 ) : (
-                  headers.map((h, idx) => (
-                    <div key={idx} className="curl-header-row">
+                  headers.map((h) => (
+                    <div key={h.id} className="curl-header-row">
                       <input
                         type="text"
                         className="curl-header-input key"
                         placeholder={t('curl.headerKey')}
                         value={h.name}
-                        onChange={e => handleUpdateHeader(idx, 'name', e.target.value)}
+                        onChange={(e) => handleUpdateHeader(h.id, 'name', e.target.value)}
                       />
                       <input
                         type="text"
                         className="curl-header-input value"
                         placeholder={t('curl.headerValue')}
                         value={h.value}
-                        onChange={e => handleUpdateHeader(idx, 'value', e.target.value)}
+                        onChange={(e) => handleUpdateHeader(h.id, 'value', e.target.value)}
                       />
                       <button
                         type="button"
                         className="curl-header-delete-btn"
-                        onClick={() => handleRemoveHeader(idx)}
+                        onClick={() => handleRemoveHeader(h.id)}
+                        aria-label={t('item.delete')}
                       >
                         <Trash2 size={12} />
                       </button>
@@ -486,17 +520,7 @@ export default function CurlBox({ item, onFeedback }) {
               {response && (
                 <div className="curl-runner-response-body">
                   <pre className="curl-response-pre">
-                    <code>
-                      {response.is_json
-                        ? (() => {
-                            try {
-                              return JSON.stringify(JSON.parse(response.body), null, 2);
-                            } catch {
-                              return response.body;
-                            }
-                          })()
-                        : response.body}
-                    </code>
+                    <code>{formattedResponseBody}</code>
                   </pre>
                 </div>
               )}

@@ -7,6 +7,7 @@ import {
   getSourceDisplay,
   buildSourceTag,
   buildTypeTag,
+  hasReservedTagPrefix,
 } from '../../utils/tagHelpers';
 
 function ItemTags({
@@ -19,8 +20,8 @@ function ItemTags({
   const { t } = useTranslation();
 
   const allTags = getTags(item.tags);
-  const userTags = allTags.filter(tag => !tag.startsWith('AI:'));
-  const aiTags = allTags.filter(tag => tag.startsWith('AI:'));
+  const userTags = allTags.filter((tag) => !hasReservedTagPrefix(tag));
+  const aiTags = allTags.filter((tag) => tag.toLowerCase().startsWith('ai:'));
   const visibleAiTags = singleRow ? aiTags : aiTags.slice(0, 3);
   const sourceApp = getSourceApp(item.metadata);
   const sourceTag = buildSourceTag(sourceApp, t);
@@ -29,20 +30,25 @@ function ItemTags({
   const suggestionsRef = useRef(null);
   const blurCancelTimerRef = useRef(null);
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
-  const suggestionCandidates = useMemo(() => filteredUserTags.slice(0, 8), [filteredUserTags]);
-  const activeSuggestion =
-    activeSuggestionIndex >= 0 ? suggestionCandidates[activeSuggestionIndex] || null : null;
-  const canSubmitTag = Boolean(newTagInput.trim() || activeSuggestion);
+  const [prevAddState, setPrevAddState] = useState({ isAdding, itemId: item.id });
 
-  useEffect(() => {
-    if (!isAdding || suggestionCandidates.length === 0) {
-      setActiveSuggestionIndex(-1);
-      return;
-    }
-    setActiveSuggestionIndex((current) => (
-      current >= suggestionCandidates.length ? suggestionCandidates.length - 1 : current
-    ));
-  }, [isAdding, suggestionCandidates.length]);
+  if (prevAddState.isAdding !== isAdding || prevAddState.itemId !== item.id) {
+    setPrevAddState({ isAdding, itemId: item.id });
+    setActiveSuggestionIndex(-1);
+  }
+
+  const suggestionCandidates = useMemo(() => (
+    Array.isArray(filteredUserTags) ? filteredUserTags.slice(0, 8) : []
+  ), [filteredUserTags]);
+  const effectiveActiveSuggestionIndex = (isAdding && suggestionCandidates.length > 0)
+    ? (activeSuggestionIndex >= suggestionCandidates.length
+      ? suggestionCandidates.length - 1
+      : activeSuggestionIndex)
+    : -1;
+  const activeSuggestion = effectiveActiveSuggestionIndex >= 0
+    ? suggestionCandidates[effectiveActiveSuggestionIndex] || null
+    : null;
+  const canSubmitTag = Boolean(newTagInput.trim() || activeSuggestion);
 
   useEffect(() => {
     if (!isAdding && blurCancelTimerRef.current) {
@@ -58,12 +64,20 @@ function ItemTags({
   }, [isAdding]);
 
   useEffect(() => {
-    if (!isAdding || activeSuggestionIndex < 0) return;
+    if (!isAdding || effectiveActiveSuggestionIndex < 0) return;
     const activeItem = suggestionsRef.current?.querySelector(
-      `[data-suggestion-index="${activeSuggestionIndex}"]`,
+      `[data-suggestion-index="${effectiveActiveSuggestionIndex}"]`,
     );
     activeItem?.scrollIntoView?.({ block: 'nearest' });
-  }, [isAdding, activeSuggestionIndex]);
+  }, [isAdding, effectiveActiveSuggestionIndex]);
+
+  const handleTagChipKeyDown = (tagValue, event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      event.stopPropagation();
+      onTagClick?.(tagValue, event);
+    }
+  };
 
   const tagNodes = [];
 
@@ -74,8 +88,11 @@ function ItemTags({
       tagNodes.push(
         <span
           key={`type-${item.type_}`}
+          role="button"
+          tabIndex={0}
           className={`tag type-tag ${selectedTags.includes(typeTag) ? 'selected' : ''}`}
           onClick={(e) => onTagClick(typeTag, e)}
+          onKeyDown={(e) => handleTagChipKeyDown(typeTag, e)}
           title={t('item.clickToFilterType')}
         >
           <span>{displayName}</span>
@@ -88,8 +105,11 @@ function ItemTags({
     tagNodes.push(
       <span
         key={`user-${idx}-${tag}`}
+        role="button"
+        tabIndex={0}
         className={`tag user-tag ${selectedTags.includes(tag) ? 'selected' : ''}`}
         onClick={(e) => onTagClick(tag, e)}
+        onKeyDown={(e) => handleTagChipKeyDown(tag, e)}
         title={t('item.clickToFilter')}
       >
         <span>{tag}</span>
@@ -101,8 +121,11 @@ function ItemTags({
     tagNodes.push(
       <span
         key={`source-${sourceApp}`}
+        role="button"
+        tabIndex={0}
         className={`tag source-tag ${selectedTags.includes(sourceTag) ? 'selected' : ''}`}
         onClick={(e) => onTagClick(sourceTag, e)}
+        onKeyDown={(e) => handleTagChipKeyDown(sourceTag, e)}
         title={sourceDisplay || sourceApp}
       >
         <span>{sourceApp}</span>
@@ -115,8 +138,11 @@ function ItemTags({
     tagNodes.push(
       <span
         key={`ai-${idx}-${displayTag}`}
+        role="button"
+        tabIndex={0}
         className={`tag ai-tag ${selectedTags.includes(tag) ? 'selected' : ''}`}
         onClick={(e) => onTagClick(tag, e)}
+        onKeyDown={(e) => handleTagChipKeyDown(tag, e)}
         title={t('item.clickToFilterAI')}
       >
         <span>{displayTag}</span>
@@ -134,6 +160,7 @@ function ItemTags({
           setActiveSuggestionIndex(-1);
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             if (suggestionCandidates.length === 0) return;
             e.preventDefault();
@@ -174,6 +201,8 @@ function ItemTags({
         }}
       />
       <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           if (activeSuggestion) {
             onAddTagToItem(item, activeSuggestion);
@@ -185,27 +214,34 @@ function ItemTags({
         }}
         className="tag-btn-confirm"
         title={t('item.confirmTag')}
+        aria-label={t('item.confirmTag')}
         disabled={!canSubmitTag}
       >
         <Check size={10} />
       </button>
       <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
         onClick={onCancelAddTag}
         className="tag-btn-cancel"
         title={t('item.cancelTag')}
+        aria-label={t('item.cancelTag')}
       >
         <X size={10} />
       </button>
       {suggestionCandidates.length > 0 && (
-        <div className="tag-suggestions" ref={suggestionsRef}>
+        <div
+          className="tag-suggestions"
+          ref={suggestionsRef}
+          onMouseDown={(e) => e.preventDefault()}
+        >
           {suggestionCandidates.map((tag, idx) => (
             <div
-              key={idx}
+              key={tag}
               data-suggestion-index={idx}
-              className={`tag-suggestion-item ${activeSuggestionIndex === idx ? 'active' : ''}`}
+              className={`tag-suggestion-item ${effectiveActiveSuggestionIndex === idx ? 'active' : ''}`}
               onClick={() => onAddTagToItem(item, tag)}
               onMouseEnter={() => setActiveSuggestionIndex(idx)}
-              onMouseDown={(e) => e.preventDefault()}
             >
               <Tag size={12} className="tag-suggestion-icon" />
               {tag}
@@ -223,6 +259,7 @@ function ItemTags({
         onStartAddTag(item, e);
       }}
       title={t('item.addTag')}
+      aria-label={t('item.addTag')}
     >
       +
     </button>

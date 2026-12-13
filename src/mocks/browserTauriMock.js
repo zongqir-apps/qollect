@@ -9,12 +9,6 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
   console.log('[BrowserMock] Tauri native runtime not detected. Initializing Browser Dev Mock Shield...');
 
   const STORAGE_KEY_ITEMS = 'qollect.mock.items.v7';
-  const STORAGE_KEY_WORKBENCHES = 'qollect.mock.workbenches.v7';
-
-  const defaultMockWorkbenches = [
-    { id: 'default', name: '默认工作台', is_default: true, sort_order: 0 },
-    { id: 'wb_demo', name: '项目灵感', is_default: false, sort_order: 1 },
-  ];
 
   const defaultMockItems = [
     {
@@ -72,6 +66,12 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
     },
   ];
 
+  const saveMockItems = (items) => {
+    try {
+      localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(items));
+    } catch {}
+  };
+
   const loadMockItems = () => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY_ITEMS);
@@ -81,33 +81,11 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
     return defaultMockItems;
   };
 
-  const saveMockItems = (items) => {
-    try {
-      localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(items));
-    } catch {}
-  };
-
-  const loadMockWorkbenches = () => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY_WORKBENCHES);
-      if (raw) return JSON.parse(raw);
-    } catch {}
-    saveMockWorkbenches(defaultMockWorkbenches);
-    return defaultMockWorkbenches;
-  };
-
-  const saveMockWorkbenches = (wb) => {
-    try {
-      localStorage.setItem(STORAGE_KEY_WORKBENCHES, JSON.stringify(wb));
-    } catch {}
-  };
-
   // Event dispatchers in memory
   const eventListeners = new Map();
 
   const mockInvoke = async (cmd, args = {}) => {
     const items = loadMockItems();
-    const workbenches = loadMockWorkbenches();
 
     switch (cmd) {
       case 'get_recent_items':
@@ -117,40 +95,11 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
       case 'get_more_items':
         return [];
 
-      case 'get_workbench_pinned_items': {
-        const targetWb = args.workbenchId || 'default';
-        return items.filter((i) => Boolean(i.is_pinned) && ((i.workbench_id || 'default') === targetWb));
-      }
-
       case 'get_collection_favorite_items':
         return items.filter((i) => Boolean(i.is_favorite));
 
-      case 'get_workbenches':
-        return workbenches;
-
-      case 'create_workbench': {
-        const newWb = {
-          id: `wb_${Date.now()}`,
-          name: args.name || '新工作台',
-          is_default: false,
-          sort_order: workbenches.length,
-        };
-        const updated = [...workbenches, newWb];
-        saveMockWorkbenches(updated);
-        return newWb;
-      }
-
-      case 'rename_workbench': {
-        const updated = workbenches.map((w) => (w.id === args.id ? { ...w, name: args.name } : w));
-        saveMockWorkbenches(updated);
+      case 'reorder_collection_favorite_items':
         return true;
-      }
-
-      case 'delete_workbench': {
-        const updated = workbenches.filter((w) => w.id !== args.id);
-        saveMockWorkbenches(updated);
-        return true;
-      }
 
       case 'add_clipboard_item_manual':
       case 'add_quick_note': {
@@ -159,8 +108,7 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
           type_: args.contentType || 'text',
           content: args.content || '',
           user_note: '',
-          is_pinned: true,
-          workbench_id: args.workbenchId || 'default',
+          is_pinned: false,
           is_favorite: Boolean(args.autoFavorite),
           created_at: Math.floor(Date.now() / 1000),
           updated_at: Math.floor(Date.now() / 1000),
@@ -178,40 +126,15 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
         return true;
       }
 
-      case 'pin_item': {
-        const targetWb = args.workbenchId || 'default';
-        const updated = items.map((i) =>
-          i.id === args.id ? { ...i, is_pinned: true, workbench_id: targetWb } : i
-        );
-        saveMockItems(updated);
-        return true;
-      }
-
-      case 'unpin_item': {
-        const updated = items.map((i) =>
-          i.id === args.id ? { ...i, is_pinned: false, workbench_id: null } : i
-        );
-        saveMockItems(updated);
-        return true;
-      }
-
-      case 'toggle_pin_item': {
-        const targetWb = args.workbenchId || 'default';
-        const target = items.find((i) => i.id === args.id);
-        const nextPinned = target ? !target.is_pinned : true;
-        const updated = items.map((i) =>
-          i.id === args.id ? { ...i, is_pinned: nextPinned, workbench_id: nextPinned ? targetWb : null } : i
-        );
-        saveMockItems(updated);
-        return nextPinned;
-      }
-
       case 'toggle_favorite_item': {
-        const updated = items.map((i) =>
-          i.id === args.id ? { ...i, is_favorite: !i.is_favorite } : i
-        );
+        let nextFavorite = false;
+        const updated = items.map((i) => {
+          if (i.id !== args.id) return i;
+          nextFavorite = !i.is_favorite;
+          return { ...i, is_favorite: nextFavorite };
+        });
         saveMockItems(updated);
-        return true;
+        return nextFavorite;
       }
 
       case 'delete_item': {
@@ -219,9 +142,6 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
         saveMockItems(updated);
         return true;
       }
-
-      case 'reorder_workbench_pinned_items':
-        return true;
 
       case 'search_items':
       case 'search_items_with_filters':
@@ -277,10 +197,7 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
           language: 'zh-CN',
           theme_mode: 'system',
           accent_color: 'blue',
-          auto_start: false,
-          history_retention_days: 30,
-          max_history_items: 2000,
-          max_pinned_items: 50,
+          autostart_enabled: false,
           workbench_panel_enabled: true,
           auto_paste_on_double_click: false,
           copy_on_select_enabled: false,
@@ -288,12 +205,15 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
           copy_on_select_smart_replace_enabled: true,
           copy_on_select_key_fallback_enabled: false,
           copy_qollect_source_items: true,
+          filter_noise_digits_enabled: true,
+          ignore_sensitive_clipboard_enabled: true,
+          collapse_duplicate_items_enabled: true,
           history_tag_shortcut_enabled: true,
+          text_chunk_splitter_enabled: false,
           auto_cleanup_enabled: true,
           cleanup_max_items: 2000,
           cleanup_max_age_days: 30,
           startup_favorites_view_enabled: false,
-          auto_layout_switch_enabled: true,
         };
 
       case 'update_general_config':
@@ -376,7 +296,8 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
 
       case 'get_share_config':
         return {
-          upload_service: 's3',
+          provider: 'Relay',
+          relay_url: 'https://qollect-share.zongqir.com',
         };
 
       case 'open_url':
@@ -388,10 +309,26 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
       case 'get_ai_config':
         return {
           enabled: false,
-          provider: 'SiliconFlow',
-          api_key: '',
-          model: 'Qwen/Qwen2.5-7B-Instruct',
+          current_provider: 'SiliconFlow',
+          credentials: {
+            siliconflow: {
+              api_key: '',
+              model: 'Qwen/Qwen2.5-7B-Instruct',
+            },
+          },
+          auto_translate_enabled: false,
+          translate_source_lang: 'en',
+          translate_target_lang: 'zh-CN',
         };
+
+      case 'get_lock_status':
+        return { has_password: false, is_locked: false };
+
+      case 'prepare_for_relaunch':
+        return true;
+
+      case 'was_launched_minimized':
+        return false;
 
       case 'plugin:process|relaunch':
         window.location.reload();
@@ -455,3 +392,5 @@ if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
 
   console.log('[BrowserMock] Shield activated successfully! Live mock data ready.');
 }
+
+export {};

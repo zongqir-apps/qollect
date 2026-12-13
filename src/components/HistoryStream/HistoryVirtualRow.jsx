@@ -1,17 +1,14 @@
 import { memo, useCallback } from 'react';
+import { shouldIgnoreCardDoubleClickTarget } from '../../utils/previewInteractionPolicy';
 import CompactCard from './CompactCard';
 
 function HistoryVirtualRow({
   item,
   index,
   searchExplain,
-  isSelected,
   isMultiSelected,
   isSelectionMode,
-  isFocused,
   rowGap,
-  copiedItemId,
-  copyFeedbackSource,
   timeTick,
   onCardClick,
   onCardDoubleClick,
@@ -40,7 +37,9 @@ function HistoryVirtualRow({
       data-item-id={item.id}
       style={{ paddingBottom: `${rowGap}px` }}
       onMouseDownCapture={(e) => {
+        if (e.button !== 0) return;
         if (!(e.ctrlKey || e.metaKey || e.shiftKey)) return;
+        if (shouldIgnoreCardDoubleClickTarget(e.target, e.currentTarget)) return;
         e.stopPropagation();
         e.preventDefault();
         onCardClick(item, index, e);
@@ -61,11 +60,9 @@ function HistoryVirtualRow({
     >
       <CompactCard
         item={item}
-        isSelected={isSelected}
+        index={index}
         isMultiSelected={isMultiSelected}
         isSelectionMode={isSelectionMode}
-        isFocused={isFocused}
-        isCopied={copiedItemId === item.id && copyFeedbackSource === 'history'}
         timeTick={timeTick}
         searchExplain={searchExplain}
         supportsNativeExternalDrag={supportsNativeExternalDrag}

@@ -4,16 +4,19 @@ import { Check, Palette, X } from 'lucide-react';
 import { saveQuickNote } from '../services/quickNoteService';
 import { QUICK_INPUT_SOURCE } from '../utils/sourceConstants';
 import useAppStore from '../store/useAppStore';
-import { QUICK_NOTE_DRAFT_STORAGE_KEY } from '../constants/storageKeys';
-
-const DRAFT_KEY = QUICK_NOTE_DRAFT_STORAGE_KEY;
-const NOTE_COLOR_KEY = 'qollect-quick-note-color-v1';
-const GLASS_STORAGE_KEY = 'qollect-glass-opacity';
-const GLASS_OPACITY_EVENT = 'qollect:glass-opacity-changed';
-const GLASS_DEFAULT = 1.0;
-const GLASS_MIN = 0.05;
-const GLASS_MAX = 1.0;
-const GLASS_STEP = 0.03;
+import {
+  QUICK_NOTE_COLOR_STORAGE_KEY,
+  QUICK_NOTE_DRAFT_STORAGE_KEY,
+} from '../constants/storageKeys';
+import {
+  safeGetStorageItem,
+  safeRemoveStorageItem,
+  safeSetStorageItem,
+} from '../utils/safeStorage';
+import useGlassOpacityWheel from '../hooks/useGlassOpacityWheel';
+import useIsMounted from './hooks/useIsMounted';
+import useModalLayer from './hooks/useModalLayer';
+import GlassIndicator from './shared/GlassIndicator';
 
 const NOTE_COLORS = [
   {
@@ -22,39 +25,39 @@ const NOTE_COLORS = [
     fg: 'var(--text-primary)',
     muted: 'var(--text-secondary)',
     placeholder: 'var(--text-tertiary)',
-    swatch: '#d7dbe3',
+    swatch: 'var(--quick-note-swatch-default)',
   },
   {
     id: 'amber',
-    bg: 'rgba(255, 244, 214, calc(var(--glass-opacity) * 0.96))',
-    fg: '#5f4300',
-    muted: '#866319',
-    placeholder: '#ab8740',
-    swatch: '#f2bf4b',
+    bg: 'var(--quick-note-amber-bg)',
+    fg: 'var(--quick-note-amber-fg)',
+    muted: 'var(--quick-note-amber-muted)',
+    placeholder: 'var(--quick-note-amber-placeholder)',
+    swatch: 'var(--quick-note-swatch-amber)',
   },
   {
     id: 'mint',
-    bg: 'rgba(228, 248, 236, calc(var(--glass-opacity) * 0.96))',
-    fg: '#1e5031',
-    muted: '#427155',
-    placeholder: '#6d927b',
-    swatch: '#59b87d',
+    bg: 'var(--quick-note-mint-bg)',
+    fg: 'var(--quick-note-mint-fg)',
+    muted: 'var(--quick-note-mint-muted)',
+    placeholder: 'var(--quick-note-mint-placeholder)',
+    swatch: 'var(--quick-note-swatch-mint)',
   },
   {
     id: 'sky',
-    bg: 'rgba(232, 242, 255, calc(var(--glass-opacity) * 0.96))',
-    fg: '#21456f',
-    muted: '#486a94',
-    placeholder: '#7694b8',
-    swatch: '#67a5ff',
+    bg: 'var(--quick-note-sky-bg)',
+    fg: 'var(--quick-note-sky-fg)',
+    muted: 'var(--quick-note-sky-muted)',
+    placeholder: 'var(--quick-note-sky-placeholder)',
+    swatch: 'var(--quick-note-swatch-sky)',
   },
   {
     id: 'rose',
-    bg: 'rgba(252, 236, 241, calc(var(--glass-opacity) * 0.96))',
-    fg: '#6a3145',
-    muted: '#91586c',
-    placeholder: '#bc8799',
-    swatch: '#e786a5',
+    bg: 'var(--quick-note-rose-bg)',
+    fg: 'var(--quick-note-rose-fg)',
+    muted: 'var(--quick-note-rose-muted)',
+    placeholder: 'var(--quick-note-rose-placeholder)',
+    swatch: 'var(--quick-note-swatch-rose)',
   },
 ];
 
@@ -62,13 +65,19 @@ const normalizeNoteColorId = (value) => (
   NOTE_COLORS.some((color) => color.id === value) ? value : 'default'
 );
 
-const clampGlassOpacity = (value) => (
-  Math.round(Math.min(Math.max(value, GLASS_MIN), GLASS_MAX) * 100) / 100
-);
-
-const applyGlassOpacity = (value) => {
-  document.documentElement.style.setProperty('--glass-opacity', value);
+const readDraftContent = (hasPassword) => {
+  if (hasPassword) return '';
+  const rawDraft = safeGetStorageItem(QUICK_NOTE_DRAFT_STORAGE_KEY, '');
+  return typeof rawDraft === 'string' ? rawDraft : '';
 };
+
+const shouldIgnoreOverlayWheel = (target) => (
+  target instanceof HTMLElement
+  && Boolean(
+    target.closest('.quick-note-card-textarea')
+    || target.closest('.quick-note-color-panel'),
+  )
+);
 
 function QuickNoteOverlay({
   isOpen,
@@ -79,93 +88,80 @@ function QuickNoteOverlay({
   const { t } = useTranslation();
   const hasPassword = useAppStore((s) => s.hasPassword);
   const textareaRef = useRef(null);
+  const dialogRef = useRef(null);
   const colorPanelRef = useRef(null);
-  const [content, setContent] = useState('');
-  const [noteColor, setNoteColor] = useState(() => {
-    try {
-      return normalizeNoteColorId(localStorage.getItem(NOTE_COLOR_KEY));
-    } catch {
-      return 'default';
-    }
-  });
+  const overlayRef = useRef(null);
+  const mountedRef = useIsMounted();
+
+  const [prevOpenSync, setPrevOpenSync] = useState({ isOpen, hasPassword });
+  const [content, setContent] = useState(() => (isOpen ? readDraftContent(hasPassword) : ''));
+  const [noteColor, setNoteColor] = useState(() => (
+    normalizeNoteColorId(safeGetStorageItem(QUICK_NOTE_COLOR_STORAGE_KEY, 'default'))
+  ));
   const [showColorPanel, setShowColorPanel] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
-  const [glassOpacity, setGlassOpacity] = useState(() => {
-    const raw = Number.parseFloat(localStorage.getItem(GLASS_STORAGE_KEY) || '');
-    return Number.isFinite(raw) ? clampGlassOpacity(raw) : GLASS_DEFAULT;
+
+  const { glassOpacity, showIndicator: showGlassIndicator } = useGlassOpacityWheel({
+    targetRef: overlayRef,
+    enabled: isOpen,
+    shouldIgnoreTarget: shouldIgnoreOverlayWheel,
   });
-  const [showGlassIndicator, setShowGlassIndicator] = useState(false);
-  const hideTimerRef = useRef(null);
+
+  if (prevOpenSync.isOpen !== isOpen || prevOpenSync.hasPassword !== hasPassword) {
+    setPrevOpenSync({ isOpen, hasPassword });
+    if (isOpen) {
+      setContent(readDraftContent(hasPassword));
+    } else {
+      setShowColorPanel(false);
+      setSaveError('');
+    }
+  }
+
+  useModalLayer({
+    isOpen,
+    containerRef: dialogRef,
+    onDismiss: () => {
+      if (showColorPanel) {
+        setShowColorPanel(false);
+        return;
+      }
+      if (!saving) {
+        onClose?.();
+      }
+    },
+    canDismiss: () => showColorPanel || !saving,
+    autoFocus: false,
+    priority: 10,
+  });
 
   useEffect(() => {
-    if (!isOpen) return;
-    let draft = '';
-    try {
-      if (hasPassword) {
-        localStorage.removeItem(DRAFT_KEY);
-      } else {
-        const rawDraft = localStorage.getItem(DRAFT_KEY);
-        draft = typeof rawDraft === 'string' ? rawDraft : '';
-      }
-      setContent(draft);
-    } catch {
-      setContent('');
+    if (!isOpen) return undefined;
+    if (hasPassword) {
+      safeRemoveStorageItem(QUICK_NOTE_DRAFT_STORAGE_KEY);
     }
     const timer = window.setTimeout(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(draft.length, draft.length);
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      const end = textarea.value.length;
+      textarea.setSelectionRange(end, end);
     }, 30);
     return () => window.clearTimeout(timer);
   }, [hasPassword, isOpen]);
 
   useEffect(() => {
-    if (isOpen) return;
-    setShowColorPanel(false);
-    setSaveError('');
-  }, [isOpen]);
-
-  useEffect(() => {
     if (!isOpen) return;
-    const trimmed = content.trim();
-    try {
-      if (trimmed && !hasPassword) {
-        localStorage.setItem(DRAFT_KEY, content);
-      } else {
-        localStorage.removeItem(DRAFT_KEY);
-      }
-    } catch {
-      // Ignore storage failures.
+    if (content.trim() && !hasPassword) {
+      safeSetStorageItem(QUICK_NOTE_DRAFT_STORAGE_KEY, content);
+    } else {
+      safeRemoveStorageItem(QUICK_NOTE_DRAFT_STORAGE_KEY);
     }
   }, [content, hasPassword, isOpen]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(NOTE_COLOR_KEY, noteColor);
-    } catch {
-      // Ignore storage failures.
-    }
+    safeSetStorageItem(QUICK_NOTE_COLOR_STORAGE_KEY, noteColor);
   }, [noteColor]);
-
-  useEffect(() => {
-    applyGlassOpacity(glassOpacity);
-    localStorage.setItem(GLASS_STORAGE_KEY, String(glassOpacity));
-  }, [glassOpacity]);
-
-  useEffect(() => {
-    const handleGlassSync = (event) => {
-      const nextValue = Number(event?.detail);
-      if (!Number.isFinite(nextValue)) return;
-      const clamped = clampGlassOpacity(nextValue);
-      setGlassOpacity((prev) => (prev === clamped ? prev : clamped));
-    };
-    window.addEventListener(GLASS_OPACITY_EVENT, handleGlassSync);
-    return () => window.removeEventListener(GLASS_OPACITY_EVENT, handleGlassSync);
-  }, []);
-
-  useEffect(() => () => {
-    clearTimeout(hideTimerRef.current);
-  }, []);
 
   useEffect(() => {
     if (!isOpen || !showColorPanel) return undefined;
@@ -180,32 +176,10 @@ function QuickNoteOverlay({
     return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [isOpen, showColorPanel]);
 
-  useEffect(() => {
-    if (!isOpen) return undefined;
-
-    const handleWindowKeyDown = (event) => {
-      if (event.key !== 'Escape' || saving) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose?.();
-    };
-
-    window.addEventListener('keydown', handleWindowKeyDown, true);
-    return () => window.removeEventListener('keydown', handleWindowKeyDown, true);
-  }, [isOpen, onClose, saving]);
-
   const activeColor = useMemo(
     () => NOTE_COLORS.find((color) => color.id === noteColor) || NOTE_COLORS[0],
     [noteColor],
   );
-
-  const clearDraft = useCallback(() => {
-    try {
-      localStorage.removeItem(DRAFT_KEY);
-    } catch {
-      // Ignore storage failures.
-    }
-  }, []);
 
   const handleSave = useCallback(async () => {
     const trimmed = content.trim();
@@ -217,67 +191,40 @@ function QuickNoteOverlay({
       await saveQuickNote(trimmed, QUICK_INPUT_SOURCE, {
         autoFavorite: true,
       });
-      clearDraft();
+      safeRemoveStorageItem(QUICK_NOTE_DRAFT_STORAGE_KEY);
+      if (!mountedRef.current) return;
       setContent('');
       setShowColorPanel(false);
       onSaved?.();
     } catch (error) {
+      if (!mountedRef.current) return;
       const message = typeof error === 'string' ? error : (error?.message || String(error));
       setSaveError(t('quickInput.failed', { error: message }));
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
-  }, [clearDraft, content, onSaved, saving, t]);
+  }, [content, mountedRef, onSaved, saving, t]);
 
   const handleTextareaKeyDown = useCallback((event) => {
     if (event.nativeEvent?.isComposing || event.isComposing || event.keyCode === 229) {
-      return;
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!saving) {
-        onClose?.();
-      }
       return;
     }
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       void handleSave();
     }
-  }, [handleSave, onClose, saving]);
-
-  const handleOverlayWheel = useCallback((event) => {
-    const target = event.target;
-    if (
-      target instanceof HTMLElement
-      && (
-        target.closest('.quick-note-card-textarea')
-        || target.closest('.quick-note-color-panel')
-      )
-    ) {
-      return;
-    }
-
-    event.preventDefault();
-    setGlassOpacity((prev) => {
-      const delta = event.deltaY > 0 ? -GLASS_STEP : GLASS_STEP;
-      const next = clampGlassOpacity(prev + delta);
-      window.dispatchEvent(new CustomEvent(GLASS_OPACITY_EVENT, { detail: next }));
-      return next;
-    });
-    setShowGlassIndicator(true);
-    clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = setTimeout(() => setShowGlassIndicator(false), 800);
-  }, []);
+  }, [handleSave]);
 
   if (!isOpen) return null;
 
   return (
     <div
+      ref={overlayRef}
       className={`quick-note-overlay ${isMiniMode ? 'mini' : ''}`.trim()}
+      data-modal-overlay="true"
       role="presentation"
-      onWheel={handleOverlayWheel}
       onClick={() => {
         if (!saving) {
           onClose?.();
@@ -285,10 +232,12 @@ function QuickNoteOverlay({
       }}
     >
       <section
+        ref={dialogRef}
         className="quick-note-card"
         role="dialog"
         aria-modal="true"
         aria-label={t('quickInput.title')}
+        tabIndex={-1}
         style={{
           '--quick-note-card-bg': activeColor.bg,
           '--quick-note-card-fg': activeColor.fg,
@@ -305,15 +254,11 @@ function QuickNoteOverlay({
               </span>
             </div>
             {showGlassIndicator && (
-              <div className="glass-indicator quick-note-glass-indicator" data-tauri-drag-region="false">
-                <div className="glass-indicator-track">
-                  <div
-                    className="glass-indicator-fill"
-                    style={{ width: `${((glassOpacity - GLASS_MIN) / (GLASS_MAX - GLASS_MIN)) * 100}%` }}
-                  />
-                </div>
-                <span className="glass-indicator-value">{Math.round(glassOpacity * 100)}%</span>
-              </div>
+              <GlassIndicator
+                opacity={glassOpacity}
+                className="quick-note-glass-indicator"
+                noDrag
+              />
             )}
             <div className="quick-note-card-drag-hitbox" data-tauri-drag-region aria-hidden="true" />
           </div>
@@ -328,6 +273,7 @@ function QuickNoteOverlay({
                 className="quick-note-icon-btn"
                 title={t('quickInput.colorPanel')}
                 aria-label={t('quickInput.colorPanel')}
+                aria-expanded={showColorPanel}
                 data-tauri-drag-region="false"
                 onClick={() => setShowColorPanel((prev) => !prev)}
               >
@@ -341,7 +287,8 @@ function QuickNoteOverlay({
                       type="button"
                       className={`quick-note-color-dot ${noteColor === color.id ? 'active' : ''}`}
                       style={{ '--quick-note-dot': color.swatch }}
-                      aria-label={color.id}
+                      title={t(`quickInput.colors.${color.id}`, { defaultValue: color.id })}
+                      aria-label={t(`quickInput.colors.${color.id}`, { defaultValue: color.id })}
                       data-tauri-drag-region="false"
                       onClick={() => {
                         setNoteColor(color.id);

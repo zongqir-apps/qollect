@@ -4,6 +4,9 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import useAppStore from '../../store/useAppStore';
 import { WINDOW_MODE_STORAGE_KEY } from '../../constants/storageKeys';
+import { safeSetStorageItem } from '../../utils/safeStorage';
+import useIsMounted from '../hooks/useIsMounted';
+import useModalLayer from '../hooks/useModalLayer';
 import './GuidedTour.css';
 
 const NORMAL_SIZE = { width: 800, height: 600 };
@@ -28,7 +31,9 @@ function getTargetRect(selector) {
   if (!selector) return null;
   const el = document.querySelector(selector);
   if (!el) return null;
-  return el.getBoundingClientRect();
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return null;
+  return rect;
 }
 
 function calcTooltipPos(rect, placement, tooltipEl) {
@@ -81,38 +86,15 @@ function GuidedTour() {
   const prevTourStep = useAppStore((s) => s.prevTourStep);
   const completeTour = useAppStore((s) => s.completeTour);
   const setShowSettings = useAppStore((s) => s.setShowSettings);
-
+  const setIsMiniMode = useAppStore((s) => s.setIsMiniMode);
+  const setRightPanelEnabled = useAppStore((s) => s.setRightPanelEnabled);
   const isMiniMode = useAppStore((s) => s.isMiniMode);
 
-  const executeStepAction = useCallback(async (stepDef) => {
-    if (stepDef?.action === 'exitMini') {
-      try {
-        const appWindow = getCurrentWindow();
-        await appWindow.setSize(new LogicalSize(NORMAL_SIZE.width, NORMAL_SIZE.height));
-        localStorage.setItem(WINDOW_MODE_STORAGE_KEY, 'normal');
-        useAppStore.setState({ isMiniMode: false, workbenchPanelEnabled: true });
-      } catch (error) {
-        console.error('failed to exit mini mode during tour:', error);
-      }
-    } else if (stepDef?.action === 'showPanel') {
-      useAppStore.setState({ workbenchPanelEnabled: true });
-    }
-  }, []);
-
-  const handleNext = useCallback(() => {
-    const currentStep = TOUR_STEPS[useAppStore.getState().tourStep];
-    if (currentStep?.action) {
-      executeStepAction(currentStep);
-    }
-    if (tourStep === TOUR_STEPS.length - 1) {
-      completeTour();
-    } else {
-      nextTourStep();
-    }
-  }, [tourStep, executeStepAction, completeTour, nextTourStep]);
-
-  const [spotlightRect, setSpotlightRect] = useState(null);
+  const mountedRef = useIsMounted();
+  const advancingRef = useRef(false);
+  const dialogRef = useRef(null);
   const tooltipRef = useRef(null);
+  const [spotlightRect, setSpotlightRect] = useState(null);
   const [tooltipPos, setTooltipPos] = useState({ top: 0, left: 0 });
   const [tooltipReady, setTooltipReady] = useState(false);
   const prevStepRef = useRef(tourStep);
@@ -120,6 +102,51 @@ function GuidedTour() {
   const step = TOUR_STEPS[tourStep];
   const isLastStep = tourStep === TOUR_STEPS.length - 1;
   const isCenterStep = step?.placement === 'center';
+
+  useModalLayer({
+    isOpen: Boolean(step),
+    containerRef: dialogRef,
+    onDismiss: completeTour,
+    autoFocus: true,
+    priority: 25,
+  });
+
+  const executeStepAction = useCallback(async (stepDef) => {
+    if (stepDef?.action === 'exitMini') {
+      try {
+        const appWindow = getCurrentWindow();
+        await appWindow.setSize(new LogicalSize(NORMAL_SIZE.width, NORMAL_SIZE.height));
+        safeSetStorageItem(WINDOW_MODE_STORAGE_KEY, 'normal');
+        if (!mountedRef.current) return;
+        setIsMiniMode(false);
+        setRightPanelEnabled(true);
+      } catch (error) {
+        console.error('failed to exit mini mode during tour:', error);
+      }
+    } else if (stepDef?.action === 'showPanel') {
+      setRightPanelEnabled(true);
+    }
+  }, [mountedRef, setIsMiniMode, setRightPanelEnabled]);
+
+  const handleNext = useCallback(async () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    try {
+      const currentStepIndex = useAppStore.getState().tourStep;
+      const currentStep = TOUR_STEPS[currentStepIndex];
+      if (currentStep?.action) {
+        await executeStepAction(currentStep);
+      }
+      if (!mountedRef.current || !useAppStore.getState().tourActive) return;
+      if (currentStepIndex === TOUR_STEPS.length - 1) {
+        completeTour();
+      } else {
+        nextTourStep();
+      }
+    } finally {
+      advancingRef.current = false;
+    }
+  }, [completeTour, executeStepAction, mountedRef, nextTourStep]);
 
   const updatePositions = useCallback(() => {
     if (!step) return;
@@ -148,28 +175,22 @@ function GuidedTour() {
     setTooltipReady(true);
   }, [step, isCenterStep]);
 
-  // Recalculate on step change and resize
   useEffect(() => {
     const prevStep = prevStepRef.current;
     const movedBackward = tourStep < prevStep;
     prevStepRef.current = tourStep;
 
-    // Only auto-skip action steps when moving forward.
-    // If user clicks "prev", keep the step visible instead of forcing jump.
     if (!movedBackward) {
-      // Skip exitMini step if already in normal mode
       if (step?.action === 'exitMini' && !useAppStore.getState().isMiniMode) {
         nextTourStep();
-        return;
+        return undefined;
       }
-      // Skip showPanel step if panel is already open
-      if (step?.action === 'showPanel' && useAppStore.getState().workbenchPanelEnabled) {
+      if (step?.action === 'showPanel' && useAppStore.getState().rightPanelEnabled) {
         nextTourStep();
-        return;
+        return undefined;
       }
     }
     setTooltipReady(false);
-    // Small delay to let DOM settle (e.g. panel might be opening)
     const timer = setTimeout(updatePositions, 80);
     window.addEventListener('resize', updatePositions);
     return () => {
@@ -178,36 +199,37 @@ function GuidedTour() {
     };
   }, [tourStep, step, nextTourStep, updatePositions]);
 
-  // Re-measure after tooltip mounts so position accounts for actual size
   useEffect(() => {
     if (tooltipRef.current && !isCenterStep) {
       const raf = requestAnimationFrame(updatePositions);
       return () => cancelAnimationFrame(raf);
     }
+    return undefined;
   }, [tourStep, isCenterStep, updatePositions]);
 
-  // Auto-advance when user clicks mini button to exit mini mode during the exitMini step
   const prevMiniModeRef = useRef(isMiniMode);
   useEffect(() => {
     const wasMini = prevMiniModeRef.current;
     prevMiniModeRef.current = isMiniMode;
-    // Only advance if user actually toggled from mini to normal during this step
     if (step?.action === 'exitMini' && wasMini && !isMiniMode) {
       nextTourStep();
     }
   }, [isMiniMode, step, nextTourStep]);
 
-  // Keyboard navigation
+  // Arrow/Enter step navigation (Escape is handled centrally by useModalLayer)
   useEffect(() => {
     const handleKey = (e) => {
-      if (e.key === 'Escape') {
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.nativeEvent?.isComposing) return;
+      if (e.key === 'ArrowRight') {
         e.preventDefault();
         e.stopPropagation();
-        completeTour();
-      } else if (e.key === 'ArrowRight' || e.key === 'Enter') {
+        void handleNext();
+      } else if (e.key === 'Enter') {
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (targetEl?.closest('button, a')) return;
         e.preventDefault();
         e.stopPropagation();
-        handleNext();
+        void handleNext();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         e.stopPropagation();
@@ -216,17 +238,21 @@ function GuidedTour() {
     };
     window.addEventListener('keydown', handleKey, true);
     return () => window.removeEventListener('keydown', handleKey, true);
-  }, [handleNext, completeTour, prevTourStep]);
+  }, [handleNext, prevTourStep]);
 
   const handleGoSettings = () => {
     completeTour();
-    setTimeout(() => setShowSettings(true, 'ai'), 300);
+    setTimeout(() => {
+      const state = useAppStore.getState();
+      if (!state.lockStatusLoaded || (state.isLocked && state.hasPassword)) return;
+      setShowSettings(true, 'ai');
+    }, 300);
   };
 
   if (!step) return null;
 
   const progressDots = (
-    <div className="tour-progress">
+    <div className="tour-progress" aria-label={t('tour.stepOf', { current: tourStep + 1, total: TOUR_STEPS.length })}>
       {TOUR_STEPS.map((_, i) => (
         <span key={i} className={`tour-progress-dot${i === tourStep ? ' active' : ''}`} />
       ))}
@@ -235,15 +261,16 @@ function GuidedTour() {
 
   const navButtons = (
     <div className="tour-nav">
-      <button className="tour-nav-skip" onClick={completeTour}>{t('tour.skip')}</button>
+      <button type="button" className="tour-nav-skip" onClick={completeTour}>{t('tour.skip')}</button>
       {progressDots}
-      <div style={{ display: 'flex', gap: 6 }}>
+      <div className="tour-nav-actions">
         {tourStep > 0 && (
-          <button className="tour-nav-btn" onClick={prevTourStep}>{t('tour.prev')}</button>
+          <button type="button" className="tour-nav-btn" onClick={prevTourStep}>{t('tour.prev')}</button>
         )}
         <button
+          type="button"
           className="tour-nav-btn primary"
-          onClick={handleNext}
+          onClick={() => void handleNext()}
         >
           {isLastStep ? t('tour.done') : t('tour.next')}
         </button>
@@ -251,48 +278,58 @@ function GuidedTour() {
     </div>
   );
 
-  // Build four mask panels around the spotlight hole
   const maskPanels = spotlightRect ? (
     <>
-      {/* Top */}
       <div className="tour-mask-panel" style={{ top: 0, left: 0, right: 0, height: Math.max(0, spotlightRect.top) }} />
-      {/* Bottom */}
       <div className="tour-mask-panel" style={{ top: spotlightRect.top + spotlightRect.height, left: 0, right: 0, bottom: 0 }} />
-      {/* Left */}
       <div className="tour-mask-panel" style={{ top: spotlightRect.top, left: 0, width: Math.max(0, spotlightRect.left), height: spotlightRect.height }} />
-      {/* Right */}
       <div className="tour-mask-panel" style={{ top: spotlightRect.top, left: spotlightRect.left + spotlightRect.width, right: 0, height: spotlightRect.height }} />
     </>
   ) : (
     <div className="tour-mask-panel" style={{ inset: 0 }} />
   );
 
-  // Center card for centered steps or spotlight steps whose target is not currently mounted
   if (isCenterStep || (tooltipReady && !spotlightRect)) {
     return (
-      <div className="tour-overlay">
+      <div className="tour-overlay" data-modal-overlay="true">
         <div className="tour-mask-panel" style={{ inset: 0 }} />
-        <div className="tour-tooltip-center" onClick={(e) => e.stopPropagation()}>
-          <div className="tour-tooltip-title">{t(step.titleKey)}</div>
-          <div className="tour-tooltip-desc">{t(step.descKey)}</div>
-          {step.showSettingsCta && (
-            <button className="tour-go-settings-btn" onClick={handleGoSettings}>
-              {t('tour.step4GoSettings')}
-            </button>
-          )}
-          {navButtons}
+        <div
+          ref={dialogRef}
+          className="tour-tooltip-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t(step.titleKey)}
+          tabIndex={-1}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="tour-tooltip-body">
+            <div className="tour-tooltip-title">{t(step.titleKey)}</div>
+            <div className="tour-tooltip-desc">{t(step.descKey)}</div>
+            {step.showSettingsCta && (
+              <button type="button" className="tour-go-settings-btn" onClick={handleGoSettings}>
+                {t('tour.step4GoSettings')}
+              </button>
+            )}
+            {navButtons}
+          </div>
         </div>
       </div>
     );
   }
 
-  // Normal spotlight + tooltip step
   return (
-    <div className="tour-overlay">
+    <div className="tour-overlay" data-modal-overlay="true">
       {maskPanels}
       <div
-        ref={tooltipRef}
+        ref={(node) => {
+          tooltipRef.current = node;
+          dialogRef.current = node;
+        }}
         className="tour-tooltip"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(step.titleKey)}
+        tabIndex={-1}
         data-placement={step.placement}
         style={{
           top: tooltipPos.top,
@@ -302,9 +339,11 @@ function GuidedTour() {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="tour-tooltip-arrow" />
-        <div className="tour-tooltip-title">{t(step.titleKey)}</div>
-        <div className="tour-tooltip-desc">{t(step.descKey)}</div>
-        {navButtons}
+        <div className="tour-tooltip-body">
+          <div className="tour-tooltip-title">{t(step.titleKey)}</div>
+          <div className="tour-tooltip-desc">{t(step.descKey)}</div>
+          {navButtons}
+        </div>
       </div>
     </div>
   );
