@@ -118,6 +118,7 @@ npm run build
       1. 安装包 + 签名
       2. `latest.json`
       3. `release-notes.json`
+   5. 官网零 Token 自动同步：`qollect-site` 浏览器端会自动实时拉取最新版本与 `release-notes.json`（优先 R2，CORS 兜底 GitHub），同时 `qollect-site` 的 GitHub Actions 每 6 小时巡检一次 `dl.zongqir.com/latest.json`，仅当线上静态页面落后于最新版本时才自动重建并发布 GitHub Pages（无需配置任何跨仓 PAT）。
 
 若需手动触发，应在 GitHub Actions 页面执行对应 workflow，而不是运行本地发布脚本。
 
