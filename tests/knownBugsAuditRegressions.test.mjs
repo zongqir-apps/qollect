@@ -12,7 +12,6 @@ import {
   parseCurl,
   tokenizeShellCommand,
   formatAsCleanCurl,
-  generatePythonCode,
 } from '../src/utils/curlParser.js';
 import { pathRule } from '../src/utils/transforms/rules/pathRule.js';
 import { renderMarkdownToHtml } from '../src/utils/markdownRenderer.js';
@@ -90,9 +89,7 @@ test('lockAppState and resetRuntimeStateAfterDataReset clear sensitive compare, 
     items: [{ id: '1', content: 'secret' }],
     itemsById: new Map([['1', { id: '1' }]]),
     previewItem: { id: '1' },
-    compareCandidateIds: ['1', '2'],
-    compareItemIds: ['1', '2'],
-    compareSourceItems: [{ id: '1' }, { id: '2' }],
+    compareModalItems: [{ id: '1' }, { id: '2' }],
     searchQuery: 'password',
     debouncedSearchQuery: 'password',
     collectionSearchQuery: 'secret',
@@ -118,7 +115,7 @@ test('lockAppState and resetRuntimeStateAfterDataReset clear sensitive compare, 
   assert.equal(lockedState.showSettings, false);
   assert.equal(lockedState.showEditModal, false);
   assert.deepEqual(lockedState.items, []);
-  assert.deepEqual(lockedState.compareSourceItems, []);
+  assert.equal(lockedState.compareModalItems, null);
   assert.equal(lockedState.searchQuery, '');
   assert.equal(lockedState.collectionSearchQuery, '');
   assert.equal(lockedState.shareModalItem, null);
@@ -139,7 +136,7 @@ test('lockAppState and resetRuntimeStateAfterDataReset clear sensitive compare, 
   assert.equal(snapshotCleared, true);
   assert.equal(resetState.isLocked, false);
   assert.deepEqual(resetState.items, []);
-  assert.deepEqual(resetState.compareSourceItems, []);
+  assert.equal(resetState.compareModalItems, null);
   assert.equal(resetState.emailRelayConfig, null);
   assert.equal(resetState.aiEnabled, false);
 });
@@ -148,13 +145,10 @@ test('panelActions backFromPreview never leaves historyStreamEnabled false in id
   let state = {
     panelMode: 'preview',
     previewItem: { id: 'item-1' },
-    previewReturnMode: 'preview',
     previewReturnViewMode: 'right',
     rightPanelEnabled: true,
     historyStreamEnabled: false,
-    compareCandidateIds: [],
-    compareItemIds: [],
-    compareSourceItems: [],
+    compareModalItems: null,
     editingNoteId: 'item-1',
     editNote: 'draft',
     addingTagItemId: 'item-1',
@@ -215,15 +209,10 @@ test('curlParser preserves Bash literal ^ and \\d, parses attached short flags, 
   assert.equal(parsed.headers.find((h) => h.name === 'Referer')?.value, 'https://ref.test');
   assert.equal(parsed.rawBody, 'raw=1');
 
-  const pyCode = generatePythonCode(parsed);
-  assert.ok(pyCode.includes('requests.request("PROPFIND"'), `unexpected python output:\n${pyCode}`);
-
   const injected = parseCurl('curl -X "POST;rm -rf /" https://api.example.com/x');
   assert.ok(injected);
   const clean = formatAsCleanCurl(injected);
   assert.ok(clean.includes(`curl -X 'POST;RM -RF /'`), `expected quoted method, got: ${clean}`);
-  const injectedPy = generatePythonCode(injected);
-  assert.ok(injectedPy.includes('requests.request("POST;RM -RF /"'));
 });
 
 test('pathRule anchors drive boundaries without corrupting identifier prefixes', () => {

@@ -2,16 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildFavoriteItemIds,
-  buildPinnedItemIdsByWorkbench,
   parsePositiveOrder,
 } from '../src/store/modules/itemsIndex.js';
 import {
   parseCurl,
   formatAsCleanCurl,
-  generateFetchCode,
-  generatePythonCode,
 } from '../src/utils/curlParser.js';
-import { safeFormatSql } from '../src/utils/transforms/rules/sqlRule.js';
+import { resolveMatchingTransforms } from '../src/utils/transforms/index.js';
 import { parseQueryToJson } from '../src/utils/transforms/rules/urlParamsRule.js';
 import { safeUnescape } from '../src/utils/transforms/rules/unescapeRule.js';
 import { parseTsvToMarkdown } from '../src/utils/transforms/rules/tsvToMarkdownRule.js';
@@ -24,7 +21,7 @@ import {
   detectAndUpdateCodeLanguage,
 } from '../src/services/codeDetectionService.js';
 
-test('itemsIndex places null/0 favorite_order and pin_order AFTER positive orders', () => {
+test('itemsIndex places null/0 favorite_order AFTER positive orders', () => {
   assert.ok(Number.isNaN(parsePositiveOrder(null)));
   assert.ok(Number.isNaN(parsePositiveOrder(undefined)));
   assert.ok(Number.isNaN(parsePositiveOrder(0)));
@@ -38,17 +35,9 @@ test('itemsIndex places null/0 favorite_order and pin_order AFTER positive order
     { id: 'zero-order', is_favorite: true, favorite_order: 0, updated_at: 5000 },
   ];
   assert.deepEqual(buildFavoriteItemIds(favItems), ['ord-1', 'ord-2', 'unord-new', 'zero-order']);
-
-  const pinItems = [
-    { id: 'p-null', is_pinned: true, pin_order: null, workbench_id: 'default', pinned_at: 9000 },
-    { id: 'p-2', is_pinned: true, pin_order: 2, workbench_id: 'default', pinned_at: 10 },
-    { id: 'p-1', is_pinned: true, pin_order: 1, workbench_id: 'default', pinned_at: 5 },
-  ];
-  const byWb = buildPinnedItemIdsByWorkbench(pinItems);
-  assert.deepEqual(byWb.get('default'), ['p-1', 'p-2', 'p-null']);
 });
 
-test('curlParser preserves -b cookies in headers, escapes single quotes, and emits valid Python literals', () => {
+test('curlParser preserves -b cookies in headers and escapes single quotes in clean cURL', () => {
   const cmd = String.raw`curl -X POST "https://api.example.com/v1/test" -b "sid=abc; theme=dark" -H "X-Note: it's ok" -d '{"ok":true,"fail":false,"empty":null,"note":"it'\''s"}'`;
   const parsed = parseCurl(cmd);
   assert.ok(parsed);
@@ -58,28 +47,18 @@ test('curlParser preserves -b cookies in headers, escapes single quotes, and emi
   const cleanCurl = formatAsCleanCurl(parsed);
   assert.ok(cleanCurl.includes(`-H 'Cookie: sid=abc; theme=dark'`));
   assert.ok(cleanCurl.includes(`it'\\''s`));
-
-  const fetchCode = generateFetchCode(parsed);
-  assert.ok(fetchCode.includes('"Cookie": "sid=abc; theme=dark"'));
-
-  const pyCode = generatePythonCode(parsed);
-  assert.ok(pyCode.includes('"ok": True'));
-  assert.ok(pyCode.includes('"fail": False'));
-  assert.ok(pyCode.includes('"empty": None'));
-  assert.ok(!pyCode.includes(': true'));
-  assert.ok(!pyCode.includes(': false'));
-  assert.ok(!pyCode.includes(': null'));
 });
 
-test('sqlRule avoids English prose false positives while formatting real SQL', () => {
-  assert.equal(safeFormatSql('Please send the report from yesterday to the team'), null);
-  assert.equal(safeFormatSql('Update from the engineering team about next week'), null);
-  assert.equal(safeFormatSql('With limit of 50 items per page'), null);
+test('heavy SQL and YAML transforms stay removed from registry', () => {
+  const sqlMatches = resolveMatchingTransforms('select id, name from users where active = 1 order by id desc');
+  assert.equal(sqlMatches.some((r) => r.id === 'sql_pretty'), false);
 
-  const formatted = safeFormatSql('select id, name from users where active = 1 order by id desc');
-  assert.ok(formatted);
-  assert.ok(formatted.includes('SELECT'));
-  assert.ok(formatted.includes('FROM'));
+  const yamlMatches = resolveMatchingTransforms('name: qollect\nversion: 1\n');
+  assert.equal(yamlMatches.some((r) => r.id === 'yaml_to_json' || r.id === 'yaml_pretty'), false);
+
+  const jsonMatches = resolveMatchingTransforms('{"name":"qollect"}');
+  assert.equal(jsonMatches.some((r) => r.id === 'json_pretty'), true);
+  assert.equal(jsonMatches.some((r) => r.id === 'json_to_yaml'), false);
 });
 
 test('urlParamsRule preserves repeated keys, large Snowflake IDs, and blocks prototype keys', () => {
