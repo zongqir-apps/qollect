@@ -486,3 +486,25 @@ func TestLocalOCRSyncWriteFailureReturns500AndPruneRemovesEmptyDirs(t *testing.T
 		t.Fatalf("expected empty expired directory 2020 to be removed, stat err=%v", err)
 	}
 }
+
+func TestBuildVisionPromptAndTemperatureZero(t *testing.T) {
+	chatPrompt := buildVisionPrompt("企业微信", "张三(12345),张三")
+	if !strings.Contains(chatPrompt, "张三(12345),张三") {
+		t.Fatalf("expected self identity in chat prompt, got %s", chatPrompt)
+	}
+	if !strings.Contains(chatPrompt, "忽略嵌入的引用聊天截图") {
+		t.Fatalf("expected nested screenshot exclusion in chat prompt, got %s", chatPrompt)
+	}
+	previewPrompt := buildVisionPrompt("图片预览", "张三(12345)")
+	if !strings.Contains(previewPrompt, "张三(12345)") {
+		t.Fatalf("expected self identity in preview prompt, got %s", previewPrompt)
+	}
+	zero := 0.0
+	raw, err := json.Marshal(openAIChatRequest{Model: "m", Temperature: &zero})
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"temperature":0`) {
+		t.Fatalf("expected temperature:0 in JSON payload, got %s", string(raw))
+	}
+}
