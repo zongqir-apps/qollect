@@ -492,8 +492,8 @@ func TestBuildVisionPromptAndTemperatureZero(t *testing.T) {
 	if !strings.Contains(chatPrompt, "张三(12345),张三") {
 		t.Fatalf("expected self identity in chat prompt, got %s", chatPrompt)
 	}
-	if !strings.Contains(chatPrompt, "忽略嵌入的引用聊天截图") {
-		t.Fatalf("expected nested screenshot exclusion in chat prompt, got %s", chatPrompt)
+	if !strings.Contains(chatPrompt, "不要把其中的旧对话拆成独立消息条目") {
+		t.Fatalf("expected inline quote/forward summary rule in chat prompt, got %s", chatPrompt)
 	}
 	previewPrompt := buildVisionPrompt("图片预览", "张三(12345)")
 	if !strings.Contains(previewPrompt, "张三(12345)") {

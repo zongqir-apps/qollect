@@ -924,7 +924,7 @@ func buildVisionPrompt(windowTitle, selfIdentity string) string {
 	if strings.Contains(titleLower, "预览") || strings.Contains(titleLower, "图片") || strings.Contains(titleLower, "preview") {
 		return "这是一张在微信/企业微信图片预览窗口中查看的图片或聊天记录长截图。请仔细识别并提取图片中的所有对话、消息或关键图文记录。严格以标准 JSON 数组输出每一条消息：[{\"speaker\": \"发送人昵称或内容归属（看不清则留空字符串）\", \"role\": \"user或peer\", \"time\": \"时间（若无则填空字符串）\", \"content\": \"正文内容\"}]。" + identityClause + "若为聊天记录截图，请按对话条目提取并严格依据紧贴在气泡上方的昵称归属，不要把相邻气泡的昵称串给下一条；若为工作文档、架构或方案图，请提炼核心文字提取为条目。只输出纯 JSON，不要包含任何 markdown 解释或代码块标签。"
 	}
-	return "这是一张微信/企业微信聊天窗口截图。只提取主聊天区可见的连续消息气泡；忽略侧边栏会话列表、菜单、输入框，也忽略嵌入的引用聊天截图或转发卡片内部的旧对话。严格以标准 JSON 数组输出每一条消息：[{\"speaker\": \"发送人昵称\", \"role\": \"user或peer\", \"time\": \"时间（若无则填空字符串）\", \"content\": \"正文\"}]。归属规则：1) 靠右对齐的本人气泡一律输出 speaker=\"我\"、role=\"user\"；2) 靠左对齐的对方气泡一律输出 role=\"peer\"，speaker 仅取紧贴在该气泡上方的小字昵称，严禁把相邻或上一条气泡的昵称串给下一条；3) 无法确认发送人时 speaker 留空字符串，不要猜测。" + identityClause + "只输出纯 JSON，不要包含任何 markdown 解释或代码块标签。"
+	return "这是一张微信/企业微信聊天窗口截图。只提取主聊天区可见的连续消息气泡；忽略侧边栏会话列表、菜单、输入框。遇到引用回复、嵌入式聊天截图或转发卡片时，不要把其中的旧对话拆成独立消息条目，而是在当前消息气泡 content 末尾用“[引用: 一句话摘要]”或“[转发: 一句话摘要]”简短附注关键内容（看不清则不附注）。严格以标准 JSON 数组输出每一条消息：[{\"speaker\": \"发送人昵称\", \"role\": \"user或peer\", \"time\": \"时间（若无则填空字符串）\", \"content\": \"正文\"}]。归属规则：1) 靠右对齐的本人气泡一律输出 speaker=\"我\"、role=\"user\"；2) 靠左对齐的对方气泡一律输出 role=\"peer\"，speaker 仅取紧贴在该气泡上方的小字昵称，严禁把相邻或上一条气泡的昵称串给下一条；3) 无法确认发送人时 speaker 留空字符串，不要猜测。" + identityClause + "只输出纯 JSON，不要包含任何 markdown 解释或代码块标签。"
 }
 
 func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRequest) ([]storedDialogueMessage, string, error) {
