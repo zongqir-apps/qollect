@@ -53,6 +53,10 @@ const (
 	maxSnapshotMessages      = 500
 	maxRecentEventIDs        = 4096
 	recentEventDedupTTL      = 10 * time.Minute
+	maxRecentImageHashes     = 4096
+	defaultVisionDedupTTLSec = 3600
+	defaultAlert402Threshold = 3
+	defaultAlertCooldownSec  = 6 * 3600
 	minProductionTokenLength = 16
 )
 
@@ -74,10 +78,16 @@ type config struct {
 	PreviewChars   int
 	MaxRequestSize int64
 	Location       *time.Location
-	AIAPIKey       string
-	AIBaseURL      string
-	AIModel        string
-	SelfIdentity   string
+	AIAPIKey          string
+	AIBaseURL         string
+	AIModel           string
+	SelfIdentity      string
+	AllowShortToken   bool
+	VisionDenyApps    []string
+	VisionDedupTTL    time.Duration
+	AlertWebhookURL   string
+	Alert402Threshold int
+	AlertCooldown     time.Duration
 }
 
 type incomingEvent struct {
@@ -173,18 +183,26 @@ type collector struct {
 	rateMu        sync.Mutex
 	rate          map[string][]time.Time
 	lastRatePrune time.Time
-	recentMu      sync.Mutex
-	recentEvents  map[string]time.Time
-	recentOrder   []recentEventEntry
-	recentHead    int
-	visionClient  *http.Client
-	visionSem     chan struct{}
-	snapshotSem   chan struct{}
-	bgMu          sync.Mutex
-	shuttingDown  bool
-	bgWG          sync.WaitGroup
-	baseCtx       context.Context
-	baseCancel    context.CancelFunc
+	recentMu        sync.Mutex
+	recentEvents    map[string]time.Time
+	recentOrder     []recentEventEntry
+	recentHead      int
+	imageMu         sync.Mutex
+	recentImages    map[string]time.Time
+	imageOrder      []recentEventEntry
+	imageHead       int
+	alertMu         sync.Mutex
+	consecutive402  int
+	in402Outage     bool
+	last402AlertAt  time.Time
+	visionClient    *http.Client
+	visionSem       chan struct{}
+	snapshotSem     chan struct{}
+	bgMu            sync.Mutex
+	shuttingDown    bool
+	bgWG            sync.WaitGroup
+	baseCtx         context.Context
+	baseCancel      context.CancelFunc
 }
 
 func isBlockedUpstreamIP(ip net.IP) bool {
@@ -283,6 +301,7 @@ func newCollector(cfg config) *collector {
 		cfg:          cfg,
 		rate:         make(map[string][]time.Time),
 		recentEvents: make(map[string]time.Time),
+		recentImages: make(map[string]time.Time),
 		visionClient: newVisionHTTPClient(),
 		visionSem:    make(chan struct{}, 2),
 		snapshotSem:  make(chan struct{}, maxConcurrentSnapshots),
@@ -402,8 +421,12 @@ func loadConfig() (config, error) {
 	if isInsecurePlaceholderToken(token) {
 		return config{}, errors.New("QOLLECT_TOKEN must not use an example placeholder value")
 	}
+	allowShortToken := envBool("QOLLECT_ALLOW_SHORT_TOKEN", false)
 	if len(token) < minProductionTokenLength {
-		return config{}, fmt.Errorf("QOLLECT_TOKEN must be at least %d characters long", minProductionTokenLength)
+		if !allowShortToken {
+			return config{}, fmt.Errorf("QOLLECT_TOKEN must be at least %d characters long", minProductionTokenLength)
+		}
+		log.Printf("WARNING: QOLLECT_TOKEN is shorter than %d characters (allowed via QOLLECT_ALLOW_SHORT_TOKEN=1)", minProductionTokenLength)
 	}
 
 	retentionDays, err := envInt("QOLLECT_RETENTION_DAYS", defaultRetentionDays, 1, 3650)
@@ -435,6 +458,25 @@ func loadConfig() (config, error) {
 	}
 	aiModel := envString("QOLLECT_AI_MODEL", "Qwen/Qwen3-VL-32B-Instruct")
 	selfIdentity := strings.TrimSpace(os.Getenv("QOLLECT_SELF_IDENTITY"))
+	visionDenyApps := parseCommaList(os.Getenv("QOLLECT_VISION_DENY_APPS"))
+	visionDedupSec, err := envInt("QOLLECT_VISION_DEDUP_TTL_SEC", defaultVisionDedupTTLSec, 0, 7*86400)
+	if err != nil {
+		return config{}, err
+	}
+	alertWebhookURL := strings.TrimSpace(os.Getenv("QOLLECT_ALERT_WEBHOOK_URL"))
+	if alertWebhookURL != "" {
+		if err := validateWebhookURL(alertWebhookURL); err != nil {
+			return config{}, fmt.Errorf("invalid QOLLECT_ALERT_WEBHOOK_URL: %w", err)
+		}
+	}
+	alert402Threshold, err := envInt("QOLLECT_ALERT_402_THRESHOLD", defaultAlert402Threshold, 1, 100)
+	if err != nil {
+		return config{}, err
+	}
+	alertCooldownSec, err := envInt("QOLLECT_ALERT_COOLDOWN_SEC", defaultAlertCooldownSec, 60, 7*86400)
+	if err != nil {
+		return config{}, err
+	}
 
 	port := envString("QOLLECT_PORT", defaultPort)
 	if portNum, err := strconv.Atoi(port); err != nil || portNum < 1 || portNum > 65535 {
@@ -448,19 +490,25 @@ func loadConfig() (config, error) {
 	}
 
 	return config{
-		Token:          token,
-		Port:           port,
-		DataDir:        dataDir,
-		ContextDir:     contextDir,
-		RetentionDays:  retentionDays,
-		MaxTextChars:   maxTextChars,
-		PreviewChars:   previewChars,
-		MaxRequestSize: defaultMaxRequestBytes,
-		Location:       location,
-		AIAPIKey:       aiAPIKey,
-		AIBaseURL:      aiBaseURL,
-		AIModel:        aiModel,
-		SelfIdentity:   selfIdentity,
+		Token:             token,
+		Port:              port,
+		DataDir:           dataDir,
+		ContextDir:        contextDir,
+		RetentionDays:     retentionDays,
+		MaxTextChars:      maxTextChars,
+		PreviewChars:      previewChars,
+		MaxRequestSize:    defaultMaxRequestBytes,
+		Location:          location,
+		AIAPIKey:          aiAPIKey,
+		AIBaseURL:         aiBaseURL,
+		AIModel:           aiModel,
+		SelfIdentity:      selfIdentity,
+		AllowShortToken:   allowShortToken,
+		VisionDenyApps:    visionDenyApps,
+		VisionDedupTTL:    time.Duration(visionDedupSec) * time.Second,
+		AlertWebhookURL:   alertWebhookURL,
+		Alert402Threshold: alert402Threshold,
+		AlertCooldown:     time.Duration(alertCooldownSec) * time.Second,
 	}, nil
 }
 
@@ -507,6 +555,91 @@ func validateAIBaseURL(raw string) error {
 	default:
 		return fmt.Errorf("unsupported scheme %q", parsed.Scheme)
 	}
+}
+
+func validateWebhookURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return errors.New("must be a valid URL with host")
+	}
+	if parsed.User != nil {
+		return errors.New("webhook URL must not contain credentials")
+	}
+	if parsed.Fragment != "" {
+		return errors.New("webhook URL must not contain fragment")
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "metadata.google.internal" || host == "metadata.goog" || host == "metadata.azure.internal" || host == "metadata" || host == "instance-data" {
+		return errors.New("cloud metadata host is blocked")
+	}
+	isLoopback := host == "localhost" || strings.HasSuffix(host, ".localhost")
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedUpstreamIP(ip) {
+			return errors.New("blocked internal/metadata IP address")
+		}
+		isLoopback = ip.IsLoopback()
+	}
+	switch parsed.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopback {
+			return nil
+		}
+		return errors.New("remote webhook URL must use https://")
+	default:
+		return fmt.Errorf("unsupported scheme %q", parsed.Scheme)
+	}
+}
+
+func envBool(name string, fallback bool) bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+	switch value {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func parseCommaList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.ToLower(strings.TrimSpace(part)); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isDeniedVisionApp(sourceApp string, denyList []string) bool {
+	if len(denyList) == 0 {
+		return false
+	}
+	app := strings.ToLower(strings.TrimSpace(sourceApp))
+	if app == "" {
+		return false
+	}
+	isWorkWeChat := strings.Contains(app, "企业微信") || strings.Contains(app, "wxwork") || strings.Contains(app, "wecom")
+	for _, entry := range denyList {
+		if (entry == "微信" || entry == "weixin" || entry == "wechat") && isWorkWeChat {
+			continue
+		}
+		if strings.Contains(app, entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBalanceOrQuotaError(statusCode int, errBody string) bool {
+	if statusCode == http.StatusPaymentRequired {
+		return true
+	}
+	lower := strings.ToLower(errBody)
+	return strings.Contains(lower, `"code":30001`) || strings.Contains(lower, "balance is insufficient")
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -690,7 +823,7 @@ func (c *collector) handleEvent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func validateBase64Payload(raw string) (string, error) {
+func validateBase64Payload(raw string) (string, [32]byte, error) {
 	cleaned := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
 			return -1
@@ -698,12 +831,154 @@ func validateBase64Payload(raw string) (string, error) {
 		return r
 	}, raw)
 	if cleaned == "" {
-		return "", errors.New("image_base64 is empty")
+		return "", [32]byte{}, errors.New("image_base64 is empty")
 	}
-	if _, err := base64.StdEncoding.DecodeString(cleaned); err != nil {
-		return "", errors.New("image_base64 is not valid base64")
+	decoded, err := base64.StdEncoding.DecodeString(cleaned)
+	if err != nil {
+		return "", [32]byte{}, errors.New("image_base64 is not valid base64")
 	}
-	return cleaned, nil
+	return cleaned, sha256.Sum256(decoded), nil
+}
+
+func (c *collector) reserveRecentImage(imageHash string, now time.Time) (bool, time.Time) {
+	if imageHash == "" || c.cfg.VisionDedupTTL <= 0 {
+		return false, time.Time{}
+	}
+	c.imageMu.Lock()
+	defer c.imageMu.Unlock()
+	if c.recentImages == nil {
+		c.recentImages = make(map[string]time.Time)
+	}
+	if seenAt, ok := c.recentImages[imageHash]; ok && now.Sub(seenAt) <= c.cfg.VisionDedupTTL {
+		return true, seenAt
+	}
+	c.recentImages[imageHash] = now
+	c.imageOrder = append(c.imageOrder, recentEventEntry{id: imageHash, seenAt: now})
+
+	for len(c.imageOrder)-c.imageHead > maxRecentImageHashes {
+		oldest := c.imageOrder[c.imageHead]
+		c.imageOrder[c.imageHead] = recentEventEntry{}
+		c.imageHead++
+		if currentSeenAt, ok := c.recentImages[oldest.id]; ok && currentSeenAt.Equal(oldest.seenAt) {
+			delete(c.recentImages, oldest.id)
+		}
+	}
+	if c.imageHead >= maxRecentImageHashes {
+		remaining := len(c.imageOrder) - c.imageHead
+		copy(c.imageOrder, c.imageOrder[c.imageHead:])
+		for i := remaining; i < len(c.imageOrder); i++ {
+			c.imageOrder[i] = recentEventEntry{}
+		}
+		c.imageOrder = c.imageOrder[:remaining]
+		c.imageHead = 0
+	}
+	return false, now
+}
+
+func (c *collector) releaseRecentImage(imageHash string, reservedAt time.Time) {
+	if imageHash == "" {
+		return
+	}
+	c.imageMu.Lock()
+	defer c.imageMu.Unlock()
+	if currentSeenAt, ok := c.recentImages[imageHash]; ok && currentSeenAt.Equal(reservedAt) {
+		delete(c.recentImages, imageHash)
+	}
+}
+
+func (c *collector) recordVisionResult(statusCode int, errBody string, callErr error) {
+	now := time.Now()
+	threshold := c.cfg.Alert402Threshold
+	if threshold <= 0 {
+		threshold = defaultAlert402Threshold
+	}
+	cooldown := c.cfg.AlertCooldown
+	if cooldown <= 0 {
+		cooldown = defaultAlertCooldownSec * time.Second
+	}
+
+	if callErr == nil {
+		var sendRecovery bool
+		c.alertMu.Lock()
+		if c.in402Outage {
+			sendRecovery = true
+		}
+		c.consecutive402 = 0
+		c.in402Outage = false
+		c.last402AlertAt = time.Time{}
+		c.alertMu.Unlock()
+		if sendRecovery {
+			msg := fmt.Sprintf("✅ **[qollect-collector] Vision AI 已恢复**\n- 模型：`%s`\n- 时间：`%s`\n- 状态：上游推理已重新返回 HTTP 200", c.cfg.AIModel, now.In(c.location()).Format("2006-01-02 15:04:05"))
+			log.Printf("[RECOVERED] Vision AI recovered for model %s", sanitizeLogValue(c.cfg.AIModel))
+			c.sendAlertAsync(msg)
+		}
+		return
+	}
+
+	if !isBalanceOrQuotaError(statusCode, errBody) {
+		return
+	}
+
+	var shouldAlert bool
+	var count int
+	c.alertMu.Lock()
+	c.consecutive402++
+	count = c.consecutive402
+	if count >= threshold && (!c.in402Outage || now.Sub(c.last402AlertAt) >= cooldown) {
+		c.in402Outage = true
+		c.last402AlertAt = now
+		shouldAlert = true
+	}
+	c.alertMu.Unlock()
+
+	if shouldAlert {
+		msg := fmt.Sprintf("🚨 **[qollect-collector] Vision AI 连续 %d 次余额/配额不足 (HTTP %d)**\n- 模型：`%s`\n- 时间：`%s`\n- 详情：`%s`\n- 处置：请检查上游账户余额或更换 `QOLLECT_AI_API_KEY`", count, statusCode, c.cfg.AIModel, now.In(c.location()).Format("2006-01-02 15:04:05"), truncateRunes(sanitizeLogValue(errBody), 200))
+		log.Printf("[ALERT] Vision AI hit %d consecutive balance/quota failures (status=%d, model=%s)", count, statusCode, sanitizeLogValue(c.cfg.AIModel))
+		c.sendAlertAsync(msg)
+	}
+}
+
+func (c *collector) sendAlertAsync(markdownContent string) {
+	webhookURL := strings.TrimSpace(c.cfg.AlertWebhookURL)
+	if webhookURL == "" {
+		return
+	}
+	payloadBytes, err := json.Marshal(map[string]interface{}{
+		"msgtype": "markdown",
+		"markdown": map[string]string{
+			"content": markdownContent,
+		},
+	})
+	if err != nil {
+		log.Printf("alert marshal error: %v", err)
+		return
+	}
+	client := c.visionClient
+	if client == nil {
+		client = newVisionHTTPClient()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payloadBytes))
+		if reqErr != nil {
+			log.Printf("alert request build error: %v", reqErr)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			log.Printf("alert webhook send error: %v", doErr)
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			log.Printf("alert webhook returned HTTP %d", resp.StatusCode)
+			return
+		}
+		log.Printf("alert webhook sent (HTTP %d)", resp.StatusCode)
+	}()
 }
 
 func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -782,12 +1057,37 @@ func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request
 	}
 	req.ImageFormat = normalizedFmt
 
-	cleanedBase64, err := validateBase64Payload(req.ImageBase64)
+	cleanedBase64, imageDigest, err := validateBase64Payload(req.ImageBase64)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	req.ImageBase64 = cleanedBase64
+	imageHash := hex.EncodeToString(imageDigest[:])
+
+	if isDeniedVisionApp(req.SourceApp, c.cfg.VisionDenyApps) {
+		log.Printf("Skipping Vision AI for denied source app: %s (%s)", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
+		record := storedContextSnapshot{
+			CapturedAt:  req.CapturedAt,
+			ReceivedAt:  time.Now().UTC().Format(time.RFC3339Nano),
+			SourceApp:   req.SourceApp,
+			WindowTitle: req.WindowTitle,
+			Model:       "skipped_source_app",
+			Messages:    nil,
+		}
+		if appendErr := c.appendContext(record); appendErr != nil {
+			log.Printf("Failed to append context snapshot: %v", appendErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "store failed"})
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"accepted":     true,
+			"skipped":      "denied_source_app",
+			"source_app":   req.SourceApp,
+			"window_title": req.WindowTitle,
+		})
+		return
+	}
 
 	if isLikelyNonChatWindow(req.WindowTitle) {
 		log.Printf("Skipping Vision AI for non-chat window: %s (%s)", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
@@ -806,13 +1106,14 @@ func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request
 		}
 		writeJSON(w, http.StatusAccepted, map[string]interface{}{
 			"accepted":     true,
+			"skipped":      "non_chat_window",
 			"source_app":   req.SourceApp,
 			"window_title": req.WindowTitle,
 		})
 		return
 	}
 
-	// Enforce bounded background concurrency before accepting so traffic bursts cannot exhaust memory.
+	// Enforce bounded background concurrency before reserving dedup slot or accepting.
 	if c.snapshotSem != nil {
 		select {
 		case c.snapshotSem <- struct{}{}:
@@ -830,7 +1131,23 @@ func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Immediately acknowledge client after background slot & shutdown gate succeeded
+	dupImage, reservedImageAt := c.reserveRecentImage(imageHash, time.Now())
+	if dupImage {
+		c.bgWG.Done()
+		if c.snapshotSem != nil {
+			<-c.snapshotSem
+		}
+		log.Printf("Skipping Vision AI for duplicate image hash=%s (%s / %s)", imageHash[:12], sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"accepted":     true,
+			"deduplicated": true,
+			"source_app":   req.SourceApp,
+			"window_title": req.WindowTitle,
+		})
+		return
+	}
+
+	// Immediately acknowledge client after background slot, shutdown gate, and dedup reservation succeeded
 	writeJSON(w, http.StatusAccepted, map[string]interface{}{
 		"accepted":     true,
 		"source_app":   req.SourceApp,
@@ -850,12 +1167,14 @@ func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request
 			case c.visionSem <- struct{}{}:
 				defer func() { <-c.visionSem }()
 			case <-ctx.Done():
+				c.releaseRecentImage(imageHash, reservedImageAt)
 				log.Printf("Cancelled queued Vision AI task during shutdown for %s (%s)", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
 				return
 			}
 		}
 
-		msgs, rawErr, callErr := c.callVisionAI(ctx, req)
+		msgs, rawErr, statusCode, callErr := c.callVisionAI(ctx, req)
+		c.recordVisionResult(statusCode, rawErr, callErr)
 		record := storedContextSnapshot{
 			CapturedAt:  req.CapturedAt,
 			ReceivedAt:  time.Now().UTC().Format(time.RFC3339Nano),
@@ -865,6 +1184,7 @@ func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request
 			Messages:    msgs,
 		}
 		if callErr != nil {
+			c.releaseRecentImage(imageHash, reservedImageAt)
 			log.Printf("Vision AI error for %s (%s): %s", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle), sanitizeLogValue(callErr.Error()))
 			record.Error = sanitizeLogValue(callErr.Error())
 			if rawErr != "" {
@@ -880,7 +1200,7 @@ func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request
 }
 
 func isLikelyNonChatWindow(title string) bool {
-	t := strings.TrimSpace(title)
+	t := strings.ToLower(strings.TrimSpace(title))
 	if t == "" {
 		return false
 	}
@@ -892,6 +1212,11 @@ func isLikelyNonChatWindow(title string) bool {
 		"跳转列表",
 		"选择聊天",
 		"发起群聊",
+		"音视频通话",
+		"图片和视频",
+		"添加群聊成员",
+		"工作签名",
+		"weworknewtipswindow",
 	}
 	for _, sub := range ignoredSubstrings {
 		if strings.Contains(t, sub) {
@@ -927,14 +1252,14 @@ func buildVisionPrompt(windowTitle, selfIdentity string) string {
 	return "这是一张微信/企业微信聊天窗口截图。只提取主聊天区可见的连续消息气泡；忽略侧边栏会话列表、菜单、输入框。遇到引用回复、嵌入式聊天截图或转发卡片时，不要把其中的旧对话拆成独立消息条目，而是在当前消息气泡 content 末尾用“[引用: 一句话摘要]”或“[转发: 一句话摘要]”简短附注关键内容（看不清则不附注）。严格以标准 JSON 数组输出每一条消息：[{\"speaker\": \"发送人昵称\", \"role\": \"user或peer\", \"time\": \"时间（若无则填空字符串）\", \"content\": \"正文\"}]。归属规则：1) 靠右对齐的本人气泡一律输出 speaker=\"我\"、role=\"user\"；2) 靠左对齐的对方气泡一律输出 role=\"peer\"，speaker 仅取紧贴在该气泡上方的小字昵称，严禁把相邻或上一条气泡的昵称串给下一条；3) 无法确认发送人时 speaker 留空字符串，不要猜测。" + identityClause + "只输出纯 JSON，不要包含任何 markdown 解释或代码块标签。"
 }
 
-func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRequest) ([]storedDialogueMessage, string, error) {
+func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRequest) ([]storedDialogueMessage, string, int, error) {
 	if c.cfg.AIAPIKey == "" {
-		return nil, "", errors.New("QOLLECT_AI_API_KEY is not configured")
+		return nil, "", 0, errors.New("QOLLECT_AI_API_KEY is not configured")
 	}
 
 	format, err := normalizeImageFormat(snapshot.ImageFormat)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	dataURL := fmt.Sprintf("data:image/%s;base64,%s", format, snapshot.ImageBase64)
 	promptText := buildVisionPrompt(snapshot.WindowTitle, c.cfg.SelfIdentity)
@@ -962,7 +1287,7 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 
 	bodyBytes, err := json.Marshal(reqPayload)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 
 	endpoint := strings.TrimRight(c.cfg.AIBaseURL, "/") + "/chat/completions"
@@ -974,6 +1299,7 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 	var resp *http.Response
 	var lastErr error
 	var lastErrBody string
+	var lastStatus int
 	maxRetries := 1
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -982,7 +1308,7 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, lastErrBody, ctx.Err()
+				return nil, lastErrBody, lastStatus, ctx.Err()
 			case <-timer.C:
 			}
 			log.Printf("Retrying Vision AI request (attempt %d) for %s (%s)...", attempt+1, sanitizeLogValue(snapshot.SourceApp), sanitizeLogValue(snapshot.WindowTitle))
@@ -990,7 +1316,7 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 
 		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 		if reqErr != nil {
-			return nil, "", reqErr
+			return nil, "", 0, reqErr
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.AIAPIKey)
@@ -998,19 +1324,22 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 		resp, err = client.Do(httpReq)
 		if err != nil {
 			lastErr = err
+			lastStatus = 0
 			if ctx.Err() != nil {
-				return nil, lastErrBody, ctx.Err()
+				return nil, lastErrBody, lastStatus, ctx.Err()
 			}
 			continue
 		}
 		if resp.StatusCode == http.StatusOK {
 			lastErr = nil
 			lastErrBody = ""
+			lastStatus = http.StatusOK
 			break
 		}
 
 		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxVisionErrorBodyBytes))
 		resp.Body.Close()
+		lastStatus = resp.StatusCode
 		lastErr = fmt.Errorf("AI API returned status %d", resp.StatusCode)
 		lastErrBody = sanitizeLogValue(string(respBytes))
 
@@ -1019,30 +1348,30 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 			resp.StatusCode != http.StatusInternalServerError &&
 			resp.StatusCode != http.StatusBadGateway &&
 			resp.StatusCode != http.StatusTooManyRequests {
-			return nil, lastErrBody, lastErr
+			return nil, lastErrBody, lastStatus, lastErr
 		}
 	}
 
 	if lastErr != nil {
-		return nil, lastErrBody, lastErr
+		return nil, lastErrBody, lastStatus, lastErr
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxVisionResponseBytes+1))
 	if err != nil {
-		return nil, "", err
+		return nil, "", lastStatus, err
 	}
 	if len(respBytes) > maxVisionResponseBytes {
-		return nil, "", fmt.Errorf("AI API response exceeded %d byte limit", maxVisionResponseBytes)
+		return nil, "", lastStatus, fmt.Errorf("AI API response exceeded %d byte limit", maxVisionResponseBytes)
 	}
 
 	var chatResp openAIChatResponse
 	if err := json.Unmarshal(respBytes, &chatResp); err != nil {
-		return nil, sanitizeLogValue(string(respBytes)), err
+		return nil, sanitizeLogValue(string(respBytes)), lastStatus, err
 	}
 
 	if len(chatResp.Choices) == 0 {
-		return nil, sanitizeLogValue(string(respBytes)), errors.New("no response choices from AI")
+		return nil, sanitizeLogValue(string(respBytes)), lastStatus, errors.New("no response choices from AI")
 	}
 
 	rawContent := strings.TrimSpace(chatResp.Choices[0].Message.Content)
@@ -1050,10 +1379,10 @@ func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRe
 
 	var messages []storedDialogueMessage
 	if err := json.Unmarshal([]byte(cleanJSON), &messages); err != nil {
-		return nil, rawContent, fmt.Errorf("parse dialogue json failed: %w", err)
+		return nil, rawContent, lastStatus, fmt.Errorf("parse dialogue json failed: %w", err)
 	}
 
-	return messages, "", nil
+	return messages, "", http.StatusOK, nil
 }
 
 func sanitizeJSONStringLiterals(raw string) string {
