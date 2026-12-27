@@ -17,7 +17,7 @@ const MCP_MAX_BODY_BYTES: u64 = 1024 * 1024; // 1 MiB cap against localhost memo
 
 /// Validate that the HTTP `Host` header strictly targets loopback on the active MCP port
 /// (prevents DNS rebinding attacks from browser pages).
-pub(crate) fn is_allowed_host_header(host: Option<&str>, port: u16) -> bool {
+pub fn is_allowed_host_header(host: Option<&str>, port: u16) -> bool {
     let Some(raw) = host else {
         return false;
     };
@@ -28,12 +28,12 @@ pub(crate) fn is_allowed_host_header(host: Option<&str>, port: u16) -> bool {
 }
 
 /// Reject any non-empty `Origin` header so web pages cannot invoke or probe the local MCP server.
-pub(crate) fn is_forbidden_origin(origin: Option<&str>) -> bool {
+pub fn is_forbidden_origin(origin: Option<&str>) -> bool {
     origin.map(|o| !o.trim().is_empty()).unwrap_or(false)
 }
 
 /// Constant-time comparison of `Authorization: Bearer <token>` against the configured MCP token.
-pub(crate) fn verify_bearer_token(auth_header: Option<&str>, expected_token: &str) -> bool {
+pub fn verify_bearer_token(auth_header: Option<&str>, expected_token: &str) -> bool {
     let expected = expected_token.trim();
     if expected.is_empty() {
         return false;

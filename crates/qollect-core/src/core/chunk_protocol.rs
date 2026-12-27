@@ -7,20 +7,20 @@ pub const MAX_CHUNK_SESSION_BYTES: usize = 32 * 1024 * 1024;
 pub const CHUNK_IDLE_TIMEOUT_SECS: u64 = 12;
 const MAX_SESSION_ID_LEN: usize = 64;
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChunkProgressPayload {
     pub session_id: String,
     pub index: usize,
     pub total: usize,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChunkCompletePayload {
     pub total: usize,
     pub char_count: usize,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ChunkTimeoutPayload {
     pub session_id: String,
     pub received: usize,

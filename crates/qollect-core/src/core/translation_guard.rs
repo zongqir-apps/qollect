@@ -59,7 +59,7 @@ pub fn should_auto_translate(text: &str, source_lang: &str, target_lang: &str) -
     is_source_language_matched(trimmed, source_lang, target_lang)
 }
 
-pub(crate) fn normalize_lang(lang: &str) -> String {
+pub fn normalize_lang(lang: &str) -> String {
     let lower = lang.trim().to_ascii_lowercase();
     if lower.starts_with("zh") {
         "zh".to_string()

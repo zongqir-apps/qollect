@@ -168,7 +168,7 @@ fn default_autostart_enabled() -> bool {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            language: crate::tray::get_system_language(),
+            language: crate::locale::get_system_language(),
             theme_mode: "system".to_string(),
             lock_password_hash: None,
             toggle_window_shortcut_enabled: true,

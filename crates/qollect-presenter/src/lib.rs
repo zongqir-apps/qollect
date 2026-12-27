@@ -1,0 +1,1017 @@
+pub mod actions;
+pub mod format;
+pub mod model;
+pub mod presenter;
+
+pub use actions::{PresenterAction, ShellEffect};
+pub use format::{
+    ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
+    TimelineTone,
+};
+pub use model::{
+    CardViewModel, ContentTypeFilter, PasteQueueMode, PreviewViewModel, StreamFilterState,
+    SurfaceMode, TimelineGroupOffsets, ViewSnapshot, WindowDensity,
+};
+pub use presenter::{ClockFn, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use qollect_core::ai::AIConfig;
+    use qollect_core::core::app_lock::AppLockState;
+    use qollect_core::core::clipboard_manager::ClipboardManager;
+    use qollect_core::core::models::{ClipboardContent, ClipboardItem, WindowMetadata};
+    use qollect_core::platform::clipboard_trait::{
+        ClipboardCallback, ClipboardError, PlatformClipboard,
+    };
+    use qollect_core::repository::clipboard_repo::ClipboardRepository;
+    use qollect_core::repository::config_repo::ConfigRepository;
+
+    use crate::actions::{PresenterAction, ShellEffect};
+    use crate::format::{
+        classify_timeline_bucket, extract_quick_entities, format_card_time, parse_color_swatch,
+        parse_file_summary, parse_link_summary, truncate_chars_safe, truncate_for_preview_render,
+        QuickEntityKind, TimelineBucket, RENDER_TRUNCATE_BYTE_THRESHOLD,
+    };
+    use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode, WindowDensity};
+    use crate::presenter::{PresenterEventBridge, QollectPresenter};
+
+    #[derive(Default)]
+    struct RecordingPlatformClipboard {
+        written_texts: Mutex<Vec<String>>,
+    }
+
+    impl RecordingPlatformClipboard {
+        fn take_written(&self) -> Vec<String> {
+            std::mem::take(&mut *self.written_texts.lock())
+        }
+    }
+
+    #[async_trait]
+    impl PlatformClipboard for RecordingPlatformClipboard {
+        fn register_listener(&self, _callback: ClipboardCallback) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+
+        async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
+            Ok(ClipboardContent::Text {
+                plain: String::new(),
+                raw_formats: None,
+            })
+        }
+
+        async fn set_content(&self, content: ClipboardContent) -> Result<(), ClipboardError> {
+            self.written_texts.lock().push(content.to_string());
+            Ok(())
+        }
+
+        fn get_active_window_info(&self) -> Result<WindowMetadata, ClipboardError> {
+            Ok(WindowMetadata {
+                source_app: "presenter-test".to_string(),
+                window_title: "Headless Test Harness".to_string(),
+                source_url: None,
+                is_self: false,
+            })
+        }
+
+        async fn clear(&self) -> Result<(), ClipboardError> {
+            self.written_texts.lock().clear();
+            Ok(())
+        }
+    }
+
+    struct TestHarness {
+        temp_dir: PathBuf,
+        clipboard: Arc<RecordingPlatformClipboard>,
+        manager: Arc<ClipboardManager>,
+        presenter: Arc<QollectPresenter>,
+    }
+
+    impl Drop for TestHarness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+
+    async fn setup_harness_at_clock(fixed_now: i64) -> TestHarness {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "qollect-presenter-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp test dir");
+        let db_path = temp_dir.join("presenter_test.db");
+
+        let repo = ClipboardRepository::new(db_path)
+            .await
+            .expect("init clipboard repository");
+        let config_repo = Arc::new(ConfigRepository::new(repo.pool().clone()));
+        config_repo.init_table().await.expect("init config table");
+
+        let clipboard = Arc::new(RecordingPlatformClipboard::default());
+        let bridge = PresenterEventBridge::new();
+
+        let manager = Arc::new(ClipboardManager::new(
+            clipboard.clone(),
+            repo,
+            config_repo,
+            temp_dir.clone(),
+            Arc::new(Mutex::new(AIConfig::default())),
+            Arc::new(Mutex::new(None)),
+            bridge.as_event_sink(),
+            Arc::new(AppLockState::new(false)),
+        ));
+
+        let presenter = QollectPresenter::with_clock(manager.clone(), Arc::new(move || fixed_now));
+        bridge.bind(&presenter);
+
+        TestHarness {
+            temp_dir,
+            clipboard,
+            manager,
+            presenter,
+        }
+    }
+
+    fn test_meta(app: &str) -> WindowMetadata {
+        WindowMetadata {
+            source_app: app.to_string(),
+            window_title: format!("{app} Window"),
+            source_url: None,
+            is_self: false,
+        }
+    }
+
+    async fn insert_timed_text(
+        manager: &ClipboardManager,
+        text: &str,
+        ts: i64,
+        is_favorite: bool,
+        is_pinned: bool,
+        tags: &[&str],
+    ) -> String {
+        let mut item = ClipboardItem::new_text(text.to_string(), test_meta("VSCode"));
+        item.created_at = ts;
+        item.updated_at = ts;
+        item.is_favorite = is_favorite;
+        item.is_pinned = is_pinned;
+        if is_pinned {
+            item.pinned_at = Some(ts);
+        }
+        if !tags.is_empty() {
+            item.tags = Some(serde_json::to_string(tags).expect("serialize tags"));
+        }
+        let id = item.id.clone();
+        manager.insert_item(&item).await.expect("insert_item");
+        id
+    }
+
+    /// Architectural firewall: `qollect-presenter` must NEVER pull in GUI/windowing crates
+    /// AND must NEVER bypass `qollect-core` via direct `sqlx`, `reqwest`, or `jieba-rs` dependencies.
+    #[test]
+    fn enforces_presenter_dependency_firewall() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
+            .expect("read qollect-presenter Cargo.toml");
+
+        let forbidden = [
+            // Zero GUI / WebView / windowing frameworks
+            "tauri",
+            "webview2",
+            "wry",
+            "tao",
+            "gpui",
+            "gpui-kit",
+            "gpui-component",
+            "winit",
+            "rfd",
+            "drag",
+            "egui",
+            "eframe",
+            "iced",
+            "slint",
+            "dioxus",
+            // Zero storage/network bypasses (strictly talk through qollect-core)
+            "sqlx",
+            "reqwest",
+            "jieba-rs",
+        ];
+
+        for line in cargo_toml.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            if let Some((dep_key, _)) = trimmed.split_once('=') {
+                let dep_name = dep_key.trim();
+                for banned in &forbidden {
+                    assert!(
+                        dep_name != *banned && !dep_name.starts_with(&format!("{banned}-")),
+                        "Architectural violation: qollect-presenter Cargo.toml must not depend on '{dep_name}'"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_color_swatches_across_hex_rgb_hsl_and_triplets() {
+        let hex3 = parse_color_swatch(" #0f8 ").expect("parse #0f8");
+        assert_eq!((hex3.r, hex3.g, hex3.b, hex3.a), (0, 255, 136, 255));
+        assert_eq!(hex3.hex, "#00FF88");
+        assert_eq!(hex3.rgb, "rgb(0, 255, 136)");
+
+        let hex6 = parse_color_swatch("\"#34C759\"").expect("parse quoted hex6");
+        assert_eq!((hex6.r, hex6.g, hex6.b, hex6.a), (52, 199, 89, 255));
+        assert_eq!(hex6.hex, "#34C759");
+
+        let hex8 = parse_color_swatch("#34C75980").expect("parse hex8 alpha");
+        assert_eq!(hex8.a, 128);
+        assert!(hex8.rgba_or_rgb_starts_with("rgba(52, 199, 89,"));
+
+        let rgb = parse_color_swatch("rgb(18, 52, 86)").expect("parse rgb()");
+        assert_eq!(rgb.hex, "#123456");
+
+        let hsl = parse_color_swatch("hsl(120, 100%, 50%)").expect("parse hsl()");
+        assert_eq!((hsl.r, hsl.g, hsl.b), (0, 255, 0));
+        assert_eq!(hsl.hex, "#00FF00");
+
+        let triplet = parse_color_swatch("255, 128, 0").expect("parse raw triplet");
+        assert_eq!(triplet.hex, "#FF8000");
+
+        // Reject transparent, multiline, short CJK multibyte boundaries, and non-color strings
+        assert!(parse_color_swatch("#00000000").is_none());
+        assert!(parse_color_swatch("rgba(10, 20, 30, 0)").is_none());
+        assert!(parse_color_swatch("#123456\n#654321").is_none());
+        assert!(parse_color_swatch("【钉钉】登录验证码 839204，5分钟内有效").is_none());
+        assert!(parse_color_swatch("not a color").is_none());
+    }
+
+    trait ColorAssertExt {
+        fn rgba_or_rgb_starts_with(&self, prefix: &str) -> bool;
+    }
+    impl ColorAssertExt for crate::format::ColorSwatch {
+        fn rgba_or_rgb_starts_with(&self, prefix: &str) -> bool {
+            self.rgb.starts_with(prefix)
+        }
+    }
+
+    #[test]
+    fn extracts_quick_entities_otp_meeting_url_and_email() {
+        let sms = "【阿里云】您的登录验证码为 839204，请在 5 分钟内完成验证（2026年）。详情 https://www.aliyun.com/login 联系 ops@example.com";
+        let entities = extract_quick_entities(sms);
+
+        assert!(entities.iter().any(|e| {
+            e.kind == QuickEntityKind::VerificationCode && e.value == "839204"
+        }));
+        assert!(entities.iter().any(|e| {
+            e.kind == QuickEntityKind::Url
+                && e.label == "aliyun.com"
+                && e.value == "https://www.aliyun.com/login"
+        }));
+        assert!(entities
+            .iter()
+            .any(|e| e.kind == QuickEntityKind::Email && e.value == "ops@example.com"));
+
+        let meeting = "宗旗邀请你参加腾讯会议\n会议主题：Qollect GPUI 架构评审\n会议号：881 234 5678\n点击入会：https://meeting.tencent.com/dm/abc";
+        let m_entities = extract_quick_entities(meeting);
+        assert!(m_entities.iter().any(|e| {
+            e.kind == QuickEntityKind::MeetingId
+                && e.label == "881 234 5678"
+                && e.value == "8812345678"
+        }));
+    }
+
+    #[test]
+    fn formats_utf8_truncation_time_and_file_link_summaries_safely() {
+        let cjk = "架构下沉🚀零WebView依赖";
+        let (sliced, cut) = truncate_chars_safe(cjk, 5);
+        assert!(cut);
+        assert_eq!(sliced, "架构下沉🚀");
+
+        let huge = "中".repeat(RENDER_TRUNCATE_BYTE_THRESHOLD);
+        assert!(huge.len() > RENDER_TRUNCATE_BYTE_THRESHOLD);
+        let (preview_body, render_cut) = truncate_for_preview_render(&huge);
+        assert!(render_cut);
+        assert_eq!(preview_body.chars().count(), 2_000);
+
+        let base_now = 1_775_000_000;
+        assert_eq!(format_card_time(base_now - 15, base_now, "zh-CN"), "刚刚");
+        assert_eq!(format_card_time(base_now - 15, base_now, "en-US"), "Just now");
+        assert_eq!(
+            format_card_time(base_now - 300, base_now, "zh-CN"),
+            "5 分钟前"
+        );
+        assert_eq!(
+            format_card_time(base_now - 7_200, base_now, "en-US"),
+            "2h ago"
+        );
+
+        assert_eq!(
+            classify_timeline_bucket(base_now - 120, base_now),
+            TimelineBucket::Today
+        );
+        assert_eq!(
+            classify_timeline_bucket(base_now - 86_400, base_now),
+            TimelineBucket::Yesterday
+        );
+        assert_eq!(
+            classify_timeline_bucket(base_now - 3 * 86_400, base_now),
+            TimelineBucket::Last7Days
+        );
+        assert_eq!(
+            classify_timeline_bucket(base_now - 14 * 86_400, base_now),
+            TimelineBucket::Older
+        );
+
+        let link = parse_link_summary("www.github.com/longbridge/gpui-component").unwrap();
+        assert_eq!(link.domain, "github.com");
+        assert_eq!(link.path, "/longbridge/gpui-component");
+
+        let files = parse_file_summary("C:\\Users\\zongqir\\Desktop\\report.pdf\nD:\\data\\raw.csv").unwrap();
+        assert_eq!(files.primary_name, "report.pdf");
+        assert_eq!(files.total_count, 2);
+    }
+
+    #[tokio::test]
+    async fn isolates_history_and_collection_filters_and_pin_vs_favorite_semantics() {
+        let fixed_now = 1_775_040_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let id_plain = insert_timed_text(
+            &harness.manager,
+            "history alpha rust",
+            fixed_now - 300,
+            false,
+            false,
+            &["dev"],
+        )
+        .await;
+        let id_fav = insert_timed_text(
+            &harness.manager,
+            "collection beta secret",
+            fixed_now - 200,
+            true,
+            false,
+            &["ops"],
+        )
+        .await;
+        let id_pin_only = insert_timed_text(
+            &harness.manager,
+            "workbench gamma snippet",
+            fixed_now - 100,
+            false,
+            true,
+            &["dev"],
+        )
+        .await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .unwrap();
+        let snap = harness.presenter.snapshot();
+        assert_eq!(snap.surface_mode, SurfaceMode::History);
+        assert_eq!(snap.cards.len(), 3);
+        // Verify semantic separation: pin != favorite
+        assert!(snap.cards[0].is_workbench_pinned);
+        assert!(!snap.cards[0].is_collection_favorite);
+        assert_eq!(snap.cards[0].id, id_pin_only);
+
+        // Apply tag filter `dev` in History mode -> matches 2 items
+        harness
+            .presenter
+            .dispatch(PresenterAction::ToggleTagFilter("dev".to_string()))
+            .await
+            .unwrap();
+        let hist_filtered = harness.presenter.snapshot();
+        assert_eq!(hist_filtered.cards.len(), 2);
+        assert_eq!(hist_filtered.active_filter.selected_tags, vec!["dev"]);
+
+        // Switch to Collection via Tab -> must NOT inherit History's `dev` tag filter!
+        let effects = harness
+            .presenter
+            .dispatch(PresenterAction::ToggleSurfaceMode)
+            .await
+            .unwrap();
+        assert!(effects.contains(&ShellEffect::FocusSearchInput));
+        let coll_snap = harness.presenter.snapshot();
+        assert_eq!(coll_snap.surface_mode, SurfaceMode::Collection);
+        assert!(coll_snap.active_filter.selected_tags.is_empty());
+        assert_eq!(coll_snap.cards.len(), 1);
+        assert_eq!(coll_snap.cards[0].id, id_fav);
+        assert!(coll_snap.cards[0].is_collection_favorite);
+
+        // Switch back to History -> `dev` tag filter is still intact!
+        harness
+            .presenter
+            .dispatch(PresenterAction::ToggleSurfaceMode)
+            .await
+            .unwrap();
+        let back_hist = harness.presenter.snapshot();
+        assert_eq!(back_hist.surface_mode, SurfaceMode::History);
+        assert_eq!(back_hist.active_filter.selected_tags, vec!["dev"]);
+        assert_eq!(back_hist.cards.len(), 2);
+
+        // Clear History filter, then toggle Collection Favorite on `id_plain` and Workbench Pin on `id_fav`
+        harness
+            .presenter
+            .dispatch(PresenterAction::ClearActiveFilters)
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::ToggleCollectionFavorite {
+                item_id: Some(id_plain.clone()),
+            })
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::ToggleWorkbenchPin {
+                item_id: Some(id_fav.clone()),
+            })
+            .await
+            .unwrap();
+
+        let updated = harness.presenter.snapshot();
+        let card_plain = updated.cards.iter().find(|c| c.id == id_plain).unwrap();
+        assert!(card_plain.is_collection_favorite);
+        assert!(!card_plain.is_workbench_pinned);
+
+        let card_fav = updated.cards.iter().find(|c| c.id == id_fav).unwrap();
+        assert!(card_fav.is_collection_favorite);
+        assert!(card_fav.is_workbench_pinned);
+    }
+
+    #[tokio::test]
+    async fn keyboard_navigation_timeline_jumps_and_three_stage_escape() {
+        // Choose exact mid-day UTC timestamp so day buckets are unambiguous
+        let fixed_now = 20_500 * 86_400 + 43_200;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let _older_id = insert_timed_text(
+            &harness.manager,
+            "older archive entry",
+            fixed_now - 10 * 86_400,
+            false,
+            false,
+            &[],
+        )
+        .await;
+        let last7_id = insert_timed_text(
+            &harness.manager,
+            "last week note",
+            fixed_now - 3 * 86_400,
+            false,
+            false,
+            &[],
+        )
+        .await;
+        let yesterday_id = insert_timed_text(
+            &harness.manager,
+            "yesterday commit sha",
+            fixed_now - 86_400,
+            false,
+            false,
+            &[],
+        )
+        .await;
+        let today_id = insert_timed_text(
+            &harness.manager,
+            "#34C759",
+            fixed_now - 60,
+            true,
+            false,
+            &[],
+        )
+        .await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetPanelVisible(true))
+            .await
+            .unwrap();
+
+        let snap = harness.presenter.snapshot();
+        assert!(snap.is_panel_visible);
+        assert_eq!(snap.focused_index, Some(0));
+        assert_eq!(snap.cards[0].id, today_id);
+        // Verify color swatch automatically projected onto both card & detail preview
+        assert_eq!(
+            snap.cards[0].color_swatch.as_ref().unwrap().hex,
+            "#34C759"
+        );
+        assert_eq!(
+            snap.preview.as_ref().unwrap().color_swatch.as_ref().unwrap().hex,
+            "#34C759"
+        );
+
+        // Move focus down and up with boundary clamping
+        let eff_down = harness
+            .presenter
+            .dispatch(PresenterAction::MoveFocusDown)
+            .await
+            .unwrap();
+        assert_eq!(eff_down, vec![ShellEffect::ScrollToCardIndex(1)]);
+        assert_eq!(harness.presenter.snapshot().cards[1].id, yesterday_id);
+
+        // Jump directly to Last7Days via Alt+3 timeline bucket
+        let eff_jump = harness
+            .presenter
+            .dispatch(PresenterAction::JumpToTimelineBucket(
+                TimelineBucket::Last7Days,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(eff_jump, vec![ShellEffect::ScrollToCardIndex(2)]);
+        assert_eq!(harness.presenter.snapshot().focused_index, Some(2));
+        assert_eq!(
+            harness.presenter.snapshot().preview.as_ref().unwrap().id,
+            last7_id
+        );
+
+        // Switch to Mini density -> preview payload is dropped to save memory/layout work
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetWindowDensity(WindowDensity::Mini))
+            .await
+            .unwrap();
+        assert!(harness.presenter.snapshot().preview.is_none());
+
+        // Test 3-stage Escape:
+        // Setup selection + search filter simultaneously
+        harness
+            .presenter
+            .dispatch(PresenterAction::SearchImmediate("commit".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+        harness
+            .presenter
+            .dispatch(PresenterAction::SelectAllVisible)
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().selected_ids.len(), 1);
+
+        // Escape Stage 1: clears selection, keeps filter & window open
+        let esc1 = harness
+            .presenter
+            .dispatch(PresenterAction::HandleEscape)
+            .await
+            .unwrap();
+        assert!(esc1.is_empty());
+        assert!(harness.presenter.snapshot().selected_ids.is_empty());
+        assert_eq!(
+            harness.presenter.snapshot().active_filter.committed_query,
+            "commit"
+        );
+        assert!(harness.presenter.snapshot().is_panel_visible);
+
+        // Escape Stage 2: clears active search filter, reloads all 4 items, keeps window open
+        let esc2 = harness
+            .presenter
+            .dispatch(PresenterAction::HandleEscape)
+            .await
+            .unwrap();
+        assert!(esc2.is_empty());
+        assert!(harness
+            .presenter
+            .snapshot()
+            .active_filter
+            .committed_query
+            .is_empty());
+        assert_eq!(harness.presenter.snapshot().cards.len(), 4);
+        assert!(harness.presenter.snapshot().is_panel_visible);
+
+        // Escape Stage 3 (even inside Collection mode with no user filters!): hides window
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::Collection))
+            .await
+            .unwrap();
+        let esc3 = harness
+            .presenter
+            .dispatch(PresenterAction::HandleEscape)
+            .await
+            .unwrap();
+        assert_eq!(esc3, vec![ShellEffect::HideWindow]);
+        assert!(!harness.presenter.snapshot().is_panel_visible);
+    }
+
+    #[tokio::test]
+    async fn debounced_search_ignores_stale_sequence_numbers() {
+        let fixed_now = 1_775_050_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        insert_timed_text(
+            &harness.manager,
+            "tokio async runtime",
+            fixed_now - 20,
+            false,
+            false,
+            &[],
+        )
+        .await;
+        insert_timed_text(
+            &harness.manager,
+            "gpui render pipeline",
+            fixed_now - 10,
+            false,
+            false,
+            &[],
+        )
+        .await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .unwrap();
+
+        let eff1 = harness
+            .presenter
+            .dispatch(PresenterAction::UpdateSearchInput("tokio".to_string()))
+            .await
+            .unwrap();
+        let seq1 = match eff1.as_slice() {
+            [ShellEffect::ScheduleSearchCommit { seq, .. }] => *seq,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+
+        let eff2 = harness
+            .presenter
+            .dispatch(PresenterAction::UpdateSearchInput("gpui".to_string()))
+            .await
+            .unwrap();
+        let seq2 = match eff2.as_slice() {
+            [ShellEffect::ScheduleSearchCommit { seq, .. }] => *seq,
+            other => panic!("unexpected effects: {other:?}"),
+        };
+        assert!(seq2 > seq1);
+
+        // Live input_query updates immediately before commit
+        assert_eq!(
+            harness.presenter.snapshot().active_filter.input_query,
+            "gpui"
+        );
+        assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+
+        // Stale timer firing for `seq1` must be ignored completely
+        harness
+            .presenter
+            .dispatch(PresenterAction::CommitDebouncedSearch { seq: seq1 })
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+
+        // Latest timer firing for `seq2` commits and filters down to `"gpui"`
+        harness
+            .presenter
+            .dispatch(PresenterAction::CommitDebouncedSearch { seq: seq2 })
+            .await
+            .unwrap();
+        let snap = harness.presenter.snapshot();
+        assert_eq!(snap.cards.len(), 1);
+        assert!(snap.cards[0].snippet.contains("gpui"));
+        assert_eq!(snap.active_filter.recent_searches, vec!["gpui"]);
+    }
+
+    #[tokio::test]
+    async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
+        let fixed_now = 1_775_060_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let id1 = insert_timed_text(&harness.manager, "STEP_ONE", fixed_now - 30, false, false, &[]).await;
+        let id2 = insert_timed_text(&harness.manager, "STEP_TWO", fixed_now - 20, false, false, &[]).await;
+        let id3 = insert_timed_text(&harness.manager, "STEP_THREE", fixed_now - 10, false, false, &[]).await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetPanelVisible(true))
+            .await
+            .unwrap();
+
+        // Select in explicit user click order: id1 -> id2 -> id3
+        for id in [&id1, &id2, &id3] {
+            harness
+                .presenter
+                .dispatch(PresenterAction::ToggleSelectItem(id.clone()))
+                .await
+                .unwrap();
+        }
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetPasteQueueMode(PasteQueueMode::Fifo))
+            .await
+            .unwrap();
+
+        // Verify 1-based FIFO queue badges on cards
+        let snap_fifo = harness.presenter.snapshot();
+        assert_eq!(
+            snap_fifo.cards.iter().find(|c| c.id == id1).unwrap().queue_badge,
+            Some(1)
+        );
+        assert_eq!(
+            snap_fifo.cards.iter().find(|c| c.id == id3).unwrap().queue_badge,
+            Some(3)
+        );
+
+        // Drain FIFO queue across 3 ConfirmPaste calls
+        let p1 = harness
+            .presenter
+            .dispatch(PresenterAction::ConfirmPaste {
+                plain_text_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(p1, vec![ShellEffect::TriggerForegroundAutoPaste]);
+        assert!(harness.presenter.snapshot().is_panel_visible);
+
+        let p2 = harness
+            .presenter
+            .dispatch(PresenterAction::ConfirmPaste {
+                plain_text_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(p2, vec![ShellEffect::TriggerForegroundAutoPaste]);
+
+        let p3 = harness
+            .presenter
+            .dispatch(PresenterAction::ConfirmPaste {
+                plain_text_only: false,
+            })
+            .await
+            .unwrap();
+        // Final item hides window automatically before triggering foreground auto-paste
+        assert_eq!(
+            p3,
+            vec![
+                ShellEffect::HideWindow,
+                ShellEffect::TriggerForegroundAutoPaste
+            ]
+        );
+        assert_eq!(
+            harness.clipboard.take_written(),
+            vec!["STEP_ONE", "STEP_TWO", "STEP_THREE"]
+        );
+
+        // Now verify LIFO queue order + Merged batch paste
+        for id in [&id1, &id2] {
+            harness
+                .presenter
+                .dispatch(PresenterAction::ToggleSelectItem(id.clone()))
+                .await
+                .unwrap();
+        }
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetPasteQueueMode(PasteQueueMode::Lifo))
+            .await
+            .unwrap();
+        assert_eq!(
+            harness
+                .presenter
+                .snapshot()
+                .cards
+                .iter()
+                .find(|c| c.id == id2)
+                .unwrap()
+                .queue_badge,
+            Some(1)
+        );
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::ConfirmPaste {
+                plain_text_only: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(harness.clipboard.take_written(), vec!["STEP_TWO"]);
+
+        // Re-select id1 + id3 and merge-paste with custom separator
+        harness
+            .presenter
+            .dispatch(PresenterAction::ClearSelection)
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::ToggleSelectItem(id1.clone()))
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::ToggleSelectItem(id3.clone()))
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::ConfirmMergeSelectedPaste {
+                separator: Some(" | ".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            harness.clipboard.take_written(),
+            vec!["STEP_ONE | STEP_THREE"]
+        );
+
+        // Quick entity paste (e.g. OTP 1-click)
+        let otp_eff = harness
+            .presenter
+            .dispatch(PresenterAction::PasteQuickEntity {
+                value: "839204".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            otp_eff,
+            vec![
+                ShellEffect::HideWindow,
+                ShellEffect::TriggerForegroundAutoPaste
+            ]
+        );
+        assert_eq!(harness.clipboard.take_written(), vec!["839204"]);
+    }
+
+    #[tokio::test]
+    async fn notes_tags_type_filters_pagination_and_live_core_event_refresh() {
+        let fixed_now = 1_775_070_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+        let mut rx = harness.presenter.subscribe();
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 0);
+
+        // Record an input snapshot directly on `qollect-core` -> `PresenterEventBridge` must
+        // automatically push a refreshed `Arc<ViewSnapshot>` over the watch channel!
+        let live_id = harness
+            .manager
+            .record_input_snapshot(
+                "fn main() {\n    println!(\"hello gpui\");\n}".to_string(),
+                test_meta("RustRover"),
+            )
+            .await
+            .expect("record_input_snapshot");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx.borrow().cards.iter().any(|c| c.id == live_id) {
+                    break;
+                }
+                rx.changed().await.expect("watch channel open");
+            }
+        })
+        .await
+        .expect("presenter auto-refreshed from CoreEvent::ClipboardChanged");
+
+        // Verify note & tag mutations + quick overlay requests
+        let note_overlay = harness
+            .presenter
+            .dispatch(PresenterAction::RequestQuickNote)
+            .await
+            .unwrap();
+        assert_eq!(
+            note_overlay,
+            vec![ShellEffect::OpenQuickNoteOverlay {
+                item_id: live_id.clone()
+            }]
+        );
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::UpdateItemNote {
+                item_id: live_id.clone(),
+                note: Some("  GPUI 入口样板  ".to_string()),
+            })
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetItemTags {
+                item_id: live_id.clone(),
+                tags: vec!["rust".to_string(), " gpui ".to_string(), "rust".to_string()],
+            })
+            .await
+            .unwrap();
+
+        let snap = harness.presenter.snapshot();
+        assert_eq!(
+            snap.cards[0].user_note.as_deref(),
+            Some("GPUI 入口样板")
+        );
+        assert_eq!(snap.cards[0].tags, vec!["rust", "gpui"]);
+        assert!(snap.available_tags.contains(&"rust".to_string()));
+        assert!(snap.available_tags.contains(&"gpui".to_string()));
+
+        // Insert a link item and filter by `ContentTypeFilter::Link`
+        insert_timed_text(
+            &harness.manager,
+            "https://docs.rs/gpui",
+            fixed_now,
+            false,
+            false,
+            &[],
+        )
+        .await;
+        harness
+            .presenter
+            .dispatch(PresenterAction::RefreshFromCore)
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetTypeFilter(ContentTypeFilter::Link))
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+        assert_eq!(harness.presenter.snapshot().cards[0].item_type, "link");
+
+        // Delete focused link item -> list empties under Link filter, then clear filter shows original code item
+        harness
+            .presenter
+            .dispatch(PresenterAction::DeleteFocusedOrSelected)
+            .await
+            .unwrap();
+        assert!(harness.presenter.snapshot().cards.is_empty());
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::ClearActiveFilters)
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+        assert_eq!(harness.presenter.snapshot().cards[0].id, live_id);
+    }
+
+    #[tokio::test]
+    async fn hydrates_truncated_large_item_in_preview_and_supports_load_more_pagination() {
+        let fixed_now = 1_775_080_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        // Insert 64 normal items + 1 large 20KB item (total 65 > DEFAULT_PAGE_SIZE 60)
+        for idx in 0..64 {
+            insert_timed_text(
+                &harness.manager,
+                &format!("paged-entry-{idx:03}"),
+                fixed_now - 200 + idx,
+                false,
+                false,
+                &[],
+            )
+            .await;
+        }
+
+        let full_20kb = format!("HEADER_START_{}_TAIL_END", "x".repeat(20_000));
+        let large_id = insert_timed_text(
+            &harness.manager,
+            &full_20kb,
+            fixed_now,
+            false,
+            false,
+            &[],
+        )
+        .await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .unwrap();
+
+        let page1 = harness.presenter.snapshot();
+        assert_eq!(page1.cards.len(), 60);
+        assert!(page1.has_more);
+        assert_eq!(page1.cards[0].id, large_id);
+        // `get_recent_light` truncates card projection, while focused `PreviewViewModel` hydrates full 20KB text!
+        let preview = page1.preview.as_ref().expect("Normal mode hydrates preview");
+        assert_eq!(preview.id, large_id);
+        assert!(!preview.is_render_truncated);
+        assert!(preview.body_text.ends_with("_TAIL_END"));
+        assert_eq!(preview.body_text.len(), full_20kb.len());
+
+        // Expand pagination window via LoadMore -> all 65 items loaded, `has_more` flips false
+        harness
+            .presenter
+            .dispatch(PresenterAction::LoadMore)
+            .await
+            .unwrap();
+        let page2 = harness.presenter.snapshot();
+        assert_eq!(page2.cards.len(), 65);
+        assert!(!page2.has_more);
+    }
+}

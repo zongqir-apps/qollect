@@ -77,12 +77,16 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: |
+            . -> target
             src-tauri -> target
             tools/check-updater-signature -> target
           shared-key: "qollect-windows-build"
           save-if: ${{ github.ref == 'refs/heads/dev-fav' }}
 
-      - name: Run Rust unit tests before packaging
+      - name: Run pure-Rust workspace unit & GPUI headless UI tests (core + presenter + host + gpui)
+        run: cargo test --manifest-path Cargo.toml --workspace --lib
+
+      - name: Run Tauri shell unit tests before packaging
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Verify updater pubkey matches signing key

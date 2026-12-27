@@ -1,21 +1,15 @@
-pub mod ai;
+pub use qollect_core::{
+    ai, async_rt, collector, config, copy_on_select, core, email, events, http_client, locale,
+    mcp, ocr, repository, share, startup_metrics,
+};
+
 pub mod app_bootstrap;
 pub mod chat_context_capture;
-pub mod collector;
 pub mod commands;
-pub mod config;
-pub mod copy_on_select;
-pub mod core;
 pub mod crash_log;
-pub mod email;
-pub mod http_client;
-pub mod mcp;
-pub mod ocr;
 pub mod platform;
-pub mod repository;
-pub mod share;
 pub mod shortcuts;
-pub mod startup_metrics;
+pub mod tauri_event_sink;
 pub mod tray;
 pub mod window_lifecycle;
 

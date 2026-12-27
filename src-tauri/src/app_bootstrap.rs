@@ -296,6 +296,7 @@ where
 
 pub fn run() {
     crash_log::install_panic_hook();
+    crate::async_rt::init_runtime_handle(tauri::async_runtime::handle().inner().clone());
     crash_log::record_lifecycle_event(
         "STARTUP",
         &format!(
@@ -557,6 +558,9 @@ pub fn run() {
                 // Clone app_dir for MCP server usage.
                 let app_dir_for_mcp = app_dir.clone();
 
+                let event_sink = Arc::new(crate::tauri_event_sink::TauriEventSink(
+                    app.app_handle().clone(),
+                ));
                 let manager = Arc::new(ClipboardManager::new(
                     platform,
                     repository,
@@ -564,7 +568,7 @@ pub fn run() {
                     app_dir,
                     ai_config_arc,
                     ocr_service_arc,
-                    app.app_handle().clone(),
+                    event_sink,
                     app_lock_state.clone(),
                 ));
 

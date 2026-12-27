@@ -1,0 +1,303 @@
+use qollect_core::core::models::{DateRange, SearchFilters};
+use serde::{Deserialize, Serialize};
+
+use crate::format::{
+    ColorSwatch, FileSummary, LinkSummary, QuickEntity, TimelineBucket, TimelineTone,
+};
+
+pub const DEFAULT_PAGE_SIZE: usize = 60;
+pub const MAX_PAGE_LIMIT: usize = 1_000;
+pub const MAX_RECENT_SEARCHES: usize = 12;
+
+/// Active stream surface.
+/// Enforces `AGENTS.md` semantic rule:
+/// - `History`: full timeline stream
+/// - `Collection`: strictly bound to `is_favorite` (decoupled filter state from `History`)
+/// (`is_pinned` is exclusively reserved for `workbench` pin semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SurfaceMode {
+    #[default]
+    History,
+    Collection,
+}
+
+/// Window layout density (`800x600` Normal split-view vs `320x450` Mini single-column HUD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WindowDensity {
+    #[default]
+    Normal,
+    Mini,
+}
+
+/// Sequential multi-paste queue mode (inspired by native HUD workflows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PasteQueueMode {
+    #[default]
+    Off,
+    Fifo,
+    Lifo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ContentTypeFilter {
+    #[default]
+    All,
+    Text,
+    Image,
+    File,
+    Link,
+    Code,
+}
+
+impl ContentTypeFilter {
+    pub fn as_db_type(self) -> Option<&'static str> {
+        match self {
+            Self::All | Self::Code => None,
+            Self::Text => Some("text"),
+            Self::Image => Some("image"),
+            Self::File => Some("file"),
+            Self::Link => Some("link"),
+        }
+    }
+}
+
+/// Independent filter state per stream (`history_filter` vs `collection_filter`)
+/// so switching tabs never leaks queries or tag selections across surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFilterState {
+    /// Raw live input in the search box (updated synchronously on every keystroke).
+    pub input_query: String,
+    /// Committed query actively applied against `qollect-core` SQLite search.
+    pub committed_query: String,
+    pub type_filter: ContentTypeFilter,
+    pub selected_tags: Vec<String>,
+    pub date_range: Option<(i64, i64)>,
+    pub workbench_pinned_only: bool,
+    pub page_limit: usize,
+    pub recent_searches: Vec<String>,
+}
+
+impl Default for StreamFilterState {
+    fn default() -> Self {
+        Self {
+            input_query: String::new(),
+            committed_query: String::new(),
+            type_filter: ContentTypeFilter::All,
+            selected_tags: Vec::new(),
+            date_range: None,
+            workbench_pinned_only: false,
+            page_limit: DEFAULT_PAGE_SIZE,
+            recent_searches: Vec::new(),
+        }
+    }
+}
+
+impl StreamFilterState {
+    pub fn has_committed_user_filters(&self) -> bool {
+        !self.committed_query.trim().is_empty()
+            || self.type_filter != ContentTypeFilter::All
+            || !self.selected_tags.is_empty()
+            || self.date_range.is_some()
+            || self.workbench_pinned_only
+    }
+
+    pub fn has_user_applied_filters(&self) -> bool {
+        !self.input_query.trim().is_empty() || self.has_committed_user_filters()
+    }
+
+    pub fn has_structured_filters(&self, surface: SurfaceMode) -> bool {
+        surface == SurfaceMode::Collection
+            || self.type_filter != ContentTypeFilter::All
+            || !self.selected_tags.is_empty()
+            || self.date_range.is_some()
+            || self.workbench_pinned_only
+    }
+
+    pub fn should_use_search_query(&self, surface: SurfaceMode) -> bool {
+        !self.committed_query.trim().is_empty() || self.has_structured_filters(surface)
+    }
+
+    pub fn to_core_search_filters(&self, surface: SurfaceMode) -> SearchFilters {
+        let mut tag_filter = Vec::new();
+        let mut source_filter = Vec::new();
+        let mut type_tag_filter = Vec::new();
+
+        for raw_tag in &self.selected_tags {
+            let trimmed = raw_tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(src) = trimmed
+                .strip_prefix("Source:")
+                .or_else(|| trimmed.strip_prefix("来源:"))
+            {
+                let s = src.trim();
+                if !s.is_empty() {
+                    source_filter.push(s.to_string());
+                }
+            } else if let Some(tp) = trimmed
+                .strip_prefix("Type:")
+                .or_else(|| trimmed.strip_prefix("类型:"))
+            {
+                let t = tp.trim().to_lowercase();
+                if !t.is_empty() {
+                    type_tag_filter.push(t);
+                }
+            } else {
+                tag_filter.push(trimmed.to_string());
+            }
+        }
+
+        SearchFilters {
+            type_filter: self.type_filter.as_db_type().map(ToString::to_string),
+            tag_filter: (!tag_filter.is_empty()).then_some(tag_filter),
+            source_filter: (!source_filter.is_empty()).then_some(source_filter),
+            type_tag_filter: (!type_tag_filter.is_empty()).then_some(type_tag_filter),
+            date_range: self.date_range.map(|(start, end)| DateRange { start, end }),
+            is_pinned: self.workbench_pinned_only.then_some(true),
+            is_favorite: (surface == SurfaceMode::Collection).then_some(true),
+            workbench_id: None,
+            require_code_language: (self.type_filter == ContentTypeFilter::Code).then_some(true),
+        }
+    }
+
+    pub fn record_recent_search(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_searches.retain(|existing| existing != trimmed);
+        self.recent_searches.insert(0, trimmed.to_string());
+        if self.recent_searches.len() > MAX_RECENT_SEARCHES {
+            self.recent_searches.truncate(MAX_RECENT_SEARCHES);
+        }
+    }
+
+    pub fn clear_active_filters(&mut self) {
+        self.input_query.clear();
+        self.committed_query.clear();
+        self.type_filter = ContentTypeFilter::All;
+        self.selected_tags.clear();
+        self.date_range = None;
+        self.workbench_pinned_only = false;
+        self.page_limit = DEFAULT_PAGE_SIZE;
+    }
+}
+
+/// First card index of each timeline bucket in `History` mode (supports `Alt+1..4` instant jumps).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineGroupOffsets {
+    pub today: Option<usize>,
+    pub yesterday: Option<usize>,
+    pub last_7_days: Option<usize>,
+    pub older: Option<usize>,
+}
+
+impl TimelineGroupOffsets {
+    pub fn index_for(&self, bucket: TimelineBucket) -> Option<usize> {
+        match bucket {
+            TimelineBucket::Today => self.today,
+            TimelineBucket::Yesterday => self.yesterday,
+            TimelineBucket::Last7Days => self.last_7_days,
+            TimelineBucket::Older => self.older,
+        }
+    }
+}
+
+/// Pre-projected card view model ready for zero-logic rendering in GPUI / TUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardViewModel {
+    pub id: String,
+    pub item_type: String,
+    pub snippet: String,
+    pub ai_title: Option<String>,
+    pub char_count: usize,
+    pub line_count: usize,
+    pub time_label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub timeline_bucket: TimelineBucket,
+    pub timeline_tone: TimelineTone,
+    pub source_app: String,
+    pub window_title: String,
+    pub tags: Vec<String>,
+    pub user_note: Option<String>,
+    pub code_language: Option<String>,
+    /// Strictly maps to `Collection` (`is_favorite`).
+    pub is_collection_favorite: bool,
+    /// Strictly maps to `Workbench` (`is_pinned`).
+    pub is_workbench_pinned: bool,
+    pub is_focused: bool,
+    pub is_selected: bool,
+    /// 1-based paste order badge when `PasteQueueMode` is `Fifo` or `Lifo`.
+    pub queue_badge: Option<usize>,
+    pub thumbnail_path: Option<String>,
+    pub color_swatch: Option<ColorSwatch>,
+    pub quick_entities: Vec<QuickEntity>,
+    pub link_summary: Option<LinkSummary>,
+    pub file_summary: Option<FileSummary>,
+}
+
+/// Hydrated detail preview for the focused card (used in `Normal` split-pane mode or hover preview).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewViewModel {
+    pub id: String,
+    pub item_type: String,
+    pub body_text: String,
+    pub is_render_truncated: bool,
+    pub ocr_text: Option<String>,
+    pub code_language: Option<String>,
+    pub user_note: Option<String>,
+    pub tags: Vec<String>,
+    pub source_app: String,
+    pub window_title: String,
+    pub source_url: Option<String>,
+    pub raw_image_path: Option<String>,
+    pub thumbnail_path: Option<String>,
+    pub color_swatch: Option<ColorSwatch>,
+    pub quick_entities: Vec<QuickEntity>,
+    pub is_collection_favorite: bool,
+    pub is_workbench_pinned: bool,
+}
+
+/// Immutable, atomic UI snapshot projected by `QollectPresenter` and consumed via `Arc<ViewSnapshot>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSnapshot {
+    pub revision: u64,
+    pub language: String,
+    pub surface_mode: SurfaceMode,
+    pub density: WindowDensity,
+    pub is_panel_visible: bool,
+    pub active_filter: StreamFilterState,
+    pub available_tags: Vec<String>,
+    pub cards: Vec<CardViewModel>,
+    pub focused_index: Option<usize>,
+    pub selected_ids: Vec<String>,
+    pub queue_mode: PasteQueueMode,
+    pub preview: Option<PreviewViewModel>,
+    pub timeline_offsets: TimelineGroupOffsets,
+    pub has_more: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for ViewSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            language: "zh-CN".to_string(),
+            surface_mode: SurfaceMode::History,
+            density: WindowDensity::Normal,
+            is_panel_visible: false,
+            active_filter: StreamFilterState::default(),
+            available_tags: Vec::new(),
+            cards: Vec::new(),
+            focused_index: None,
+            selected_ids: Vec::new(),
+            queue_mode: PasteQueueMode::Off,
+            preview: None,
+            timeline_offsets: TimelineGroupOffsets::default(),
+            has_more: false,
+            last_error: None,
+        }
+    }
+}

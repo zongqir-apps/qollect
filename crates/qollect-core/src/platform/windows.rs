@@ -424,9 +424,9 @@ pub mod windows {
                             Ok(content) => {
                                 advance_last_sequence(sequence);
 
-                                // Spawn async callback on Tauri's shared runtime so listener thread is not blocked
+                                // Spawn async callback on shared Tokio runtime so listener thread is not blocked
                                 let fut = callback(content, metadata);
-                                tauri::async_runtime::spawn(async move {
+                                crate::async_rt::spawn(async move {
                                     if let Err(e) = fut.await {
                                         eprintln!("Callback error: {:?}", e);
                                         crate::crash_log::log_runtime(

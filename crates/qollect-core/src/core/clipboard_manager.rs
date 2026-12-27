@@ -19,8 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tauri::AppHandle;
-use tauri::Emitter;
+use crate::events::{CoreEvent, SharedEventSink};
 use tokio::sync::Semaphore;
 
 const CLIPBOARD_ROLLBACK_SUPPRESSION_WINDOW_MS: u128 = 900;
@@ -59,7 +58,7 @@ pub struct ClipboardManager {
     clipboard_event_lock: Arc<tokio::sync::Mutex<()>>, // Serialize handle_clipboard_change FIFO
     collector_sync_lock: Arc<tokio::sync::Mutex<()>>, // Single-flight collector batch sync
     transition_state: Arc<Mutex<ClipboardTransitionState>>,
-    app_handle: AppHandle,
+    app_handle: SharedEventSink,
     app_lock: Arc<crate::core::app_lock::AppLockState>,
     pub paused: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
@@ -77,7 +76,7 @@ impl ClipboardManager {
         app_dir: PathBuf,
         ai_config: Arc<Mutex<AIConfig>>,
         ocr_config: Arc<Mutex<Option<OcrService>>>,
-        app_handle: AppHandle,
+        app_handle: SharedEventSink,
         app_lock: Arc<crate::core::app_lock::AppLockState>,
     ) -> Self {
         let image_dir = app_dir.join("images");
@@ -182,7 +181,7 @@ impl ClipboardManager {
         // Repeated text entered at different times is still meaningful input history.
         let item_id = item.id.clone();
         self.insert_item(&item).await?;
-        let _ = self.app_handle.emit("clipboard-changed", ());
+        self.app_handle.emit(CoreEvent::ClipboardChanged);
         Ok(item_id)
     }
 
@@ -207,7 +206,7 @@ impl ClipboardManager {
             chrono::Utc::now().timestamp(),
         )
         .await?;
-        let _ = self.app_handle.emit("clipboard-changed", ());
+        self.app_handle.emit(CoreEvent::ClipboardChanged);
         Ok(())
     }
 
@@ -552,7 +551,7 @@ impl ClipboardManager {
         link_preview_semaphore: Arc<Semaphore>,
         ocr_semaphore: Arc<Semaphore>,
         transition_state: Arc<Mutex<ClipboardTransitionState>>,
-        app_handle: AppHandle,
+        app_handle: SharedEventSink,
         app_lock: Arc<crate::core::app_lock::AppLockState>,
         chunk_buffer: Arc<Mutex<std::collections::HashMap<String, ChunkSession>>>,
         _platform: Arc<dyn PlatformClipboard>,
@@ -705,13 +704,14 @@ impl ClipboardManager {
                                                             "[ChunkProtocol] Session '{}' timed out (received {}/{} chunks)",
                                                             session_id_clone, received, stale.total
                                                         );
-                                                        let _ = app_handle_clone.emit(
-                                                            "clipboard-chunk-timeout",
-                                                            ChunkTimeoutPayload {
-                                                                session_id: session_id_clone,
-                                                                received,
-                                                                total: stale.total,
-                                                            },
+                                                        app_handle_clone.emit(
+                                                            CoreEvent::ChunkTimeout(
+                                                                ChunkTimeoutPayload {
+                                                                    session_id: session_id_clone,
+                                                                    received,
+                                                                    total: stale.total,
+                                                                },
+                                                            ),
                                                         );
                                                     }
                                                 }
@@ -726,14 +726,11 @@ impl ClipboardManager {
                         });
                     }
 
-                    let _ = app_handle.emit(
-                        "clipboard-chunk-progress",
-                        ChunkProgressPayload {
-                            session_id: session_id.clone(),
-                            index,
-                            total,
-                        },
-                    );
+                    app_handle.emit(CoreEvent::ChunkProgress(ChunkProgressPayload {
+                        session_id: session_id.clone(),
+                        index,
+                        total,
+                    }));
 
                     if let Some(assembled) = assembled_opt {
                         let char_count = assembled.chars().count();
@@ -741,13 +738,10 @@ impl ClipboardManager {
                             "[ChunkProtocol] Successfully reassembled session '{}' into {} chars",
                             session_id, char_count
                         );
-                        let _ = app_handle.emit(
-                            "clipboard-chunk-complete",
-                            ChunkCompletePayload {
-                                total,
-                                char_count,
-                            },
-                        );
+                        app_handle.emit(CoreEvent::ChunkComplete(ChunkCompletePayload {
+                            total,
+                            char_count,
+                        }));
                         // Intentionally do NOT set system clipboard here to prevent
                         // remote desktop bidirectional clipboard sync from bouncing back to the host!
                         // Drop final-chunk HTML/RTF raw formats so rich-text editors never paste
@@ -850,7 +844,7 @@ impl ClipboardManager {
                             &image_hash, existing.id
                         );
                         let _ = repo_lock.touch(&existing.id).await;
-                        let _ = app_handle.emit("clipboard-changed", ());
+                        app_handle.emit(CoreEvent::ClipboardChanged);
                         return Ok(());
                     }
                 }
@@ -1116,7 +1110,7 @@ impl ClipboardManager {
         let item_content = item.content.clone();
         let item_image_paths = item.image_paths.clone();
         let item_metadata = item.metadata.clone();
-        let _ = app_handle.emit("clipboard-changed", ());
+        app_handle.emit(CoreEvent::ClipboardChanged);
         println!("[Clipboard] item saved");
 
         // Process AI tags and OCR asynchronously for new items only.
@@ -1201,8 +1195,7 @@ impl ClipboardManager {
                                                 .await
                                                 .is_ok()
                                             {
-                                                let _ =
-                                                    app_handle_clone.emit("clipboard-changed", ());
+                                                app_handle_clone.emit(CoreEvent::ClipboardChanged);
                                             }
                                             println!(
                                                 "Auto OCR text captured: {} chars",
@@ -1304,7 +1297,7 @@ impl ClipboardManager {
                                                 }
 
                                                 let _ = repo_lock.update(&item).await;
-                                                let _ = app_handle_clone.emit("clipboard-changed", ());
+                                                app_handle_clone.emit(CoreEvent::ClipboardChanged);
                                                 println!("[AI] enrichment added from OCR text: tags={:?}, title={:?}, queries={:?}", tags, title, queries);
                                             }
                                         } else {
@@ -1409,7 +1402,7 @@ impl ClipboardManager {
                                     ) {
                                         item.metadata = Some(next_metadata);
                                         let _ = repo_lock.update(&item).await;
-                                        let _ = app_handle_clone.emit("clipboard-changed", ());
+                                        app_handle_clone.emit(CoreEvent::ClipboardChanged);
                                     }
                                 }
                             }
@@ -1474,7 +1467,7 @@ impl ClipboardManager {
                                             }
 
                                             let _ = repo_lock.update(&item).await;
-                                            let _ = app_handle_clone.emit("clipboard-changed", ());
+                                            app_handle_clone.emit(CoreEvent::ClipboardChanged);
                                             println!(
                                                 "[AI] tags: {:?}, code_language: {:?}, title: {:?}, queries: {:?}, translated: {}",
                                                 tags, code_language, title, queries, translated_text.is_some()
@@ -1496,7 +1489,7 @@ impl ClipboardManager {
                                             ) {
                                                 item.metadata = Some(next_metadata);
                                                 let _ = repo_lock.update(&item).await;
-                                                let _ = app_handle_clone.emit("clipboard-changed", ());
+                                                app_handle_clone.emit(CoreEvent::ClipboardChanged);
                                             }
                                         }
                                     }
@@ -1520,7 +1513,7 @@ impl ClipboardManager {
 
     async fn try_enrich_link_preview(
         repo: Arc<ClipboardRepository>,
-        app_handle: AppHandle,
+        app_handle: SharedEventSink,
         link_preview_semaphore: Arc<Semaphore>,
         item_id: String,
         metadata_json: Option<&str>,
@@ -1576,7 +1569,7 @@ impl ClipboardManager {
             return;
         }
 
-        let _ = app_handle.emit("clipboard-changed", ());
+        app_handle.emit(CoreEvent::ClipboardChanged);
     }
 
     fn extract_link_preview_title_from_metadata(metadata_json: &str) -> Option<String> {
@@ -1669,7 +1662,7 @@ impl ClipboardManager {
         config_repo: Arc<ConfigRepository>,
         image_dir: PathBuf,
         last_cleanup_at: Arc<AtomicI64>,
-        app_handle: AppHandle,
+        app_handle: SharedEventSink,
     ) -> usize {
         let now = chrono::Utc::now().timestamp();
         let last = last_cleanup_at.load(Ordering::Acquire);
@@ -1721,7 +1714,7 @@ impl ClipboardManager {
         .await;
 
         println!("[Cleanup] deleted {} expired items", count);
-        let _ = app_handle.emit("clipboard-changed", ());
+        app_handle.emit(CoreEvent::ClipboardChanged);
         count
     }
 
@@ -1939,7 +1932,7 @@ impl ClipboardManager {
             })
             .await;
         }
-        let _ = self.app_handle.emit("clipboard-changed", ());
+        self.app_handle.emit(CoreEvent::ClipboardChanged);
         Ok(())
     }
 
@@ -2159,7 +2152,7 @@ impl ClipboardManager {
 
         let repo = &self.repository;
         repo.insert(&item).await?;
-        let _ = self.app_handle.emit("clipboard-changed", ());
+        self.app_handle.emit(CoreEvent::ClipboardChanged);
 
         Ok(item)
     }

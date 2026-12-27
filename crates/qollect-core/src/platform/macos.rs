@@ -570,7 +570,7 @@ impl PlatformClipboard for MacosClipboard {
                         }
                         let metadata = Self::get_active_window_info_static();
                         let fut = callback(content, metadata);
-                        tauri::async_runtime::spawn(async move {
+                        crate::async_rt::spawn(async move {
                             if let Err(error) = fut.await {
                                 eprintln!("[Clipboard:macOS] callback failed: {}", error);
                             }
