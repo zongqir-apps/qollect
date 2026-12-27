@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::TimelineBucket;
 use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode, WindowDensity};
+use crate::transforms::TransformRuleId;
 
 /// Pure user/system intents dispatched from any thin UI shell (`GPUI`, `TUI`, or test harness)
 /// into `QollectPresenter`.
@@ -67,12 +68,22 @@ pub enum PresenterAction {
     ConfirmMergeSelectedPaste { separator: Option<String> },
     /// 1-click copy & paste of a quick-extracted entity (OTP code, meeting ID, URL, email).
     PasteQuickEntity { value: String },
+    /// Toggle transformed preview display for the focused item (`None` resets to raw text).
+    TogglePreviewTransform { rule_id: Option<TransformRuleId> },
+    /// Apply a smart text transform against the full item body, copy to clipboard, and optionally auto-paste.
+    ApplyTransformAndPaste {
+        item_id: Option<String>,
+        rule_id: TransformRuleId,
+        paste_immediately: bool,
+    },
     /// Toggle `Collection` favorite (`is_favorite`) on focused card or specific item ID.
     ToggleCollectionFavorite { item_id: Option<String> },
     /// Toggle `Workbench` pin (`is_pinned`) on focused card or specific item ID.
     ToggleWorkbenchPin { item_id: Option<String> },
     /// Delete focused item (or all `selected_ids` when multi-select is active).
     DeleteFocusedOrSelected,
+    /// Create a standalone quick text note directly inside clipboard history.
+    CreateQuickNote { content: String },
     /// Save or clear `user_note` on an item.
     UpdateItemNote {
         item_id: String,

@@ -158,6 +158,7 @@ impl ClipboardManager {
     /// Release unused SQLite page-cache memory during idle/background sleep.
     pub async fn shrink_database_memory(&self) {
         self.repository.shrink_memory().await;
+        crate::core::tokenizer::release_memory();
     }
 
     pub async fn get_database_health_stats(

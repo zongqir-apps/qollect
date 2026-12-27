@@ -18,11 +18,13 @@ use crate::hud_view::QollectHudView;
 
 pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
 
-/// Window pixel dimensions `(width, height)` for each HUD density mode.
+/// Window pixel dimensions `(width, height)` for each HUD density mode:
+/// - `Mini`: crisp borderless narrow stream (`348x540`, matching legacy compact screenshot)
+/// - `Normal`: refined drawer-capable HUD (`480x560`, indented preview drawer over stream)
 pub fn window_size_for_density(density: WindowDensity) -> (f32, f32) {
     match density {
-        WindowDensity::Normal => (880.0, 620.0),
-        WindowDensity::Mini => (360.0, 500.0),
+        WindowDensity::Normal => (480.0, 560.0),
+        WindowDensity::Mini => (348.0, 540.0),
     }
 }
 
@@ -270,6 +272,11 @@ pub fn attach_resident_daemon_coordinator(
 ) {
     if let Some(ref native_host) = native_host_opt {
         native_host.bind_gpui_window(window);
+        if !native_host.is_window_visible() {
+            // Cold `--minimized` tray boot should also run the 15s idle memory trim so SQLite
+            // caches and Windows working-set pages shrink cleanly without waiting for a hide event.
+            native_host.schedule_debounced_idle_memory_trim();
+        }
     }
 
     let host_for_close = Arc::clone(&shell_host);

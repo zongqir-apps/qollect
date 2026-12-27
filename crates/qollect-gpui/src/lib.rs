@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod host;
 pub mod hud_view;
 pub mod keymap;
+pub mod theme;
 
 pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
 pub use host::{
@@ -234,8 +235,8 @@ mod tests {
     /// 2) Total non-test source lines across `crates/qollect-gpui/src/` must stay strictly `< 4,000` LOC (target `< 2,800` LOC).
     #[test]
     fn enforces_thin_shell_dependency_zero_unsafe_and_loc_budget_firewall() {
-        assert_eq!(window_size_for_density(WindowDensity::Normal), (880.0, 620.0));
-        assert_eq!(window_size_for_density(WindowDensity::Mini), (360.0, 500.0));
+        assert_eq!(window_size_for_density(WindowDensity::Normal), (480.0, 560.0));
+        assert_eq!(window_size_for_density(WindowDensity::Mini), (348.0, 540.0));
 
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
@@ -284,8 +285,8 @@ mod tests {
             "Thin-shell budget exceeded: {prod_lines} LOC >= {MAX_DISPOSABLE_SHELL_NON_TEST_LOC} LOC"
         );
         assert!(
-            prod_lines < 2_800,
-            "Expected pure GPUI UI shell < 2,800 LOC after host extraction, got {prod_lines} LOC"
+            prod_lines < 3_600,
+            "Expected pure GPUI UI shell < 3,600 LOC with macOS theme tokens, got {prod_lines} LOC"
         );
     }
 
@@ -339,8 +340,9 @@ mod tests {
         })
         .unwrap();
 
-        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
             window.try_find("hud-preview-pane").is_none()
+                && hud.read(cx).snapshot().density == WindowDensity::Mini
         })
         .await;
 
@@ -599,6 +601,81 @@ mod tests {
         .await;
 
         assert_eq!(rig.clipboard.take_written(), vec!["718293"]);
+        assert_eq!(rig.shell_host.hide_count(), 1);
+        assert_eq!(rig.shell_host.auto_paste_count(), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn renders_smart_transform_buttons_in_preview_supports_preview_toggle_and_one_click_paste(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let rt = ensure_tokio_reactor();
+
+        let compact_json = r#"{"tool":"Qollect","native":true}"#;
+        rt.block_on(async {
+            let meta = WindowMetadata {
+                source_app: "WindowsTerminal".to_string(),
+                window_title: "PowerShell".to_string(),
+                source_url: None,
+                is_self: false,
+            };
+            let mut item = ClipboardItem::new_text(compact_json.to_string(), meta);
+            item.created_at = 1_775_100_020;
+            item.updated_at = 1_775_100_020;
+            rig.manager.insert_item(&item).await.expect("insert json item");
+            rig.presenter
+                .dispatch(PresenterAction::RefreshFromCore)
+                .await
+                .expect("refresh presenter");
+            rig.presenter
+                .dispatch(PresenterAction::FocusIndex(0))
+                .await
+                .expect("focus json item");
+        });
+
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-preview-transforms").is_some()
+                && window.try_find(("preview-transform-paste", 0usize)).is_some()
+                && window.try_find(("preview-transform-toggle", 0usize)).is_some()
+        })
+        .await;
+
+        // Click "预览" to preview formatted JSON in-place without closing the HUD
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click(("preview-transform-toggle", 0usize), cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window
+                .try_find("hud-preview-body")
+                .and_then(|node| node.label().map(|s| s.to_string()))
+                .is_some_and(|text| text.contains("\n  \"native\": true"))
+        })
+        .await;
+        assert!(hud.read_with(cx, |v, _| v.snapshot().is_panel_visible));
+
+        // Click the primary transform button ("格式化 JSON") -> copies formatted JSON, hides HUD, triggers auto-paste
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click(("preview-transform-paste", 0usize), cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            !hud.read(cx).snapshot().is_panel_visible
+        })
+        .await;
+
+        let written = rig.clipboard.take_written();
+        assert_eq!(written.len(), 1);
+        assert!(written[0].contains("\n  \"tool\": \"Qollect\""));
         assert_eq!(rig.shell_host.hide_count(), 1);
         assert_eq!(rig.shell_host.auto_paste_count(), 1);
     }

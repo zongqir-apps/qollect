@@ -12,9 +12,15 @@ use qollect_core::repository::clipboard_repo::ClipboardRepository;
 use qollect_core::repository::config_repo::ConfigRepository;
 use qollect_presenter::{PresenterAction, PresenterEventBridge, QollectPresenter};
 
-pub const APP_IDENTIFIER: &str = "com.qollect.app";
+pub const APP_IDENTIFIER: &str = "com.qollect.clipboard";
 
 pub fn resolve_default_app_data_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("QOLLECT_DATA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     qollect_host::resolve_default_app_data_dir(APP_IDENTIFIER)
 }
 

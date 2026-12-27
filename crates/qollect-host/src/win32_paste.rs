@@ -229,7 +229,7 @@ mod imp_win32 {
 
     fn is_valid_external_target(hwnd: HWND) -> bool {
         unsafe {
-            if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            if hwnd.is_invalid() || !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 return false;
             }
             let mut pid = 0u32;
@@ -286,7 +286,7 @@ mod imp_win32 {
             if GetGUIThreadInfo(tid, &mut gui).is_ok()
                 && !gui.hwndFocus.is_invalid()
                 && gui.hwndFocus != root_hwnd
-                && IsWindow(gui.hwndFocus).as_bool()
+                && IsWindow(Some(gui.hwndFocus)).as_bool()
                 && IsChild(root_hwnd, gui.hwndFocus).as_bool()
             {
                 return gui.hwndFocus.0 as usize;
@@ -456,7 +456,7 @@ mod imp_win32 {
             let _ = SetForegroundWindow(root_hwnd);
             if entry.focus_hwnd != 0 {
                 let child = HWND(entry.focus_hwnd as *mut _);
-                if IsWindow(child).as_bool() && IsChild(root_hwnd, child).as_bool() {
+                if IsWindow(Some(child)).as_bool() && IsChild(root_hwnd, child).as_bool() {
                     let _ = SetFocus(Some(child));
                 }
             }

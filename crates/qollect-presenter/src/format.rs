@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -98,12 +98,12 @@ pub fn build_card_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Format relative & absolute timestamps without JS Intl overhead.
+/// Format relative & absolute timestamps matching Qollect's concise style (`刚刚` / `1分钟前` / `12/27 20:44`).
 pub fn format_card_time(timestamp_secs: i64, now_secs: i64, language: &str) -> String {
     let is_zh = language.to_lowercase().starts_with("zh");
     let diff = now_secs - timestamp_secs;
 
-    if (0..86_400).contains(&diff) {
+    if (0..3_600).contains(&diff) {
         if diff < 60 {
             return if is_zh {
                 "刚刚".to_string()
@@ -111,36 +111,37 @@ pub fn format_card_time(timestamp_secs: i64, now_secs: i64, language: &str) -> S
                 "Just now".to_string()
             };
         }
-        if diff < 3_600 {
-            let mins = diff / 60;
-            return if is_zh {
-                format!("{mins} 分钟前")
-            } else {
-                format!("{mins}m ago")
-            };
-        }
-        let hours = diff / 3_600;
+        let mins = diff / 60;
         return if is_zh {
-            format!("{hours} 小时前")
+            format!("{mins}分钟前")
         } else {
-            format!("{hours}h ago")
+            format!("{mins}m ago")
         };
     }
 
-    let Some(dt) = Utc.timestamp_opt(timestamp_secs, 0).single() else {
+    let Some(dt) = Local.timestamp_opt(timestamp_secs, 0).single() else {
         return String::new();
     };
-    let now_year = Utc
+    let now_year = Local
         .timestamp_opt(now_secs, 0)
         .single()
-        .map(|d: DateTime<Utc>| d.year())
+        .map(|d: DateTime<Local>| d.year())
         .unwrap_or(1970);
 
     if dt.year() == now_year {
-        dt.format("%m-%d %H:%M").to_string()
+        dt.format("%m/%d %H:%M").to_string()
     } else {
-        dt.format("%Y-%m-%d %H:%M").to_string()
+        dt.format("%Y/%m/%d %H:%M").to_string()
     }
+}
+
+/// Format exact local timestamp for preview drawer footer (`12/27 20:45`).
+pub fn format_exact_local_time(timestamp_secs: i64) -> String {
+    Local
+        .timestamp_opt(timestamp_secs, 0)
+        .single()
+        .map(|dt| dt.format("%m/%d %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 pub fn classify_timeline_bucket(timestamp_secs: i64, now_secs: i64) -> TimelineBucket {

@@ -10,7 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, WindowBounds, WindowKind, WindowOptions, px, size};
+use gpui_kit::{
+    Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px, size,
+};
 use qollect_gpui::{
     BootstrappedRuntime, HudShellHost, NativeShellHost, QollectHudView, TrayDaemonHandle,
     TrayMenuSnapshot, attach_resident_daemon_coordinator, register_hud_keybindings,
@@ -30,10 +32,18 @@ fn main() {
     let app_lock = Arc::clone(&runtime.app_lock);
     let general_cfg = runtime.general_config.clone();
 
-    let startup_hotkey = resolve_startup_hotkey(
-        general_cfg.toggle_window_shortcut_enabled,
-        &general_cfg.toggle_window_shortcut,
-    );
+    let shortcut_override = std::env::var("QOLLECT_TOGGLE_SHORTCUT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (hk_enabled, hk_spec) = match shortcut_override.as_deref() {
+        Some(spec) => (true, spec),
+        None => (
+            general_cfg.toggle_window_shortcut_enabled,
+            general_cfg.toggle_window_shortcut.as_str(),
+        ),
+    };
+    let startup_hotkey = resolve_startup_hotkey(hk_enabled, hk_spec);
     let hotkey_label = startup_hotkey.as_ref().map(|hk| hk.display_label.clone());
     let can_lock = general_cfg
         .lock_password_hash
@@ -56,9 +66,11 @@ fn main() {
     let native_host = NativeShellHost::new(Arc::clone(&manager), initial_visible);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            qollect_gpui::theme::register_bundled_fonts(cx);
+            qollect_gpui::theme::apply_macos_theme_overrides(cx);
             register_hud_keybindings(cx);
 
             let initial_density = presenter.snapshot().density;
@@ -67,9 +79,12 @@ fn main() {
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                window_background: WindowBackgroundAppearance::MicaBackdrop,
                 kind: WindowKind::PopUp,
                 focus: initial_visible,
                 show: initial_visible,
+                is_movable: true,
                 is_minimizable: false,
                 app_id: Some(qollect_gpui::APP_IDENTIFIER.to_string()),
                 ..WindowOptions::default()

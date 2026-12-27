@@ -2,6 +2,7 @@ pub mod actions;
 pub mod format;
 pub mod model;
 pub mod presenter;
+pub mod transforms;
 
 pub use actions::{PresenterAction, ShellEffect};
 pub use format::{
@@ -13,6 +14,10 @@ pub use model::{
     SurfaceMode, TimelineGroupOffsets, ViewSnapshot, WindowDensity,
 };
 pub use presenter::{ClockFn, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS};
+pub use transforms::{
+    apply_transform, resolve_matching_transforms, TransformCategory, TransformContext,
+    TransformOption, TransformRuleId, ALL_TRANSFORM_RULES, MAX_TRANSFORM_MATCH_LENGTH,
+};
 
 #[cfg(test)]
 mod tests {
@@ -40,6 +45,7 @@ mod tests {
     };
     use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode, WindowDensity};
     use crate::presenter::{PresenterEventBridge, QollectPresenter};
+    use crate::transforms::TransformRuleId;
 
     #[derive(Default)]
     struct RecordingPlatformClipboard {
@@ -304,12 +310,13 @@ mod tests {
         assert_eq!(format_card_time(base_now - 15, base_now, "en-US"), "Just now");
         assert_eq!(
             format_card_time(base_now - 300, base_now, "zh-CN"),
-            "5 分钟前"
+            "5分钟前"
         );
         assert_eq!(
-            format_card_time(base_now - 7_200, base_now, "en-US"),
-            "2h ago"
+            format_card_time(base_now - 300, base_now, "en-US"),
+            "5m ago"
         );
+        assert!(format_card_time(base_now - 7_200, base_now, "zh-CN").contains('/'));
 
         assert_eq!(
             classify_timeline_bucket(base_now - 120, base_now),
@@ -1013,5 +1020,110 @@ mod tests {
         let page2 = harness.presenter.snapshot();
         assert_eq!(page2.cards.len(), 65);
         assert!(!page2.has_more);
+    }
+
+    #[tokio::test]
+    async fn preview_projects_matching_transforms_supports_preview_toggle_and_one_click_paste() {
+        let fixed_now = 1_750_000_000i64;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let raw_json = r#"{"msg":"\u4f60\u597d","count":2}"#;
+        let json_id = insert_timed_text(&harness.manager, raw_json, fixed_now, false, false, &[]).await;
+        let _plain_id = insert_timed_text(
+            &harness.manager,
+            "普通纯文本无须转换",
+            fixed_now - 10,
+            false,
+            false,
+            &[],
+        )
+        .await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::SetPanelVisible(true))
+            .await
+            .unwrap();
+
+        let snap = harness.presenter.snapshot();
+        let preview = snap.preview.as_ref().expect("preview hydrated");
+        assert_eq!(preview.id, json_id);
+        assert!(preview
+            .available_transforms
+            .iter()
+            .any(|t| t.id == TransformRuleId::UnicodeDecode));
+        assert!(preview
+            .available_transforms
+            .iter()
+            .any(|t| t.id == TransformRuleId::JsonPretty));
+        assert!(preview.active_transform_id.is_none());
+        assert!(preview.transformed_preview_text.is_none());
+
+        // Toggle transformed preview on for JsonPretty
+        harness
+            .presenter
+            .dispatch(PresenterAction::TogglePreviewTransform {
+                rule_id: Some(TransformRuleId::JsonPretty),
+            })
+            .await
+            .unwrap();
+        let snap_prev = harness.presenter.snapshot();
+        let p_prev = snap_prev.preview.as_ref().unwrap();
+        assert_eq!(p_prev.active_transform_id, Some(TransformRuleId::JsonPretty));
+        assert!(p_prev
+            .transformed_preview_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains('\n'));
+
+        // Copy-only transform keeps panel visible and emits toast
+        let copy_effects = harness
+            .presenter
+            .dispatch(PresenterAction::ApplyTransformAndPaste {
+                item_id: Some(json_id.clone()),
+                rule_id: TransformRuleId::UnicodeDecode,
+                paste_immediately: false,
+            })
+            .await
+            .unwrap();
+        assert!(harness.presenter.snapshot().is_panel_visible);
+        assert!(!copy_effects.contains(&ShellEffect::HideWindow));
+        assert_eq!(
+            harness.clipboard.take_written(),
+            vec![r#"{"msg":"你好","count":2}"#.to_string()]
+        );
+
+        // Moving focus to the second item clears transformed preview automatically
+        harness
+            .presenter
+            .dispatch(PresenterAction::MoveFocusDown)
+            .await
+            .unwrap();
+        let snap_plain = harness.presenter.snapshot();
+        let p_plain = snap_plain.preview.as_ref().unwrap();
+        assert!(p_plain.available_transforms.is_empty());
+        assert!(p_plain.active_transform_id.is_none());
+
+        // 1-click transform & paste on json_id writes formatted JSON, hides panel, and triggers auto-paste
+        let paste_effects = harness
+            .presenter
+            .dispatch(PresenterAction::ApplyTransformAndPaste {
+                item_id: Some(json_id),
+                rule_id: TransformRuleId::JsonPretty,
+                paste_immediately: true,
+            })
+            .await
+            .unwrap();
+        assert!(!harness.presenter.snapshot().is_panel_visible);
+        assert!(paste_effects.contains(&ShellEffect::HideWindow));
+        assert!(paste_effects.contains(&ShellEffect::TriggerForegroundAutoPaste));
+        let pasted = harness.clipboard.take_written();
+        assert_eq!(pasted.len(), 1);
+        assert!(pasted[0].contains("\n  \"count\": 2"));
     }
 }

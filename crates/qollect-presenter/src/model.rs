@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, TimelineBucket, TimelineTone,
 };
+use crate::transforms::{TransformOption, TransformRuleId};
 
 pub const DEFAULT_PAGE_SIZE: usize = 60;
 pub const MAX_PAGE_LIMIT: usize = 1_000;
@@ -249,6 +250,7 @@ pub struct PreviewViewModel {
     pub code_language: Option<String>,
     pub user_note: Option<String>,
     pub tags: Vec<String>,
+    pub time_label: String,
     pub source_app: String,
     pub window_title: String,
     pub source_url: Option<String>,
@@ -256,6 +258,9 @@ pub struct PreviewViewModel {
     pub thumbnail_path: Option<String>,
     pub color_swatch: Option<ColorSwatch>,
     pub quick_entities: Vec<QuickEntity>,
+    pub available_transforms: Vec<TransformOption>,
+    pub active_transform_id: Option<TransformRuleId>,
+    pub transformed_preview_text: Option<String>,
     pub is_collection_favorite: bool,
     pub is_workbench_pinned: bool,
 }

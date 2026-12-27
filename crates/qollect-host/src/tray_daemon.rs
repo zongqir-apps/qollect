@@ -217,7 +217,13 @@ impl TrayDaemonHandle {
         let has_hk = next_hotkey.is_some();
         *self.inner.desired_hotkey.lock() = next_hotkey;
         #[cfg(target_os = "windows")]
-        imp_win32::post_helper_command(&self.inner, imp_win32::WM_APP_REBIND_HOTKEY);
+        {
+            if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {
+                imp_win32::post_helper_command(&self.inner, imp_win32::WM_APP_REBIND_HOTKEY);
+            } else {
+                self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
+            }
+        }
         #[cfg(not(target_os = "windows"))]
         self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
     }

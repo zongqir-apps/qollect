@@ -4,19 +4,22 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use qollect_core::core::clipboard_manager::ClipboardManager;
-use qollect_core::core::models::ClipboardItem;
+use qollect_core::core::models::{ClipboardItem, WindowMetadata};
 use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
 use tokio::sync::{watch, Mutex};
 
 use crate::actions::{PresenterAction, ShellEffect};
 use crate::format::{
     build_card_snippet, classify_timeline_bucket, classify_timeline_tone, extract_quick_entities,
-    format_card_time, parse_color_swatch, parse_file_summary, parse_link_summary,
-    truncate_for_preview_render, TimelineBucket, CARD_SNIPPET_MAX_CHARS,
+    format_card_time, format_exact_local_time, parse_color_swatch, parse_file_summary,
+    parse_link_summary, truncate_for_preview_render, TimelineBucket, CARD_SNIPPET_MAX_CHARS,
 };
 use crate::model::{
     CardViewModel, PasteQueueMode, PreviewViewModel, StreamFilterState, SurfaceMode,
     TimelineGroupOffsets, ViewSnapshot, WindowDensity, DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT,
+};
+use crate::transforms::{
+    apply_transform, resolve_matching_transforms, TransformContext, TransformRuleId,
 };
 
 pub const SEARCH_DEBOUNCE_DELAY_MS: u64 = 120;
@@ -40,6 +43,7 @@ struct PresenterState {
     search_seq: u64,
     last_error: Option<String>,
     cached_full_focused: Option<ClipboardItem>,
+    active_preview_transform: Option<(String, TransformRuleId)>,
 }
 
 impl Default for PresenterState {
@@ -61,6 +65,7 @@ impl Default for PresenterState {
             search_seq: 0,
             last_error: None,
             cached_full_focused: None,
+            active_preview_transform: None,
         }
     }
 }
@@ -554,6 +559,70 @@ impl QollectPresenter {
                 }
             }
 
+            PresenterAction::TogglePreviewTransform { rule_id } => {
+                let Some(focused_id) = resolve_action_target_id(&state, None) else {
+                    state.active_preview_transform = None;
+                    return Ok(effects);
+                };
+                state.active_preview_transform = match rule_id {
+                    None => None,
+                    Some(target_rule) => {
+                        let already_active = state
+                            .active_preview_transform
+                            .as_ref()
+                            .is_some_and(|(id, rule)| id == &focused_id && *rule == target_rule);
+                        if already_active {
+                            None
+                        } else {
+                            Some((focused_id, target_rule))
+                        }
+                    }
+                };
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::ApplyTransformAndPaste {
+                item_id,
+                rule_id,
+                paste_immediately,
+            } => {
+                let target_id = resolve_action_target_id(&state, item_id)
+                    .or_else(|| resolve_action_target_id_with_top_fallback(&state));
+                if let Some(id) = target_id {
+                    let full = self.resolve_full_item_by_id(&state, &id).await?;
+                    let source_text = if full.type_ == "image" {
+                        full.ocr_text.as_deref().unwrap_or_default()
+                    } else {
+                        full.content.as_deref().unwrap_or_default()
+                    };
+                    let ctx = TransformContext::new(
+                        &state.language,
+                        full.code_language.as_deref(),
+                        (self.now_fn)(),
+                    );
+                    if let Some(transformed) = apply_transform(rule_id, source_text, &ctx) {
+                        self.manager
+                            .copy_plain_text(&transformed)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let label = rule_id.label(&state.language);
+                        if paste_immediately {
+                            state.is_panel_visible = false;
+                            effects.push(ShellEffect::HideWindow);
+                            effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                            effects.push(ShellEffect::ToastFeedback {
+                                message: format!("已转换并粘贴：{label}"),
+                            });
+                        } else {
+                            effects.push(ShellEffect::ToastFeedback {
+                                message: format!("已复制转换结果：{label}"),
+                            });
+                        }
+                        self.publish_snapshot(&mut state).await;
+                    }
+                }
+            }
+
             PresenterAction::ToggleCollectionFavorite { item_id } => {
                 if let Some(target_id) = resolve_action_target_id(&state, item_id) {
                     self.manager
@@ -618,6 +687,33 @@ impl QollectPresenter {
                     } else {
                         state.focused_index = Some(prev_idx.min(state.raw_items.len() - 1));
                     }
+                    self.publish_snapshot(&mut state).await;
+                }
+            }
+
+            PresenterAction::CreateQuickNote { content } => {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    let now = (self.now_fn)();
+                    let meta = WindowMetadata {
+                        source_app: "Qollect".to_string(),
+                        window_title: "随手记".to_string(),
+                        source_url: None,
+                        is_self: true,
+                    };
+                    let mut item = ClipboardItem::new_text(trimmed.to_string(), meta);
+                    item.created_at = now;
+                    item.updated_at = now;
+                    self.manager
+                        .insert_item(&item)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    state.cached_full_focused = None;
+                    self.reload_stream_into_state(&mut state, false).await?;
+                    state.focused_index = (!state.raw_items.is_empty()).then_some(0);
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "已保存随手记".to_string(),
+                    });
                     self.publish_snapshot(&mut state).await;
                 }
             }
@@ -872,7 +968,19 @@ impl QollectPresenter {
             light_item
         };
 
-        Some(project_preview_model(&full_item, self.manager.image_dir()))
+        let active_transform_for_item = state
+            .active_preview_transform
+            .as_ref()
+            .and_then(|(id, rule)| (id == &full_item.id).then_some(*rule));
+        let now_secs = (self.now_fn)();
+
+        Some(project_preview_model(
+            &full_item,
+            self.manager.image_dir(),
+            &state.language,
+            now_secs,
+            active_transform_for_item,
+        ))
     }
 
     async fn publish_snapshot(&self, state: &mut PresenterState) {
@@ -1149,7 +1257,13 @@ fn project_card_model(
     }
 }
 
-fn project_preview_model(item: &ClipboardItem, image_dir: &Path) -> PreviewViewModel {
+fn project_preview_model(
+    item: &ClipboardItem,
+    image_dir: &Path,
+    language: &str,
+    now_secs: i64,
+    requested_transform: Option<TransformRuleId>,
+) -> PreviewViewModel {
     let raw_body = item.content.as_deref().unwrap_or_default();
     let (body_text, is_render_truncated) = truncate_for_preview_render(raw_body);
     let (source_app, window_title, source_url, _ai_title) =
@@ -1169,6 +1283,20 @@ fn project_preview_model(item: &ClipboardItem, image_dir: &Path) -> PreviewViewM
     };
     let quick_entities = extract_quick_entities(entity_source);
 
+    let transform_ctx = TransformContext::new(language, item.code_language.as_deref(), now_secs);
+    let available_transforms = if item.type_ == "file" {
+        Vec::new()
+    } else {
+        resolve_matching_transforms(entity_source, &transform_ctx)
+    };
+    let active_transform_id = requested_transform
+        .filter(|req| available_transforms.iter().any(|opt| opt.id == *req));
+    let transformed_preview_text = active_transform_id.and_then(|rule_id| {
+        let full_out = apply_transform(rule_id, entity_source, &transform_ctx)?;
+        let (preview_out, _) = truncate_for_preview_render(&full_out);
+        Some(preview_out)
+    });
+
     PreviewViewModel {
         id: item.id.clone(),
         item_type: item.type_.clone(),
@@ -1178,6 +1306,7 @@ fn project_preview_model(item: &ClipboardItem, image_dir: &Path) -> PreviewViewM
         code_language: item.code_language.clone(),
         user_note: item.user_note.clone(),
         tags: item.get_tags(),
+        time_label: format_exact_local_time(effective_item_timestamp(item)),
         source_app,
         window_title,
         source_url,
@@ -1185,6 +1314,9 @@ fn project_preview_model(item: &ClipboardItem, image_dir: &Path) -> PreviewViewM
         thumbnail_path,
         color_swatch,
         quick_entities,
+        available_transforms,
+        active_transform_id,
+        transformed_preview_text,
         is_collection_favorite: item.is_favorite,
         is_workbench_pinned: item.is_pinned,
     }
