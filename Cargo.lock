@@ -6390,6 +6390,7 @@ name = "qollect-gpui"
 version = "0.8.4"
 dependencies = [
  "async-trait",
+ "embed-resource",
  "gpui-kit",
  "parking_lot",
  "qollect-core",

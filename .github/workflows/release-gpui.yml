@@ -1,0 +1,173 @@
+name: Release GPUI Installer
+
+on:
+  push:
+    tags:
+      - 'gpui-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Installer version (e.g. 1.1.0)'
+        required: false
+        default: '1.1.0'
+
+concurrency:
+  group: release-gpui-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-gpui-installer:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      installer_name: ${{ steps.meta.outputs.installer_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Disable Windows Defender on workspace
+        shell: powershell
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath (Get-Location).Path -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+
+      - name: Resolve version and tag
+        id: meta
+        shell: powershell
+        run: |
+          $refName = "${{ github.ref_name }}"
+          if ("${{ github.ref }}" -like "refs/tags/gpui-v*") {
+            $ver = $refName -replace '^gpui-v', ''
+            $tag = $refName
+          } else {
+            $ver = "${{ inputs.version }}"
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.0" }
+            $tag = "gpui-v$ver"
+          }
+          $installer = "Qollect-Setup-$ver-x64.exe"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "installer_name=$installer"
+          Write-Host "Building Qollect GPUI $ver (tag=$tag, installer=$installer)"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "qollect-windows-build"
+          save-if: ${{ github.ref == 'refs/heads/dev-fav' || startsWith(github.ref, 'refs/tags/gpui-v') }}
+
+      - name: Run pure-Rust workspace unit & GPUI headless UI tests
+        run: cargo test --manifest-path Cargo.toml --workspace --lib
+
+      - name: Build release qollect-gpui.exe
+        run: cargo build --manifest-path Cargo.toml --release -p qollect-gpui --bin qollect-gpui
+
+      - name: Compile Inno Setup 6 Windows Installer
+        shell: powershell
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else { choco install innosetup -y; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          }
+          $exePath = (Resolve-Path "target\release\qollect-gpui.exe").Path
+          $outDir = Join-Path (Get-Location).Path "dist-installer"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $iscc `
+            "/DMyAppVersion=${{ steps.meta.outputs.version }}" `
+            "/DMyExePath=$exePath" `
+            "/DMyOutputDir=$outDir" `
+            "packaging\windows\qollect-gpui.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupPath = Join-Path $outDir "${{ steps.meta.outputs.installer_name }}"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not found: $setupPath"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $setupPath).Hash.ToLowerInvariant()
+          "$hash  ${{ steps.meta.outputs.installer_name }}" | Out-File -Encoding ascii -FilePath (Join-Path $outDir "SHA256SUMS.txt")
+          Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Upload installer build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qollect-gpui-installer-${{ steps.meta.outputs.version }}
+          path: dist-installer/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          INSTALLER="dist-installer/${{ steps.meta.outputs.installer_name }}"
+          SHAFILE="dist-installer/SHA256SUMS.txt"
+
+          NOTES=$(printf '%s\n' \
+            "## Qollect Native GPUI v${VER}" \
+            "" \
+            "- Pure-Rust 4-crate GPUI native architecture (~86 MB private RAM, zero WebView2)" \
+            "- Zero-UAC Windows installer (%LOCALAPPDATA%\\Qollect-GPUI) with bundled Alibaba PuHuiTi 3 fonts" \
+            "- Non-closing in-place smart transforms, icon-first HUD, 4D tag system (Tag Picker, AND/OR facet filter, #tag query), AI Assistant & E2EE QR Share")
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$INSTALLER" "$SHAFILE" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$INSTALLER" "$SHAFILE" \
+              --repo "${{ github.repository }}" \
+              --title "Qollect Native GPUI v${VER}" \
+              --notes "$NOTES"
+          fi
+
+  upload-r2-gpui:
+    needs: [build-gpui-installer]
+    if: ${{ !cancelled() && needs.build-gpui-installer.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: qollect-gpui-installer-${{ needs.build-gpui-installer.outputs.version }}
+          path: r2-gpui
+
+      - name: Install wrangler
+        run: npm install -g wrangler@4
+
+      - name: Upload GPUI installer to Cloudflare R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.build-gpui-installer.outputs.tag }}"
+          INSTALLER="${{ needs.build-gpui-installer.outputs.installer_name }}"
+          BUCKET="qollect"
+
+          wrangler r2 object put "${BUCKET}/releases/${TAG}/${INSTALLER}" \
+            --file "r2-gpui/${INSTALLER}" \
+            --remote
+          wrangler r2 object put "${BUCKET}/releases/${TAG}/SHA256SUMS.txt" \
+            --file "r2-gpui/SHA256SUMS.txt" \
+            --content-type "text/plain" \
+            --remote
+          wrangler r2 object put "${BUCKET}/releases/latest/Qollect-GPUI-x64-setup.exe" \
+            --file "r2-gpui/${INSTALLER}" \
+            --cache-control "no-cache, must-revalidate" \
+            --remote
+
+          echo "R2 GPUI direct link: https://dl.zongqir.com/releases/${TAG}/${INSTALLER}"
+          echo "R2 GPUI latest link: https://dl.zongqir.com/releases/latest/Qollect-GPUI-x64-setup.exe"
