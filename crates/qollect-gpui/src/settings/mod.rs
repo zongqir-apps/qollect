@@ -1,0 +1,693 @@
+//! Independent on-demand `720×560` GPUI Settings Window (0 MB idle memory when closed).
+//! Covers all 5 user-approved domains: General, Capture (WeChat/WeCom split + Input Capture),
+//! Shortcuts (live Win32 hotkey rebind), Integrations (Email, AI, OCR, Collector, Share), and Data.
+
+mod panels;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, h_flex,
+    input::InputState,
+    v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyWindowHandle, App, Bounds, Context, Entity, SharedString, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
+    px, size,
+};
+use parking_lot::Mutex;
+use qollect_core::ai::{AIConfig, AIProvider};
+use qollect_core::chat_context_capture::ChatContextCaptureState;
+use qollect_core::config::{CollectorConfig, GeneralConfig};
+use qollect_core::core::clipboard_manager::ClipboardManager;
+use qollect_core::email::config::MASKED_EMAIL_PASSWORD;
+use qollect_core::email::{EmailRelayConfig, EmailService};
+use qollect_core::input_capture::InputCaptureState;
+use qollect_core::ocr::{OcrConfig, OcrProviderType};
+use qollect_core::share::ShareConfig;
+use qollect_host::{
+    TrayDaemonHandle, is_win32_autostart_enabled, resolve_startup_hotkey, set_win32_autostart,
+};
+use qollect_presenter::{PresenterAction, QollectPresenter};
+
+use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, lucide_icon, rgba_alpha};
+
+pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
+pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
+const AUTOSTART_REG_NAME: &str = "Qollect";
+const MASK_SENTINEL: &str = MASKED_EMAIL_PASSWORD;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Capture,
+    Shortcuts,
+    Integrations,
+    Data,
+}
+
+impl SettingsTab {
+    pub const ALL: [(Self, &'static str, &'static str); 5] = [
+        (Self::General, "常规与行为", "sliders-horizontal"),
+        (Self::Capture, "采集与感知", "radar"),
+        (Self::Shortcuts, "快捷键", "keyboard"),
+        (Self::Integrations, "集成与识别", "plug"),
+        (Self::Data, "数据与维护", "database"),
+    ];
+}
+
+#[derive(Clone)]
+pub struct SettingsRuntimeHandles {
+    pub manager: Arc<ClipboardManager>,
+    pub presenter: Arc<QollectPresenter>,
+    pub input_capture: Arc<InputCaptureState>,
+    pub chat_capture: Arc<ChatContextCaptureState>,
+    pub tray_daemon: Option<TrayDaemonHandle>,
+    active_window: Arc<Mutex<Option<AnyWindowHandle>>>,
+}
+
+impl SettingsRuntimeHandles {
+    pub fn new(
+        manager: Arc<ClipboardManager>,
+        presenter: Arc<QollectPresenter>,
+        input_capture: Arc<InputCaptureState>,
+        chat_capture: Arc<ChatContextCaptureState>,
+        tray_daemon: Option<TrayDaemonHandle>,
+    ) -> Self {
+        Self {
+            manager,
+            presenter,
+            input_capture,
+            chat_capture,
+            tray_daemon,
+            active_window: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Open the independent `720×560` Settings Window on demand, or activate the existing one.
+    pub fn open_or_focus(&self, cx: &mut App) {
+        if let Some(existing) = *self.active_window.lock() {
+            let focused = cx
+                .update_window(existing, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok();
+            if focused {
+                return;
+            }
+            *self.active_window.lock() = None;
+        }
+
+        let handles = self.clone();
+        let bounds = Bounds::centered(
+            None,
+            size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(620.), px(460.))),
+            titlebar: None,
+            window_background: WindowBackgroundAppearance::MicaBackdrop,
+            kind: WindowKind::Normal,
+            focus: true,
+            show: true,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            app_id: Some(crate::APP_IDENTIFIER.to_string()),
+            ..WindowOptions::default()
+        };
+
+        let active_slot = Arc::clone(&self.active_window);
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            *active_slot.lock() = Some(window.window_handle());
+            let slot_close = Arc::clone(&active_slot);
+            window.on_window_should_close(cx, move |_, _| {
+                *slot_close.lock() = None;
+                true
+            });
+            cx.new(|cx| SettingsWindowView::new(handles, window, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+}
+
+pub(super) struct SettingsWindowView {
+    pub(super) handles: SettingsRuntimeHandles,
+    pub(super) active_tab: SettingsTab,
+    pub(super) general: GeneralConfig,
+    pub(super) autostart_actual: bool,
+    pub(super) email: EmailRelayConfig,
+    pub(super) ai: AIConfig,
+    pub(super) ocr: OcrConfig,
+    pub(super) collector: CollectorConfig,
+    pub(super) share: ShareConfig,
+    pub(super) storage_count: i64,
+    pub(super) storage_bytes: u64,
+    pub(super) toast: Option<SharedString>,
+    toast_seq: u64,
+    // Form input entities
+    pub(super) shortcut_input: Entity<InputState>,
+    pub(super) cleanup_max_items_input: Entity<InputState>,
+    pub(super) cleanup_max_days_input: Entity<InputState>,
+    // Email inputs
+    pub(super) email_host: Entity<InputState>,
+    pub(super) email_port: Entity<InputState>,
+    pub(super) email_from: Entity<InputState>,
+    pub(super) email_user: Entity<InputState>,
+    pub(super) email_pass: Entity<InputState>,
+    pub(super) email_recips: Entity<InputState>,
+    // AI inputs
+    pub(super) ai_key: Entity<InputState>,
+    pub(super) ai_model: Entity<InputState>,
+    // OCR inputs
+    pub(super) ocr_key: Entity<InputState>,
+    pub(super) ocr_model: Entity<InputState>,
+    // Collector inputs
+    pub(super) collector_endpoint: Entity<InputState>,
+    pub(super) collector_token: Entity<InputState>,
+    // Share inputs
+    pub(super) share_relay_url: Entity<InputState>,
+}
+
+impl SettingsWindowView {
+    pub fn new(
+        handles: SettingsRuntimeHandles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (general, email, ai, ocr, collector, share, (storage_count, storage_bytes)) =
+            qollect_core::async_rt::block_on(async {
+                let m = &handles.manager;
+                let g = m.load_general_config().await.unwrap_or_default();
+                let em = m
+                    .load_email_relay_config()
+                    .await
+                    .unwrap_or_default()
+                    .masked_for_client();
+                let a = m.load_ai_config().await.unwrap_or_default();
+                let o = m.load_ocr_config().await.unwrap_or_default();
+                let c = m.load_collector_config().await.unwrap_or_default();
+                let s = m.load_share_config().await.unwrap_or_default();
+                let st = m.get_storage_summary().await;
+                (g, em, a, o, c, s, st)
+            });
+
+        let autostart_actual = if cfg!(target_os = "windows") {
+            is_win32_autostart_enabled(AUTOSTART_REG_NAME)
+        } else {
+            general.autostart_enabled
+        };
+
+        let mk = |ph: &'static str, val: String, w: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(w, cx).placeholder(ph).default_value(val))
+        };
+
+        let ai_key_masked = if ai.get_current_api_key().is_empty() {
+            String::new()
+        } else {
+            MASK_SENTINEL.to_string()
+        };
+        let ocr_key_masked = if ocr.get_current_api_key().unwrap_or_default().is_empty() {
+            String::new()
+        } else {
+            MASK_SENTINEL.to_string()
+        };
+        let coll_tok_masked = if collector.token.trim().is_empty() {
+            String::new()
+        } else {
+            MASK_SENTINEL.to_string()
+        };
+
+        Self {
+            handles,
+            active_tab: SettingsTab::General,
+            shortcut_input: mk("alt+x", general.toggle_window_shortcut.clone(), window, cx),
+            cleanup_max_items_input: mk("50000", general.cleanup_max_items.to_string(), window, cx),
+            cleanup_max_days_input: mk("90", general.cleanup_max_age_days.to_string(), window, cx),
+            email_host: mk("smtp.exmail.qq.com", email.smtp_host.clone(), window, cx),
+            email_port: mk("465", email.smtp_port.to_string(), window, cx),
+            email_from: mk("发件人邮箱", email.from_address.clone(), window, cx),
+            email_user: mk("SMTP 账号", email.username.clone(), window, cx),
+            email_pass: mk("授权码 / 密码", email.password.clone(), window, cx),
+            email_recips: mk("默认收件人 (逗号分隔)", email.default_recipients.join(", "), window, cx),
+            ai_key: mk("API Key", ai_key_masked, window, cx),
+            ai_model: mk("模型名称", ai.get_current_model(), window, cx),
+            ocr_key: mk("OCR API Key (云端引擎需要)", ocr_key_masked, window, cx),
+            ocr_model: mk("OCR 模型 (可选)", ocr.get_current_model().unwrap_or_default(), window, cx),
+            collector_endpoint: mk("https://collector.example.com/ingest", collector.endpoint.clone(), window, cx),
+            collector_token: mk("Bearer Token", coll_tok_masked, window, cx),
+            share_relay_url: mk("https://share.example.com", share.relay_url.clone().unwrap_or_default(), window, cx),
+            general,
+            autostart_actual,
+            email,
+            ai,
+            ocr,
+            collector,
+            share,
+            storage_count,
+            storage_bytes,
+            toast: None,
+            toast_seq: 0,
+        }
+    }
+
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(SharedString::from(msg.into()));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(2400)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_seq == seq {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.general.copy_qollect_source_items = false;
+        self.general.validate();
+        let cfg = self.general.clone();
+        self.handles.input_capture.set_enabled(cfg.input_capture_enabled);
+        self.handles.chat_capture.set_enabled(cfg.chat_context_capture_enabled);
+        self.handles.chat_capture.set_targets(cfg.chat_context_wechat_enabled, cfg.chat_context_wecom_enabled);
+        self.handles.chat_capture.set_mode(&cfg.chat_context_capture_mode);
+
+        let manager = Arc::clone(&self.handles.manager);
+        let presenter = Arc::clone(&self.handles.presenter);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        manager.save_general_config(&cfg).await.map_err(|e| e.to_string())?;
+                        let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
+                        Ok::<_, String>(())
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(()) => view.show_toast(toast_msg, window, cx),
+                Err(e) => view.show_toast(format!("保存失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_autostart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.autostart_actual;
+        match set_win32_autostart(AUTOSTART_REG_NAME, next, "--minimized") {
+            Ok(()) => {
+                self.autostart_actual = next;
+                self.general.autostart_enabled = next;
+                self.save_general_now(
+                    if next { "已开启开机自启动（静默驻托盘）" } else { "已关闭开机自启动" },
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => self.show_toast(err, window, cx),
+        }
+    }
+
+    pub(super) fn apply_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.shortcut_input.read(cx).value().trim().to_ascii_lowercase();
+        if raw.is_empty() {
+            self.show_toast("快捷键不能为空（例如 alt+x）", window, cx);
+            return;
+        }
+        let parsed = resolve_startup_hotkey(self.general.toggle_window_shortcut_enabled, &raw);
+        if self.general.toggle_window_shortcut_enabled && parsed.is_none() {
+            self.show_toast(format!("不支持或系统保留的快捷键: {raw}"), window, cx);
+            return;
+        }
+        self.general.toggle_window_shortcut = raw.clone();
+        if let Some(ref daemon) = self.handles.tray_daemon {
+            daemon.rebind_hotkey(parsed);
+        }
+        self.save_general_now("全局快捷键已保存并实时生效", window, cx);
+    }
+
+    pub(super) fn save_email(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let port = self.email_port.read(cx).value().trim().parse::<u16>().unwrap_or(465);
+        let mut cfg = self.email.clone();
+        cfg.smtp_host = self.email_host.read(cx).value().trim().to_string();
+        cfg.smtp_port = port;
+        cfg.from_address = self.email_from.read(cx).value().trim().to_string();
+        cfg.username = self.email_user.read(cx).value().trim().to_string();
+        cfg.password = self.email_pass.read(cx).value().to_string();
+        cfg.default_recipients = split_csv(&self.email_recips.read(cx).value());
+        self.email = cfg.clone();
+
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        let stored = manager.load_email_relay_config().await.unwrap_or_default();
+                        cfg.resolve_password_with_stored(&stored.password);
+                        if test_only {
+                            let target = (!cfg.from_address.is_empty()).then(|| cfg.from_address.clone());
+                            EmailService::test_connection(&cfg, target).await
+                        } else {
+                            cfg.validate()?;
+                            manager.save_email_relay_config(&cfg).await.map_err(|e| e.to_string())?;
+                            Ok("SMTP 发件配置已保存".to_string())
+                        }
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(msg) => view.show_toast(msg, window, cx),
+                Err(e) => view.show_toast(format!("失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key_raw = self.ai_key.read(cx).value().trim().to_string();
+        let model = self.ai_model.read(cx).value().trim().to_string();
+        let mut cfg = self.ai.clone();
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        let stored = manager.load_ai_config().await.unwrap_or_default();
+                        let final_key = if key_raw == MASK_SENTINEL {
+                            stored.get_current_api_key()
+                        } else {
+                            key_raw
+                        };
+                        let final_model = if model.is_empty() {
+                            cfg.current_provider.default_model()
+                        } else {
+                            model
+                        };
+                        cfg.set_current_credentials(final_key, final_model);
+                        manager.save_ai_config(&cfg).await.map_err(|e| e.to_string())?;
+                        Ok::<_, String>(cfg)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(saved) => {
+                    view.ai = saved;
+                    view.show_toast("AI 配置已保存并实时生效", window, cx);
+                }
+                Err(e) => view.show_toast(format!("保存 AI 配置失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_ocr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key_raw = self.ocr_key.read(cx).value().trim().to_string();
+        let model_raw = self.ocr_model.read(cx).value().trim().to_string();
+        let mut cfg = self.ocr.clone();
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        let stored = manager.load_ocr_config().await.unwrap_or_default();
+                        let final_key = if key_raw == MASK_SENTINEL {
+                            stored.get_current_api_key()
+                        } else {
+                            (!key_raw.is_empty()).then_some(key_raw)
+                        };
+                        let final_model = (!model_raw.is_empty()).then_some(model_raw);
+                        cfg.set_current_credentials(final_key, None, final_model);
+                        manager.save_ocr_config(&cfg).await.map_err(|e| e.to_string())?;
+                        Ok::<_, String>(cfg)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(saved) => {
+                    view.ocr = saved;
+                    view.show_toast("文字识别 OCR 配置已保存并热加载", window, cx);
+                }
+                Err(e) => view.show_toast(format!("保存 OCR 失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_collector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let endpoint = self.collector_endpoint.read(cx).value().trim().to_string();
+        let token_raw = self.collector_token.read(cx).value().trim().to_string();
+        let mut cfg = self.collector.clone();
+        cfg.endpoint = endpoint;
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        let stored = manager.load_collector_config().await.unwrap_or_default();
+                        cfg.token = if token_raw == MASK_SENTINEL {
+                            stored.token
+                        } else {
+                            token_raw
+                        };
+                        cfg.validate();
+                        manager.save_collector_config(&cfg).await.map_err(|e| e.to_string())?;
+                        Ok::<_, String>(cfg)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(saved) => {
+                    view.collector = saved;
+                    view.show_toast("自托管分析收集配置已保存", window, cx);
+                }
+                Err(e) => view.show_toast(format!("保存 Collector 失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url_raw = self.share_relay_url.read(cx).value().trim().to_string();
+        self.share.relay_url = (!url_raw.is_empty()).then_some(url_raw);
+        let cfg = self.share.clone();
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        if let Some(ref url) = cfg.relay_url {
+                            if !url.starts_with("http://") && !url.starts_with("https://") {
+                                return Err("分享中继 URL 必须以 http:// 或 https:// 开头".to_string());
+                            }
+                        }
+                        manager.save_share_config(&cfg).await.map_err(|e| e.to_string())
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(()) => view.show_toast("分享中继配置已保存", window, cx),
+                Err(e) => view.show_toast(format!("保存分享配置失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_cleanup_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(items) = self.cleanup_max_items_input.read(cx).value().trim().parse::<u32>() {
+            self.general.cleanup_max_items = items;
+        }
+        if let Ok(days) = self.cleanup_max_days_input.read(cx).value().trim().parse::<u32>() {
+            self.general.cleanup_max_age_days = days;
+        }
+        self.save_general_now("自动清理策略已保存", window, cx);
+    }
+
+    pub(super) fn compact_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        manager.compact_database().await?;
+                        Ok::<_, String>(manager.get_storage_summary().await)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok((count, bytes)) => {
+                    view.storage_count = count;
+                    view.storage_bytes = bytes;
+                    view.show_toast("数据库已完成 WAL 刷盘与 VACUUM 压缩", window, cx);
+                }
+                Err(e) => view.show_toast(format!("压缩失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_data_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.handles.manager.data_dir().to_string_lossy().to_string();
+        match qollect_core::core::safe_open::open_local_file_safely(&path) {
+            Ok(()) => self.show_toast("已打开数据目录", window, cx),
+            Err(e) => self.show_toast(format!("打开目录失败: {e}"), window, cx),
+        }
+    }
+
+    pub(super) fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai.current_provider = match self.ai.current_provider {
+            AIProvider::SiliconFlow => AIProvider::Volcano,
+            AIProvider::Volcano => AIProvider::Alibaba,
+            AIProvider::Alibaba => AIProvider::OpenAI,
+            AIProvider::OpenAI => AIProvider::Gemini,
+            _ => AIProvider::SiliconFlow,
+        };
+        let next_model = self.ai.get_current_model();
+        let next_key = if self.ai.get_current_api_key().is_empty() {
+            String::new()
+        } else {
+            MASK_SENTINEL.to_string()
+        };
+        self.ai_model.update(cx, |i, cx| i.set_value(next_model, window, cx));
+        self.ai_key.update(cx, |i, cx| i.set_value(next_key, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn cycle_ocr_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ocr.current_provider = match self.ocr.current_provider {
+            OcrProviderType::Native => OcrProviderType::Local,
+            OcrProviderType::Local => OcrProviderType::SiliconFlow,
+            OcrProviderType::SiliconFlow => OcrProviderType::DeepSeek,
+            OcrProviderType::DeepSeek => OcrProviderType::Native,
+        };
+        let next_model = self.ocr.get_current_model().unwrap_or_default();
+        let next_key = if self.ocr.get_current_api_key().unwrap_or_default().is_empty() {
+            String::new()
+        } else {
+            MASK_SENTINEL.to_string()
+        };
+        self.ocr_model.update(cx, |i, cx| i.set_value(next_model, window, cx));
+        self.ocr_key.update(cx, |i, cx| i.set_value(next_key, window, cx));
+        cx.notify();
+    }
+}
+
+impl Render for SettingsWindowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = MacHudPalette::resolve(cx.theme().is_dark(), DEFAULT_GLASS_OPACITY);
+
+        v_flex()
+            .id("qollect-settings-root")
+            .relative()
+            .size_full()
+            .bg(palette.window_bg)
+            .text_color(palette.text_primary)
+            .child(
+                h_flex()
+                    .w_full().h(px(40.)).px(px(14.)).items_center().justify_between()
+                    .border_b_1().border_color(palette.hairline)
+                    .child(
+                        h_flex().items_center().gap(px(8.))
+                            .child(lucide_icon("settings", 14.5, palette.accent))
+                            .child(div().text_size(px(13.)).font_semibold().child("Qollect 设置")),
+                    )
+                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+                    .child(
+                        div().id("btn-settings-close").w(px(26.)).h(px(26.)).rounded(px(6.))
+                            .flex().items_center().justify_center().cursor_pointer()
+                            .hover(|s| s.bg(palette.hover_pill_bg))
+                            .on_click(cx.listener(|this, _, window, _cx| {
+                                *this.handles.active_window.lock() = None;
+                                window.remove_window();
+                            }))
+                            .child(lucide_icon("x", 14.0, palette.text_secondary)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .w(px(164.))
+                            .h_full()
+                            .p(px(10.))
+                            .gap(px(4.))
+                            .bg(palette.input_bg)
+                            .border_r_1()
+                            .border_color(palette.hairline)
+                            .children(SettingsTab::ALL.into_iter().map(|(tab, label, icon)| {
+                                let active = self.active_tab == tab;
+                                h_flex()
+                                    .id(("settings-tab", tab as usize))
+                                    .w_full().h(px(34.)).px(px(10.)).gap(px(8.)).items_center()
+                                    .rounded(px(8.)).cursor_pointer()
+                                    .bg(if active { palette.accent_soft_bg } else { rgba_alpha(0x000000, 0.0) })
+                                    .hover(|s| s.bg(if active { palette.accent_soft_bg } else { palette.hover_pill_bg }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_tab = tab;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
+                                    .child(div().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(label))
+                            }))
+                            .child(div().flex_1())
+                            .child(
+                                div().px(px(8.)).py(px(4.)).text_size(px(10.5)).text_color(palette.text_tertiary)
+                                    .child(format!("Native GPUI v{}", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll-body")
+                            .flex_1()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p(px(18.))
+                            .child(match self.active_tab {
+                                SettingsTab::General => self.render_general_tab(&palette, cx),
+                                SettingsTab::Capture => self.render_capture_tab(&palette, cx),
+                                SettingsTab::Shortcuts => self.render_shortcuts_tab(&palette, cx),
+                                SettingsTab::Integrations => self.render_integrations_tab(&palette, cx),
+                                SettingsTab::Data => self.render_data_tab(&palette, cx),
+                            }),
+                    ),
+            )
+            .when_some(self.toast.clone(), |root, msg| {
+                root.child(
+                    div().absolute().bottom(px(14.)).left(px(180.)).right(px(18.)).flex().justify_center().child(
+                        div().px(px(14.)).py(px(6.)).rounded(px(99.)).bg(rgba_alpha(0x1D1D1F, 0.90))
+                            .text_size(px(11.5)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows())
+                            .child(msg),
+                    ),
+                )
+            })
+    }
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}

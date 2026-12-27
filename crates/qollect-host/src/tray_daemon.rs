@@ -15,6 +15,7 @@ pub enum TrayDaemonEvent {
     HideHud,
     ToggleDensity,
     TogglePauseRecording,
+    OpenSettings,
     LockApp,
     QuitApp,
 }
@@ -48,6 +49,7 @@ pub struct TrayMenuLabels {
     pub toggle_hud: String,
     pub toggle_density: String,
     pub toggle_pause: String,
+    pub open_settings: String,
     pub lock_app: String,
     pub quit_app: String,
 }
@@ -100,6 +102,12 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
         (false, false) => "Pause Recording".to_string(),
     };
 
+    let open_settings = if is_zh {
+        "设置...".to_string()
+    } else {
+        "Settings...".to_string()
+    };
+
     let lock_app = if is_zh {
         "立即锁定".to_string()
     } else {
@@ -116,6 +124,7 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
         toggle_hud,
         toggle_density,
         toggle_pause,
+        open_settings,
         lock_app,
         quit_app,
     }
@@ -283,6 +292,7 @@ mod imp_win32 {
     const CMD_TOGGLE_PAUSE: usize = 1003;
     const CMD_LOCK_APP: usize = 1004;
     const CMD_QUIT_APP: usize = 1005;
+    const CMD_OPEN_SETTINGS: usize = 1006;
 
     const ACTIVE_PNG_BYTES: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
     const PAUSED_PNG_BYTES: &[u8] =
@@ -441,7 +451,7 @@ mod imp_win32 {
             let w_toggle = encode_wide_null(&labels.toggle_hud);
             let w_density = encode_wide_null(&labels.toggle_density);
             let w_pause = encode_wide_null(&labels.toggle_pause);
-            let w_lock = encode_wide_null(&labels.lock_app);
+            let w_settings = encode_wide_null(&labels.open_settings);
             let w_quit = encode_wide_null(&labels.quit_app);
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HUD, PCWSTR(w_toggle.as_ptr()));
@@ -459,13 +469,7 @@ mod imp_win32 {
                 MF_STRING
             };
             let _ = AppendMenuW(menu, pause_flags, CMD_TOGGLE_PAUSE, PCWSTR(w_pause.as_ptr()));
-
-            let lock_flags = if snap.can_lock {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let _ = AppendMenuW(menu, lock_flags, CMD_LOCK_APP, PCWSTR(w_lock.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, PCWSTR(w_settings.as_ptr()));
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT_APP, PCWSTR(w_quit.as_ptr()));
@@ -492,6 +496,7 @@ mod imp_win32 {
                 CMD_TOGGLE_HUD => Some(TrayDaemonEvent::ToggleHud),
                 CMD_TOGGLE_DENSITY => Some(TrayDaemonEvent::ToggleDensity),
                 CMD_TOGGLE_PAUSE => Some(TrayDaemonEvent::TogglePauseRecording),
+                CMD_OPEN_SETTINGS => Some(TrayDaemonEvent::OpenSettings),
                 CMD_LOCK_APP if snap.can_lock => Some(TrayDaemonEvent::LockApp),
                 CMD_QUIT_APP => Some(TrayDaemonEvent::QuitApp),
                 _ => None,

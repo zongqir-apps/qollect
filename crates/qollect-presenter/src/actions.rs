@@ -1,8 +1,13 @@
+use qollect_core::email::EmailRelayConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::format::TimelineBucket;
 use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode, WindowDensity};
 use crate::transforms::TransformRuleId;
+
+fn default_auto_favorite() -> bool {
+    true
+}
 
 /// Pure user/system intents dispatched from any thin UI shell (`GPUI`, `TUI`, or test harness)
 /// into `QollectPresenter`.
@@ -80,10 +85,51 @@ pub enum PresenterAction {
     ToggleCollectionFavorite { item_id: Option<String> },
     /// Toggle `Workbench` pin (`is_pinned`) on focused card or specific item ID.
     ToggleWorkbenchPin { item_id: Option<String> },
+    /// Copy a specific item to system clipboard without hiding the HUD or auto-pasting.
+    CopyItemOnly {
+        item_id: String,
+        plain_text_only: bool,
+    },
+    /// Delete a specific item by ID (context menu delete).
+    DeleteItem { item_id: String },
     /// Delete focused item (or all `selected_ids` when multi-select is active).
     DeleteFocusedOrSelected,
-    /// Create a standalone quick text note directly inside clipboard history.
-    CreateQuickNote { content: String },
+    /// Edit the original text body of an existing item in place.
+    UpdateItemContent { item_id: String, content: String },
+    /// Send a specific clipboard item via the independent `qollect-core::email` service.
+    SendItemEmail {
+        item_id: String,
+        #[serde(default)]
+        recipients: Vec<String>,
+        custom_subject: Option<String>,
+        body_note: Option<String>,
+    },
+    /// Save Email Relay SMTP settings (resolving masked password against stored secret).
+    SaveEmailRelayConfig { config: EmailRelayConfig },
+    /// Test Email Relay SMTP connectivity (optionally sending a test email).
+    TestEmailRelayConnection {
+        config: EmailRelayConfig,
+        test_recipient: Option<String>,
+    },
+    /// Prepare share payload via `qollect-core::share` and copy shareable text/link to clipboard.
+    ShareItem { item_id: String },
+    /// Create a standalone quick text note directly inside clipboard history (defaults to auto-favorite).
+    CreateQuickNote {
+        content: String,
+        #[serde(default)]
+        card_bg: Option<String>,
+        #[serde(default = "default_auto_favorite")]
+        auto_favorite: bool,
+    },
+    /// Persist card background tint (`default` | `sand` | `mint` | `sky` | `rose` | `violet`) in `metadata.card_bg`.
+    SetItemCardBackground {
+        item_id: String,
+        background_id: String,
+    },
+    /// Reveal an image or file item inside the OS file manager (`explorer /select,...` on Windows).
+    RevealItemInFolder { item_id: String },
+    /// Open a link URL or local file safely via `qollect_core::core::safe_open`.
+    OpenItemTarget { item_id: String },
     /// Save or clear `user_note` on an item.
     UpdateItemNote {
         item_id: String,

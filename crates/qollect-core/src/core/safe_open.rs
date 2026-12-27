@@ -260,6 +260,46 @@ pub fn open_local_file_safely(raw_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reveal an existing local file or image inside the OS file manager (selecting the target on Windows/macOS).
+pub fn reveal_path_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let path_str = path.to_string_lossy();
+        let clean = path_str.strip_prefix("\\\\?\\").unwrap_or(&path_str);
+        if clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+            return Err("Invalid characters in file path".to_string());
+        }
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", clean))
+            .spawn()
+            .map_err(|e| format!("Failed to reveal in folder: {}", e))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal in folder: {}", e))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(parent) = path.parent() {
+            std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn()
+                .map_err(|e| format!("Failed to reveal in folder: {}", e))?;
+        } else {
+            return Err("Cannot determine parent folder".to_string());
+        }
+    }
+
+    Ok(())
+}
+
 /// Resolve a Windows `.lnk` shortcut target natively via COM `IShellLinkW` + `IPersistFile`
 /// without ever spawning PowerShell.
 #[cfg(target_os = "windows")]

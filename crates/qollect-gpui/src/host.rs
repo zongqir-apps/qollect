@@ -8,23 +8,24 @@ use qollect_core::core::app_lock::AppLockState;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_host::{
     TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, hide_win32_hwnd,
-    is_win32_hwnd_visible_or_unbound, record_external_active_window, show_win32_hwnd_near_cursor,
-    spawn_foreground_auto_paste, trim_win32_working_set,
+    is_win32_hwnd_visible_or_unbound, record_external_active_window, set_win32_hwnd_always_on_top,
+    show_win32_hwnd_near_cursor, spawn_foreground_auto_paste, trim_win32_working_set,
 };
 use qollect_presenter::{PresenterAction, WindowDensity};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::hud_view::QollectHudView;
+use crate::settings::SettingsRuntimeHandles;
 
 pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
 
 /// Window pixel dimensions `(width, height)` for each HUD density mode:
-/// - `Mini`: crisp borderless narrow stream (`348x540`, matching legacy compact screenshot)
-/// - `Normal`: refined drawer-capable HUD (`480x560`, indented preview drawer over stream)
+/// - `Mini`: exact legacy compact dimensions (`320x450`, matching `windowLayoutStorage.js`)
+/// - `Normal`: refined drawer-capable HUD (`480x560`, resizable via native Win11 edges)
 pub fn window_size_for_density(density: WindowDensity) -> (f32, f32) {
     match density {
         WindowDensity::Normal => (480.0, 560.0),
-        WindowDensity::Mini => (348.0, 540.0),
+        WindowDensity::Mini => (320.0, 450.0),
     }
 }
 
@@ -34,6 +35,10 @@ pub trait HudShellHost: Send + Sync + 'static {
     fn on_show_window(&self) {}
     fn on_hide_window(&self);
     fn on_trigger_foreground_auto_paste(&self);
+    fn set_always_on_top(&self, _always_on_top: bool) {}
+    fn is_always_on_top(&self) -> bool {
+        false
+    }
     fn is_window_visible(&self) -> bool {
         true
     }
@@ -53,6 +58,7 @@ struct IdleTrimState {
 pub struct NativeShellHost {
     manager: Arc<ClipboardManager>,
     native_hwnd: AtomicUsize,
+    always_on_top: AtomicBool,
     trim_state: Arc<IdleTrimState>,
     exit_requested: AtomicBool,
 }
@@ -62,6 +68,7 @@ impl NativeShellHost {
         Arc::new(Self {
             manager,
             native_hwnd: AtomicUsize::new(0),
+            always_on_top: AtomicBool::new(false),
             trim_state: Arc::new(IdleTrimState {
                 visible: AtomicBool::new(initial_visible),
                 sleep_generation: AtomicU64::new(0),
@@ -96,21 +103,30 @@ impl NativeShellHost {
         is_win32_hwnd_visible_or_unbound(self.native_hwnd.load(Ordering::SeqCst))
     }
 
-    /// Instantly surface the warm GPUI window near the active cursor without recreating Direct3D resources.
+    /// Instantly surface the warm GPUI window near the active cursor without recreating Direct3D resources,
+    /// preserving any manual edge-resize the user performed.
     pub fn show_window_near_cursor(&self, window: &mut Window, density: WindowDensity) {
         self.trim_state
             .sleep_generation
             .fetch_add(1, Ordering::SeqCst);
         self.trim_state.visible.store(true, Ordering::SeqCst);
 
-        let (win_w, win_h) = window_size_for_density(density);
-        window.resize(size(px(win_w), px(win_h)));
+        let vp = window.viewport_size();
+        let (default_w, default_h) = window_size_for_density(density);
+        let cur_w = f32::from(vp.width);
+        let cur_h = f32::from(vp.height);
+        let (win_w, win_h) = if cur_w >= 290.0 && cur_h >= 340.0 {
+            (cur_w, cur_h)
+        } else {
+            window.resize(size(px(default_w), px(default_h)));
+            (default_w, default_h)
+        };
 
-        show_win32_hwnd_near_cursor(
-            self.native_hwnd.load(Ordering::SeqCst),
-            win_w as i32,
-            win_h as i32,
-        );
+        let raw_hwnd = self.native_hwnd.load(Ordering::SeqCst);
+        show_win32_hwnd_near_cursor(raw_hwnd, win_w as i32, win_h as i32);
+        if !self.always_on_top.load(Ordering::SeqCst) {
+            set_win32_hwnd_always_on_top(raw_hwnd, false);
+        }
         window.activate_window();
     }
 
@@ -167,6 +183,15 @@ impl HudShellHost for NativeShellHost {
         spawn_foreground_auto_paste();
     }
 
+    fn set_always_on_top(&self, always_on_top: bool) {
+        self.always_on_top.store(always_on_top, Ordering::SeqCst);
+        set_win32_hwnd_always_on_top(self.native_hwnd.load(Ordering::SeqCst), always_on_top);
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.always_on_top.load(Ordering::SeqCst)
+    }
+
     fn is_window_visible(&self) -> bool {
         self.is_effectively_visible()
     }
@@ -183,6 +208,7 @@ impl HudShellHost for NativeShellHost {
 /// Deterministic shell host recorder for headless `#[gpui_kit::test]` UI integration tests.
 pub struct RecordingShellHost {
     visible: AtomicBool,
+    always_on_top: AtomicBool,
     exit_requested: AtomicBool,
     show_count: AtomicUsize,
     hide_count: AtomicUsize,
@@ -193,6 +219,7 @@ impl Default for RecordingShellHost {
     fn default() -> Self {
         Self {
             visible: AtomicBool::new(true),
+            always_on_top: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             show_count: AtomicUsize::new(0),
             hide_count: AtomicUsize::new(0),
@@ -240,6 +267,14 @@ impl HudShellHost for RecordingShellHost {
         self.auto_paste_count.fetch_add(1, Ordering::SeqCst);
     }
 
+    fn set_always_on_top(&self, always_on_top: bool) {
+        self.always_on_top.store(always_on_top, Ordering::SeqCst);
+    }
+
+    fn is_always_on_top(&self) -> bool {
+        self.always_on_top.load(Ordering::SeqCst)
+    }
+
     fn is_window_visible(&self) -> bool {
         self.visible.load(Ordering::SeqCst)
     }
@@ -267,6 +302,7 @@ pub fn attach_resident_daemon_coordinator(
     can_lock: bool,
     hotkey_label: Option<String>,
     tray_daemon: TrayDaemonHandle,
+    settings_handles: Option<SettingsRuntimeHandles>,
     on_quit: Rc<dyn Fn(&mut Window, &mut App)>,
     cx: &mut App,
 ) {
@@ -392,6 +428,11 @@ pub fn attach_resident_daemon_coordinator(
                                         window,
                                         cx,
                                     );
+                                }
+                            }
+                            TrayDaemonEvent::OpenSettings => {
+                                if let Some(ref handles) = settings_handles {
+                                    handles.open_or_focus(cx);
                                 }
                             }
                             TrayDaemonEvent::QuitApp => {

@@ -15,13 +15,26 @@ static SNAPSHOT_DISPATCH_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semapho
 
 pub struct ChatContextCaptureState {
     enabled: AtomicBool,
+    wechat_enabled: AtomicBool,
+    wecom_enabled: AtomicBool,
     mode: parking_lot::RwLock<String>,
 }
 
 impl ChatContextCaptureState {
     pub fn new(enabled: bool, mode: String) -> Self {
+        Self::new_with_targets(enabled, true, true, mode)
+    }
+
+    pub fn new_with_targets(
+        enabled: bool,
+        wechat_enabled: bool,
+        wecom_enabled: bool,
+        mode: String,
+    ) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            wechat_enabled: AtomicBool::new(wechat_enabled),
+            wecom_enabled: AtomicBool::new(wecom_enabled),
             mode: parking_lot::RwLock::new(mode),
         }
     }
@@ -32,6 +45,19 @@ impl ChatContextCaptureState {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_targets(&self, wechat_enabled: bool, wecom_enabled: bool) {
+        self.wechat_enabled.store(wechat_enabled, Ordering::Relaxed);
+        self.wecom_enabled.store(wecom_enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_wechat_enabled(&self) -> bool {
+        self.wechat_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn is_wecom_enabled(&self) -> bool {
+        self.wecom_enabled.load(Ordering::Relaxed)
     }
 
     pub fn set_mode(&self, mode: &str) {
@@ -101,24 +127,33 @@ mod platform_impl {
         }
     }
 
-    pub fn is_chat_target(source_app: &str, _window_title: &str) -> bool {
+    pub fn is_chat_target_filtered(
+        source_app: &str,
+        _window_title: &str,
+        wechat_enabled: bool,
+        wecom_enabled: bool,
+    ) -> bool {
         let app = source_app.trim().to_lowercase();
         if app.is_empty() {
             return false;
         }
-        // Strictly match verified messaging client app/process names so browser tabs or
-        // arbitrary windows mentioning "微信" in their title are never screenshotted/uploaded.
-        app.contains("微信")
-            || app.contains("wechat")
-            || app.contains("weixin")
-            || app.contains("企业微信")
-            || app.contains("wxwork")
-            || app.contains("wecom")
+        let is_wecom = app.contains("企业微信") || app.contains("wxwork") || app.contains("wecom");
+        let is_wechat =
+            !is_wecom && (app.contains("微信") || app.contains("wechat") || app.contains("weixin"));
+        (wechat_enabled && is_wechat) || (wecom_enabled && is_wecom)
     }
 
-    /// Atomically verify that `hwnd_val` actually belongs to a whitelisted messaging executable
+    pub fn is_chat_target(source_app: &str, window_title: &str) -> bool {
+        is_chat_target_filtered(source_app, window_title, true, true)
+    }
+
+    /// Atomically verify that `hwnd_val` actually belongs to an enabled messaging executable
     /// right before screenshotting, preventing foreground-window TOCTOU and title-spoofing leaks.
-    pub fn is_hwnd_chat_process(hwnd_val: isize) -> bool {
+    pub fn is_hwnd_chat_process_filtered(
+        hwnd_val: isize,
+        wechat_enabled: bool,
+        wecom_enabled: bool,
+    ) -> bool {
         unsafe {
             let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
             if hwnd.is_invalid() {
@@ -151,11 +186,14 @@ mod platform_impl {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            matches!(
-                exe_name.as_str(),
-                "wechat.exe" | "weixin.exe" | "wxwork.exe" | "wecom.exe"
-            )
+            let is_wechat = matches!(exe_name.as_str(), "wechat.exe" | "weixin.exe");
+            let is_wecom = matches!(exe_name.as_str(), "wxwork.exe" | "wecom.exe");
+            (wechat_enabled && is_wechat) || (wecom_enabled && is_wecom)
         }
+    }
+
+    pub fn is_hwnd_chat_process(hwnd_val: isize) -> bool {
+        is_hwnd_chat_process_filtered(hwnd_val, true, true)
     }
 
     pub fn capture_window(hwnd_val: isize) -> Option<WindowCaptureResult> {
@@ -485,7 +523,16 @@ pub fn start_chat_context_monitor(
                 };
 
                 // Scenario 1: Focus switched away to another application (Blur Drain)
-                if !platform_impl::is_chat_target(&metadata.source_app, &metadata.window_title) {
+                let wechat_on = state.is_wechat_enabled();
+                let wecom_on = state.is_wecom_enabled();
+                if (!wechat_on && !wecom_on)
+                    || !platform_impl::is_chat_target_filtered(
+                        &metadata.source_app,
+                        &metadata.window_title,
+                        wechat_on,
+                        wecom_on,
+                    )
+                {
                     if let Some(old_hwnd) = last_hwnd {
                         if capture_breaker.allow_attempt() {
                             if let Some(fresh) = tokio::task::spawn_blocking(move || platform_impl::capture_window(old_hwnd)).await.ok().flatten() {
@@ -524,7 +571,13 @@ pub fn start_chat_context_monitor(
                 }
 
                 let hwnd_val = match platform_impl::get_foreground_hwnd() {
-                    Some(val) if platform_impl::is_hwnd_chat_process(val) => val,
+                    Some(val)
+                        if platform_impl::is_hwnd_chat_process_filtered(
+                            val, wechat_on, wecom_on,
+                        ) =>
+                    {
+                        val
+                    }
                     _ => continue,
                 };
 

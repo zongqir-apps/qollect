@@ -14,14 +14,29 @@ use gpui_kit::{
     Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use qollect_gpui::{
-    BootstrappedRuntime, HudShellHost, NativeShellHost, QollectHudView, TrayDaemonHandle,
-    TrayMenuSnapshot, attach_resident_daemon_coordinator, register_hud_keybindings,
-    resolve_startup_hotkey, window_size_for_density,
+    BootstrappedRuntime, HudShellHost, NativeShellHost, QollectHudView, SettingsRuntimeHandles,
+    TrayDaemonHandle, TrayMenuSnapshot, attach_resident_daemon_coordinator,
+    register_hud_keybindings, resolve_default_app_data_dir, resolve_startup_hotkey,
+    window_size_for_density,
 };
 use qollect_presenter::WindowDensity;
 
 fn main() {
-    let runtime = BootstrappedRuntime::start(None).unwrap_or_else(|err| {
+    let data_dir = resolve_default_app_data_dir();
+    let _single_instance_guard = match qollect_host::acquire_single_instance(
+        &data_dir.to_string_lossy(),
+    ) {
+        Some(guard) => guard,
+        None => {
+            eprintln!(
+                "[qollect-gpui] Another instance is already running for {}",
+                data_dir.display()
+            );
+            return;
+        }
+    };
+
+    let runtime = BootstrappedRuntime::start(Some(data_dir)).unwrap_or_else(|err| {
         eprintln!("[qollect-gpui] Fatal startup failure: {err}");
         std::process::exit(1);
     });
@@ -64,6 +79,17 @@ fn main() {
     );
 
     let native_host = NativeShellHost::new(Arc::clone(&manager), initial_visible);
+    let settings_handles = SettingsRuntimeHandles::new(
+        Arc::clone(&manager),
+        Arc::clone(&presenter),
+        Arc::clone(&runtime.input_capture),
+        Arc::clone(&runtime.chat_capture),
+        Some(tray_daemon.clone()),
+    );
+
+    // Register PuHuiTi 3 into Windows' per-user OS font table BEFORE DirectWrite initializes
+    // so DirectWrite maps the font file zero-copy from disk instead of heap-copying 14 MB.
+    qollect_gpui::theme::pre_register_os_fonts();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -79,12 +105,14 @@ fn main() {
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(300.), px(380.))),
                 titlebar: None,
                 window_background: WindowBackgroundAppearance::MicaBackdrop,
-                kind: WindowKind::PopUp,
+                kind: WindowKind::Normal,
                 focus: initial_visible,
                 show: initial_visible,
                 is_movable: true,
+                is_resizable: true,
                 is_minimizable: false,
                 app_id: Some(qollect_gpui::APP_IDENTIFIER.to_string()),
                 ..WindowOptions::default()
@@ -96,16 +124,19 @@ fn main() {
             let manager_for_win = Arc::clone(&manager);
             let lock_for_win = Arc::clone(&app_lock);
             let tray_for_win = tray_daemon.clone();
+            let settings_for_win = settings_handles.clone();
             let hk_label_for_win = hotkey_label.clone();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
                 let hud = cx.new(|cx| {
-                    QollectHudView::new(
+                    let mut view = QollectHudView::new(
                         presenter_for_win,
                         Arc::clone(&host_dyn),
                         window,
                         cx,
-                    )
+                    );
+                    view.set_settings_handles(settings_for_win.clone());
+                    view
                 });
                 attach_resident_daemon_coordinator(
                     window,
@@ -117,6 +148,7 @@ fn main() {
                     can_lock,
                     hk_label_for_win,
                     tray_for_win,
+                    Some(settings_for_win),
                     Rc::new(|_window, cx| cx.quit()),
                     cx,
                 );

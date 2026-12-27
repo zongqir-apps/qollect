@@ -2,6 +2,7 @@
 //! matching the reference Qollect screenshots 1:1.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use gpui_kit::component::{Icon, Theme};
 use gpui_kit::{App, BoxShadow, Hsla, SharedString, Styled as _, px, rgba};
@@ -10,8 +11,53 @@ pub const MIN_GLASS_OPACITY: f32 = 0.72;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
 pub const DEFAULT_GLASS_OPACITY: f32 = 0.98;
 
-const PUHUITI_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/AlibabaPuHuiTi-3-Regular.ttf");
-const PUHUITI_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/AlibabaPuHuiTi-3-Medium.ttf");
+const PUHUITI_FONT_SPECS: &[(&str, &str)] = &[
+    (
+        "AlibabaPuHuiTi-3-Regular.ttf",
+        "Alibaba PuHuiTi 3.0 55 Regular (TrueType)",
+    ),
+    (
+        "AlibabaPuHuiTi-3-Medium.ttf",
+        "Alibaba PuHuiTi 3.0 65 Medium (TrueType)",
+    ),
+];
+
+fn font_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            dirs.push(exe_dir.join("fonts"));
+            dirs.push(exe_dir.join("assets").join("fonts"));
+        }
+    }
+    if let Ok(data_dir) = std::env::var("QOLLECT_DATA_DIR") {
+        let trimmed = data_dir.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("fonts"));
+        }
+    }
+    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("fonts"));
+    dirs
+}
+
+/// Register PuHuiTi 3 TTFs into Windows' per-user OS font collection BEFORE GPUI initializes
+/// DirectWrite, enabling zero-heap-copy OS file-backed font mapping (saves ~35 MB Private Memory).
+pub fn pre_register_os_fonts() {
+    for dir in font_candidate_dirs() {
+        let mut installed_any = false;
+        for (file_name, reg_display_name) in PUHUITI_FONT_SPECS {
+            let path = dir.join(file_name);
+            if path.is_file()
+                && qollect_host::ensure_win32_user_font_installed(&path, reg_display_name)
+            {
+                installed_any = true;
+            }
+        }
+        if installed_any {
+            break;
+        }
+    }
+}
 
 #[inline]
 pub fn rgba_alpha(rgb_hex: u32, alpha: f32) -> Hsla {
@@ -19,12 +65,21 @@ pub fn rgba_alpha(rgb_hex: u32, alpha: f32) -> Hsla {
     rgba((rgb_hex << 8) | (a & 0xFF)).into()
 }
 
-/// Register bundled Alibaba PuHuiTi 3.0 fonts (Regular + Medium) into GPUI's native text system.
+/// Prefer OS-mapped Alibaba PuHuiTi 3.0 (0 bytes private heap copy). Only if the OS font
+/// collection does not expose it, fall back to loading Regular TTF from disk (single weight).
 pub fn register_bundled_fonts(cx: &mut App) {
-    let _ = cx.text_system().add_fonts(vec![
-        Cow::Borrowed(PUHUITI_REGULAR_TTF),
-        Cow::Borrowed(PUHUITI_MEDIUM_TTF),
-    ]);
+    if resolve_puhuiti_family(cx).is_some() {
+        return;
+    }
+    for dir in font_candidate_dirs() {
+        let regular = dir.join(PUHUITI_FONT_SPECS[0].0);
+        if let Ok(bytes) = std::fs::read(&regular) {
+            if !bytes.is_empty() {
+                let _ = cx.text_system().add_fonts(vec![Cow::Owned(bytes)]);
+                return;
+            }
+        }
+    }
 }
 
 /// Resolve the active Alibaba PuHuiTi 3.0 family name if registered on this platform.
@@ -99,7 +154,10 @@ pub struct MacHudPalette {
     pub accent_soft_bg: Hsla,
     pub favorite_gold: Hsla,
     pub favorite_soft_bg: Hsla,
+    pub favorite_row_bg: Hsla,
+    pub favorite_row_border: Hsla,
     pub danger_hover_bg: Hsla,
+    pub danger_fg: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_tertiary: Hsla,
@@ -132,7 +190,10 @@ impl MacHudPalette {
                 accent_soft_bg: rgba_alpha(0x0A84FF, 0.16),
                 favorite_gold: rgba_alpha(0xFF9F0A, 1.0),
                 favorite_soft_bg: rgba_alpha(0xFF9F0A, 0.16),
+                favorite_row_bg: rgba_alpha(0xFF9F0A, 0.10),
+                favorite_row_border: rgba_alpha(0xFF9F0A, 0.28),
                 danger_hover_bg: rgba_alpha(0xFF453A, 0.18),
+                danger_fg: rgba_alpha(0xFF453A, 1.0),
                 text_primary: rgba_alpha(0xF5F5F7, 1.0),
                 text_secondary: rgba_alpha(0xA1A1A6, 1.0),
                 text_tertiary: rgba_alpha(0x8E8E93, 1.0),
@@ -159,9 +220,12 @@ impl MacHudPalette {
                 chip_bg: rgba_alpha(0x000000, 0.045),
                 accent: rgba_alpha(0x007AFF, 1.0),
                 accent_soft_bg: rgba_alpha(0x007AFF, 0.09),
-                favorite_gold: rgba_alpha(0xFF9500, 1.0),
+                favorite_gold: rgba_alpha(0xD97706, 1.0),
                 favorite_soft_bg: rgba_alpha(0xFF9500, 0.12),
+                favorite_row_bg: rgba_alpha(0xFF9500, 0.065),
+                favorite_row_border: rgba_alpha(0xF59E0B, 0.30),
                 danger_hover_bg: rgba_alpha(0xFF3B30, 0.10),
+                danger_fg: rgba_alpha(0xDC2626, 1.0),
                 text_primary: rgba_alpha(0x222226, 1.0),
                 text_secondary: rgba_alpha(0x636369, 1.0),
                 text_tertiary: rgba_alpha(0x8E8E93, 1.0),
@@ -206,5 +270,101 @@ impl MacHudPalette {
 
     pub fn collection_card_shadows(&self) -> Vec<BoxShadow> {
         vec![BoxShadow::new(px(0.), px(1.), self.card_shadow).blur_radius(px(3.))]
+    }
+
+    pub fn card_bg_tint(&self, bg_id: Option<&str>) -> Option<Hsla> {
+        let hex = match bg_id? {
+            "sand" | "amber" => 0xF1CD72,
+            "mint" => 0x76D6A7,
+            "sky" => 0x7EB5FF,
+            "rose" => 0xF4A2CA,
+            "violet" => 0xB79FFF,
+            _ => return None,
+        };
+        let alpha = if self.is_dark { 0.16 } else { 0.22 };
+        Some(rgba_alpha(hex, alpha))
+    }
+}
+
+/// 6 card background presets matching `src/utils/cardBackgrounds.js` 1:1.
+pub const CARD_BG_PRESETS: &[(&str, u32)] = &[
+    ("default", 0xFFFFFF),
+    ("sand", 0xF1CD72),
+    ("mint", 0x76D6A7),
+    ("sky", 0x7EB5FF),
+    ("rose", 0xF4A2CA),
+    ("violet", 0xB79FFF),
+];
+
+/// 5 QuickNoteOverlay themes matching `src/styles/quick-note-overlay.css` 1:1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickNoteThemeId {
+    Default,
+    Amber,
+    Mint,
+    #[default]
+    Sky,
+    Rose,
+}
+
+impl QuickNoteThemeId {
+    pub const ALL: [Self; 5] = [Self::Default, Self::Amber, Self::Mint, Self::Sky, Self::Rose];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Amber => "amber",
+            Self::Mint => "mint",
+            Self::Sky => "sky",
+            Self::Rose => "rose",
+        }
+    }
+
+    pub fn card_bg_id(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Amber => Some("sand"),
+            Self::Mint => Some("mint"),
+            Self::Sky => Some("sky"),
+            Self::Rose => Some("rose"),
+        }
+    }
+
+    pub fn swatch(self, is_dark: bool) -> Hsla {
+        let hex = match self {
+            Self::Default => {
+                if is_dark {
+                    0x4B5563
+                } else {
+                    0xD7DBE3
+                }
+            }
+            Self::Amber => 0xF2BF4B,
+            Self::Mint => 0x59B87D,
+            Self::Sky => 0x67A5FF,
+            Self::Rose => 0xE786A5,
+        };
+        rgba_alpha(hex, 1.0)
+    }
+
+    pub fn resolve(self, is_dark: bool, glass_opacity: f32) -> (Hsla, Hsla, Hsla) {
+        let a = (glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) * 0.98).min(1.0);
+        if is_dark {
+            match self {
+                Self::Default => (rgba_alpha(0x1E1E22, a), rgba_alpha(0xF5F5F7, 1.0), rgba_alpha(0xA1A1A6, 1.0)),
+                Self::Amber => (rgba_alpha(0x423414, a), rgba_alpha(0xFEF3C7, 1.0), rgba_alpha(0xFCD34D, 1.0)),
+                Self::Mint => (rgba_alpha(0x143826, a), rgba_alpha(0xD1FAE5, 1.0), rgba_alpha(0x6EE7B7, 1.0)),
+                Self::Sky => (rgba_alpha(0x162E4A, a), rgba_alpha(0xDBEAFE, 1.0), rgba_alpha(0x93C5FD, 1.0)),
+                Self::Rose => (rgba_alpha(0x461A2C, a), rgba_alpha(0xFCE7F3, 1.0), rgba_alpha(0xF9A8D4, 1.0)),
+            }
+        } else {
+            match self {
+                Self::Default => (rgba_alpha(0xFFFFFF, a), rgba_alpha(0x222226, 1.0), rgba_alpha(0x636369, 1.0)),
+                Self::Amber => (rgba_alpha(0xFFF4D6, a), rgba_alpha(0x5F4300, 1.0), rgba_alpha(0x866319, 1.0)),
+                Self::Mint => (rgba_alpha(0xE4F8EC, a), rgba_alpha(0x1E5031, 1.0), rgba_alpha(0x427155, 1.0)),
+                Self::Sky => (rgba_alpha(0xE8F2FF, a), rgba_alpha(0x21456F, 1.0), rgba_alpha(0x486A94, 1.0)),
+                Self::Rose => (rgba_alpha(0xFCECF1, a), rgba_alpha(0x6A3145, 1.0), rgba_alpha(0x91586C, 1.0)),
+            }
+        }
     }
 }

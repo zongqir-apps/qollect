@@ -2079,7 +2079,6 @@ impl ClipboardRepository {
     }
 
     pub async fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), sqlx::Error> {
-        let now = chrono::Utc::now().timestamp();
         if favorite {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query(
@@ -2093,14 +2092,14 @@ impl ClipboardRepository {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+            // Preserve `updated_at` so favoriting an item never jumps it to the top of History;
+            // Collection ordering uses `favorite_order ASC` independently.
             sqlx::query(
                 "UPDATE clipboard_items
                  SET is_favorite = 1,
-                     favorite_order = 1,
-                     updated_at = ?
+                     favorite_order = 1
                  WHERE id = ?",
             )
-            .bind(now)
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -2110,10 +2109,9 @@ impl ClipboardRepository {
 
         sqlx::query(
             "UPDATE clipboard_items
-             SET is_favorite = 0, favorite_order = NULL, updated_at = ?
+             SET is_favorite = 0, favorite_order = NULL
              WHERE id = ?",
         )
-        .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await?;

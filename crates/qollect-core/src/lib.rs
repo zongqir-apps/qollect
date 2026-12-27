@@ -9,6 +9,7 @@ pub mod crash_log;
 pub mod email;
 pub mod events;
 pub mod http_client;
+pub mod input_capture;
 pub mod locale;
 pub mod mcp;
 pub mod ocr;

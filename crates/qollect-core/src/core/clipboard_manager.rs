@@ -48,6 +48,7 @@ pub struct ClipboardManager {
     platform: Arc<dyn PlatformClipboard>,
     repository: Arc<ClipboardRepository>,
     config_repo: Arc<ConfigRepository>,
+    app_dir: PathBuf,
     image_dir: PathBuf,
     ai_config: Arc<Mutex<AIConfig>>,
     ocr_config: Arc<Mutex<Option<OcrService>>>,
@@ -93,6 +94,7 @@ impl ClipboardManager {
             platform,
             repository: Arc::new(repository),
             config_repo,
+            app_dir,
             image_dir,
             ai_config,
             ocr_config,
@@ -2027,6 +2029,136 @@ impl ClipboardManager {
 
     pub async fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), sqlx::Error> {
         self.repository.set_favorite(id, favorite).await
+    }
+
+    pub async fn update_item_metadata_only(
+        &self,
+        id: &str,
+        metadata: &str,
+    ) -> Result<(), sqlx::Error> {
+        self.repository.update_metadata_only(id, metadata).await
+    }
+
+    pub async fn load_email_relay_config(
+        &self,
+    ) -> Result<crate::email::EmailRelayConfig, sqlx::Error> {
+        Ok(self
+            .config_repo
+            .load_email_relay_config()
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn save_email_relay_config(
+        &self,
+        config: &crate::email::EmailRelayConfig,
+    ) -> Result<(), sqlx::Error> {
+        self.config_repo.save_email_relay_config(config).await
+    }
+
+    pub async fn load_general_config(
+        &self,
+    ) -> Result<crate::config::GeneralConfig, sqlx::Error> {
+        Ok(self
+            .config_repo
+            .load_general_config()
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn save_general_config(
+        &self,
+        config: &crate::config::GeneralConfig,
+    ) -> Result<(), sqlx::Error> {
+        self.config_repo.save_general_config(config).await
+    }
+
+    pub async fn load_ai_config(&self) -> Result<crate::ai::AIConfig, sqlx::Error> {
+        Ok(self.config_repo.load_ai_config().await?.unwrap_or_default())
+    }
+
+    pub async fn save_ai_config(&self, config: &crate::ai::AIConfig) -> Result<(), sqlx::Error> {
+        self.config_repo.save_ai_config(config).await?;
+        *self.ai_config.lock() = config.clone();
+        Ok(())
+    }
+
+    pub async fn load_ocr_config(&self) -> Result<crate::ocr::OcrConfig, sqlx::Error> {
+        Ok(self.config_repo.load_ocr_config().await?.unwrap_or_default())
+    }
+
+    pub async fn save_ocr_config(&self, config: &crate::ocr::OcrConfig) -> Result<(), sqlx::Error> {
+        self.config_repo.save_ocr_config(config).await?;
+        let next_service = if config.enabled {
+            crate::ocr::OcrService::new(config.clone()).ok()
+        } else {
+            None
+        };
+        *self.ocr_config.lock() = next_service;
+        Ok(())
+    }
+
+    pub async fn load_collector_config(
+        &self,
+    ) -> Result<crate::config::CollectorConfig, sqlx::Error> {
+        Ok(self
+            .config_repo
+            .load_collector_config()
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn save_collector_config(
+        &self,
+        config: &crate::config::CollectorConfig,
+    ) -> Result<(), sqlx::Error> {
+        self.config_repo.save_collector_config(config).await
+    }
+
+    pub async fn load_share_config(&self) -> Result<crate::share::ShareConfig, sqlx::Error> {
+        Ok(self
+            .config_repo
+            .load_share_config()
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn save_share_config(
+        &self,
+        config: &crate::share::ShareConfig,
+    ) -> Result<(), sqlx::Error> {
+        self.config_repo.save_share_config(config).await
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.app_dir
+    }
+
+    pub async fn get_storage_summary(&self) -> (i64, u64) {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0",
+        )
+        .fetch_one(self.repository.pool())
+        .await
+        .unwrap_or(0);
+        let db_path = self.app_dir.join("qollect.db");
+        let wal_path = self.app_dir.join("qollect.db-wal");
+        let bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+            + std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        (count, bytes)
+    }
+
+    pub async fn compact_database(&self) -> Result<(), String> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(self.repository.pool())
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("VACUUM")
+            .execute(self.repository.pool())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.repository.shrink_memory().await;
+        Ok(())
     }
 
     pub async fn toggle_favorite(&self, id: &str) -> Result<bool, sqlx::Error> {

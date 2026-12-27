@@ -5,6 +5,7 @@ pub mod presenter;
 pub mod transforms;
 
 pub use actions::{PresenterAction, ShellEffect};
+pub use qollect_core::email::EmailRelayConfig;
 pub use format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
     TimelineTone,

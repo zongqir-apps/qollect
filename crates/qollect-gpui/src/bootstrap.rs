@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use qollect_core::ai::AIConfig;
+use qollect_core::chat_context_capture::ChatContextCaptureState;
 use qollect_core::config::GeneralConfig;
 use qollect_core::core::app_lock::AppLockState;
 use qollect_core::core::clipboard_manager::ClipboardManager;
+use qollect_core::input_capture::InputCaptureState;
 use qollect_core::ocr::OcrService;
 use qollect_core::repository::clipboard_repo::ClipboardRepository;
 use qollect_core::repository::config_repo::ConfigRepository;
@@ -30,6 +32,8 @@ pub struct BootstrappedRuntime {
     pub manager: Arc<ClipboardManager>,
     pub presenter: Arc<QollectPresenter>,
     pub app_lock: Arc<AppLockState>,
+    pub input_capture: Arc<InputCaptureState>,
+    pub chat_capture: Arc<ChatContextCaptureState>,
     pub general_config: GeneralConfig,
     pub start_minimized: bool,
 }
@@ -67,7 +71,7 @@ impl BootstrappedRuntime {
 
         qollect_host::start_external_window_tracker();
 
-        let (manager, presenter, app_lock, general_config) =
+        let (manager, presenter, app_lock, input_capture, chat_capture, general_config) =
             runtime.block_on(init_core_and_presenter(&app_dir, initial_visible))?;
 
         Ok(Self {
@@ -76,6 +80,8 @@ impl BootstrappedRuntime {
             manager,
             presenter,
             app_lock,
+            input_capture,
+            chat_capture,
             general_config,
             start_minimized: !initial_visible,
         })
@@ -90,6 +96,8 @@ async fn init_core_and_presenter(
         Arc<ClipboardManager>,
         Arc<QollectPresenter>,
         Arc<AppLockState>,
+        Arc<InputCaptureState>,
+        Arc<ChatContextCaptureState>,
         GeneralConfig,
     ),
     String,
@@ -174,10 +182,33 @@ async fn init_core_and_presenter(
         eprintln!("[qollect-gpui] Warning: clipboard listener registration failed: {err}");
     }
 
+    let input_capture = Arc::new(InputCaptureState::new(general_cfg.input_capture_enabled));
+    let chat_capture = Arc::new(ChatContextCaptureState::new_with_targets(
+        general_cfg.chat_context_capture_enabled,
+        general_cfg.chat_context_wechat_enabled,
+        general_cfg.chat_context_wecom_enabled,
+        general_cfg.chat_context_capture_mode.clone(),
+    ));
+    qollect_core::input_capture::start_input_capture_monitor(
+        Arc::clone(&manager),
+        Arc::clone(&input_capture),
+    );
+    qollect_core::chat_context_capture::start_chat_context_monitor(
+        Arc::clone(&manager),
+        Arc::clone(&chat_capture),
+    );
+
     presenter.dispatch(PresenterAction::Initialize).await?;
     let _ = presenter
         .dispatch(PresenterAction::SetPanelVisible(initial_visible))
         .await;
 
-    Ok((manager, presenter, app_lock, general_cfg))
+    Ok((
+        manager,
+        presenter,
+        app_lock,
+        input_capture,
+        chat_capture,
+        general_cfg,
+    ))
 }

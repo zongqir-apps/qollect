@@ -5,6 +5,8 @@ use std::sync::{Arc, Weak};
 use parking_lot::RwLock;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::core::models::{ClipboardItem, WindowMetadata};
+use qollect_core::email::{EmailRelayConfig, EmailService};
+use qollect_core::share::service::{prepare_share_data, ShareMethod};
 use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
 use tokio::sync::{watch, Mutex};
 
@@ -201,6 +203,14 @@ impl QollectPresenter {
     /// Lock-free synchronous snapshot read for 120fps GPU render callbacks.
     pub fn snapshot(&self) -> Arc<ViewSnapshot> {
         self.snapshot_tx.borrow().clone()
+    }
+
+    pub async fn load_email_relay_config_masked(&self) -> EmailRelayConfig {
+        self.manager
+            .load_email_relay_config()
+            .await
+            .unwrap_or_default()
+            .masked_for_client()
     }
 
     /// Subscribe to reactive `Arc<ViewSnapshot>` updates.
@@ -662,6 +672,176 @@ impl QollectPresenter {
                 }
             }
 
+            PresenterAction::CopyItemOnly {
+                item_id,
+                plain_text_only,
+            } => {
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                if plain_text_only {
+                    let plain = if full.type_ == "image" {
+                        full.ocr_text.clone().unwrap_or_default()
+                    } else {
+                        full.content.clone().unwrap_or_default()
+                    };
+                    self.manager
+                        .copy_plain_text(&plain)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.manager
+                        .copy_to_clipboard_ext(&full, true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                effects.push(ShellEffect::ToastFeedback {
+                    message: if plain_text_only {
+                        "已复制纯文本".to_string()
+                    } else {
+                        "已复制到剪贴板".to_string()
+                    },
+                });
+            }
+
+            PresenterAction::DeleteItem { item_id } => {
+                self.manager
+                    .delete_item(&item_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                state.selected_ids.retain(|id| id != &item_id);
+                state.cached_full_focused = None;
+                self.reload_stream_into_state(&mut state, true).await?;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: "已删除".to_string(),
+                });
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::UpdateItemContent { item_id, content } => {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    let mut full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                    full.content = Some(content);
+                    full.content_updated = true;
+                    self.manager
+                        .update_item(&full)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    state.cached_full_focused = None;
+                    self.reload_stream_into_state(&mut state, true).await?;
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "已保存修改".to_string(),
+                    });
+                    self.publish_snapshot(&mut state).await;
+                }
+            }
+
+            PresenterAction::SendItemEmail {
+                item_id,
+                recipients,
+                custom_subject,
+                body_note,
+            } => {
+                let cfg = self
+                    .manager
+                    .load_email_relay_config()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !cfg.enabled {
+                    return Err("邮件中继尚未启用，请先在弹窗中配置 SMTP 并开启".to_string());
+                }
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                let sent_to = EmailService::send_item(
+                    &cfg,
+                    &full,
+                    self.manager.image_dir(),
+                    recipients,
+                    custom_subject,
+                    body_note,
+                )
+                .await?;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: format!("已发送邮件至 {sent_to}"),
+                });
+            }
+
+            PresenterAction::SaveEmailRelayConfig { mut config } => {
+                let stored = self
+                    .manager
+                    .load_email_relay_config()
+                    .await
+                    .unwrap_or_default();
+                config.resolve_password_with_stored(&stored.password);
+                config.validate()?;
+                self.manager
+                    .save_email_relay_config(&config)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: "SMTP 发件配置已保存".to_string(),
+                });
+            }
+
+            PresenterAction::TestEmailRelayConnection {
+                mut config,
+                test_recipient,
+            } => {
+                let stored = self
+                    .manager
+                    .load_email_relay_config()
+                    .await
+                    .unwrap_or_default();
+                config.resolve_password_with_stored(&stored.password);
+                let msg = EmailService::test_connection(&config, test_recipient).await?;
+                effects.push(ShellEffect::ToastFeedback { message: msg });
+            }
+
+            PresenterAction::ShareItem { item_id } => {
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                let image_dir = self.manager.image_dir().to_path_buf();
+                let (img_bytes, img_ext) = if full.type_ == "image" {
+                    let (orig, thumb) =
+                        extract_image_paths(full.image_paths.as_deref(), &image_dir);
+                    if let Some(p) = orig.or(thumb) {
+                        let ext = Path::new(&p)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("png")
+                            .to_string();
+                        (std::fs::read(&p).ok(), Some(ext))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                let prepared = prepare_share_data(
+                    &full.type_,
+                    full.content.as_deref(),
+                    img_bytes,
+                    img_ext.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                match prepared.method {
+                    ShareMethod::LocalQr => {
+                        if let Some(txt) = prepared.text.as_deref() {
+                            let _ = self.manager.copy_plain_text(txt).await;
+                        }
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: "已生成本地分享内容并复制文本".to_string(),
+                        });
+                    }
+                    ShareMethod::NeedUpload | ShareMethod::CloudUpload => {
+                        if let Some(url) = prepared.url.as_deref().or(prepared.text.as_deref()) {
+                            let _ = self.manager.copy_plain_text(url).await;
+                        }
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: "内容较长或为文件，已就绪分享数据（可用「发到邮箱」直接寄出）"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+
             PresenterAction::DeleteFocusedOrSelected => {
                 if !state.selected_ids.is_empty() {
                     let ids = std::mem::take(&mut state.selected_ids);
@@ -691,30 +871,133 @@ impl QollectPresenter {
                 }
             }
 
-            PresenterAction::CreateQuickNote { content } => {
+            PresenterAction::CreateQuickNote {
+                content,
+                card_bg,
+                auto_favorite,
+            } => {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
                     let now = (self.now_fn)();
                     let meta = WindowMetadata {
-                        source_app: "Qollect".to_string(),
-                        window_title: "随手记".to_string(),
+                        source_app: "Quick Input".to_string(),
+                        window_title: String::new(),
                         source_url: None,
-                        is_self: true,
+                        is_self: false,
                     };
                     let mut item = ClipboardItem::new_text(trimmed.to_string(), meta);
                     item.created_at = now;
                     item.updated_at = now;
+                    item.is_favorite = auto_favorite;
+                    if let Some(bg_id) = card_bg.as_deref().and_then(normalize_card_bg_id) {
+                        item.metadata = Some(with_card_background_in_metadata(
+                            item.metadata.as_deref(),
+                            bg_id,
+                        ));
+                    }
                     self.manager
                         .insert_item(&item)
                         .await
                         .map_err(|e| e.to_string())?;
+                    if auto_favorite {
+                        let _ = self.manager.set_favorite(&item.id, true).await;
+                    }
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(&mut state, false).await?;
                     state.focused_index = (!state.raw_items.is_empty()).then_some(0);
                     effects.push(ShellEffect::ToastFeedback {
-                        message: "已保存随手记".to_string(),
+                        message: if auto_favorite {
+                            "已保存到收藏夹".to_string()
+                        } else {
+                            "已保存快捷记录".to_string()
+                        },
                     });
                     self.publish_snapshot(&mut state).await;
+                }
+            }
+
+            PresenterAction::SetItemCardBackground {
+                item_id,
+                background_id,
+            } => {
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                let next_metadata =
+                    with_card_background_in_metadata(full.metadata.as_deref(), &background_id);
+                self.manager
+                    .update_item_metadata_only(&item_id, &next_metadata)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                state.cached_full_focused = None;
+                self.reload_stream_into_state(&mut state, true).await?;
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::RevealItemInFolder { item_id } => {
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                let image_dir = self.manager.image_dir().to_path_buf();
+                let target_path = match full.type_.as_str() {
+                    "image" => {
+                        let (orig, thumb) =
+                            extract_image_paths(full.image_paths.as_deref(), &image_dir);
+                        orig.or(thumb)
+                            .ok_or_else(|| "找不到图片文件路径".to_string())?
+                    }
+                    "file" => full
+                        .content
+                        .as_deref()
+                        .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
+                        .map(ToString::to_string)
+                        .ok_or_else(|| "文件路径为空".to_string())?,
+                    _ => return Err("仅支持在文件夹中显示图片或文件".to_string()),
+                };
+                let is_image = full.type_ == "image";
+                let reveal_result = tokio::task::spawn_blocking(move || {
+                    let canonical =
+                        qollect_core::core::safe_open::canonicalize_non_unc_path(&target_path)?;
+                    if is_image
+                        && !qollect_core::core::safe_open::is_path_within_dir(
+                            &canonical, &image_dir,
+                        )
+                    {
+                        return Err("图片路径超出受管目录范围".to_string());
+                    }
+                    qollect_core::core::safe_open::reveal_path_in_explorer(&canonical)
+                })
+                .await
+                .map_err(|e| format!("打开目录任务失败: {e}"))?;
+                if let Err(err) = reveal_result {
+                    effects.push(ShellEffect::ToastFeedback { message: err });
+                }
+            }
+
+            PresenterAction::OpenItemTarget { item_id } => {
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                let open_res = match full.type_.as_str() {
+                    "link" => {
+                        let url = full.content.unwrap_or_default();
+                        tokio::task::spawn_blocking(move || {
+                            qollect_core::core::safe_open::open_http_url(&url)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    "file" => {
+                        let first = full
+                            .content
+                            .as_deref()
+                            .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
+                            .unwrap_or_default()
+                            .to_string();
+                        tokio::task::spawn_blocking(move || {
+                            qollect_core::core::safe_open::open_local_file_safely(&first)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(err) = open_res {
+                    effects.push(ShellEffect::ToastFeedback { message: err });
                 }
             }
 
@@ -1097,14 +1380,49 @@ fn compute_timeline_offsets(items: &[ClipboardItem], now_secs: i64) -> TimelineG
     offsets
 }
 
+fn normalize_card_bg_id(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sand" | "amber" => Some("sand"),
+        "mint" => Some("mint"),
+        "sky" => Some("sky"),
+        "rose" => Some("rose"),
+        "violet" => Some("violet"),
+        _ => None,
+    }
+}
+
+fn with_card_background_in_metadata(metadata_json: Option<&str>, bg_id: &str) -> String {
+    let mut map = metadata_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    if let Some(normalized) = normalize_card_bg_id(bg_id) {
+        map.insert(
+            "card_bg".to_string(),
+            serde_json::Value::String(normalized.to_string()),
+        );
+    } else {
+        map.remove("card_bg");
+    }
+
+    serde_json::Value::Object(map).to_string()
+}
+
 fn extract_metadata_fields(
     metadata_json: Option<&str>,
-) -> (String, String, Option<String>, Option<String>) {
+) -> (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let Some(raw) = metadata_json else {
-        return (String::new(), String::new(), None, None);
+        return (String::new(), String::new(), None, None, None);
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return (String::new(), String::new(), None, None);
+        return (String::new(), String::new(), None, None, None);
     };
     let source_app = val
         .get("source_app")
@@ -1129,8 +1447,19 @@ fn extract_metadata_fields(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let card_background = val
+        .get("card_bg")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_card_bg_id)
+        .map(ToString::to_string);
 
-    (source_app, window_title, source_url, ai_title)
+    (
+        source_app,
+        window_title,
+        source_url,
+        ai_title,
+        card_background,
+    )
 }
 
 fn resolve_managed_image_path(raw_path: &str, image_dir: &Path) -> Option<String> {
@@ -1184,11 +1513,7 @@ fn project_card_model(
     image_dir: &Path,
 ) -> CardViewModel {
     let raw_text = item.content.as_deref().unwrap_or_default();
-    let display_source_text = if item.type_ == "image" {
-        item.ocr_text.as_deref().unwrap_or(raw_text)
-    } else {
-        raw_text
-    };
+    let is_image = item.type_ == "image";
 
     let char_count = raw_text.chars().count();
     let line_count = if raw_text.is_empty() {
@@ -1198,9 +1523,9 @@ fn project_card_model(
     };
 
     let ts = effective_item_timestamp(item);
-    let (source_app, window_title, _source_url, ai_title) =
+    let (source_app, window_title, _source_url, ai_title, card_background) =
         extract_metadata_fields(item.metadata.as_deref());
-    let (_raw_img, thumbnail_path) =
+    let (raw_image_path, thumbnail_path) =
         extract_image_paths(item.image_paths.as_deref(), image_dir);
 
     let color_swatch = if item.type_ == "text" {
@@ -1209,8 +1534,24 @@ fn project_card_model(
         None
     };
 
-    let quick_entities = if item.type_ == "text" || item.type_ == "image" {
-        extract_quick_entities(display_source_text)
+    // Match legacy `CompactCard.jsx` (`fallbackToOcrText: false`):
+    // History image rows render a clean full-width image banner without OCR text clutter.
+    let snippet = if is_image {
+        String::new()
+    } else {
+        build_card_snippet(raw_text, CARD_SNIPPET_MAX_CHARS)
+    };
+    let image_ocr_preview = if is_image {
+        item.ocr_text
+            .as_deref()
+            .map(|s| build_card_snippet(s, 140))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let quick_entities = if item.type_ == "text" {
+        extract_quick_entities(raw_text)
     } else {
         Vec::new()
     };
@@ -1230,7 +1571,7 @@ fn project_card_model(
     CardViewModel {
         id: item.id.clone(),
         item_type: item.type_.clone(),
-        snippet: build_card_snippet(display_source_text, CARD_SNIPPET_MAX_CHARS),
+        snippet,
         ai_title,
         char_count,
         line_count,
@@ -1249,7 +1590,10 @@ fn project_card_model(
         is_focused,
         is_selected,
         queue_badge,
+        raw_image_path,
         thumbnail_path,
+        image_ocr_preview,
+        card_background,
         color_swatch,
         quick_entities,
         link_summary,
@@ -1266,7 +1610,7 @@ fn project_preview_model(
 ) -> PreviewViewModel {
     let raw_body = item.content.as_deref().unwrap_or_default();
     let (body_text, is_render_truncated) = truncate_for_preview_render(raw_body);
-    let (source_app, window_title, source_url, _ai_title) =
+    let (source_app, window_title, source_url, _ai_title, _card_bg) =
         extract_metadata_fields(item.metadata.as_deref());
     let (raw_image_path, thumbnail_path) =
         extract_image_paths(item.image_paths.as_deref(), image_dir);

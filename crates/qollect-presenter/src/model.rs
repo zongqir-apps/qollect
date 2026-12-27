@@ -232,7 +232,10 @@ pub struct CardViewModel {
     pub is_selected: bool,
     /// 1-based paste order badge when `PasteQueueMode` is `Fifo` or `Lifo`.
     pub queue_badge: Option<usize>,
+    pub raw_image_path: Option<String>,
     pub thumbnail_path: Option<String>,
+    pub image_ocr_preview: Option<String>,
+    pub card_background: Option<String>,
     pub color_swatch: Option<ColorSwatch>,
     pub quick_entities: Vec<QuickEntity>,
     pub link_summary: Option<LinkSummary>,

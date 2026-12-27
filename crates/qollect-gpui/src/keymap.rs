@@ -2,7 +2,9 @@ use gpui_kit::{App, KeyBinding, actions};
 
 pub const HUD_KEY_CONTEXT: &str = "QollectHud";
 pub const HUD_SEARCH_SCOPE_CONTEXT: &str = "QollectHudSearch";
+pub const HUD_QUICK_NOTE_CONTEXT: &str = "QollectQuickNote";
 const SEARCH_INPUT_CASCADE: &str = "QollectHudSearch > Input";
+const QUICK_NOTE_INPUT_CASCADE: &str = "QollectQuickNote > Input";
 
 actions!(
     qollect_hud,
@@ -14,6 +16,7 @@ actions!(
         HudToggleSurface,
         HudFocusSearch,
         HudSmartEscape,
+        HudSaveQuickNote,
         HudSelectAllCards,
         HudCycleQueueMode,
         HudConfirmMergePaste,
@@ -38,8 +41,14 @@ pub fn register_hud_keybindings(cx: &mut App) {
     let is_mac = cx.platform_info().is_mac();
     let select_all_chord = if is_mac { "cmd-a" } else { "ctrl-a" };
     let merge_paste_chord = if is_mac { "cmd-m" } else { "ctrl-m" };
+    let save_note_chord = if is_mac { "cmd-enter" } else { "ctrl-enter" };
 
     cx.bind_keys([
+        // Quick Note full-window overlay bindings (`Ctrl+Enter` save, `Esc` dismiss, `Enter` newline)
+        KeyBinding::new(save_note_chord, HudSaveQuickNote, Some(HUD_QUICK_NOTE_CONTEXT)),
+        KeyBinding::new(save_note_chord, HudSaveQuickNote, Some(QUICK_NOTE_INPUT_CASCADE)),
+        KeyBinding::new("escape", HudSmartEscape, Some(HUD_QUICK_NOTE_CONTEXT)),
+        KeyBinding::new("escape", HudSmartEscape, Some(QUICK_NOTE_INPUT_CASCADE)),
         // Root HUD surface bindings
         KeyBinding::new("down", HudMoveDown, Some(HUD_KEY_CONTEXT)),
         KeyBinding::new("ctrl-n", HudMoveDown, Some(HUD_KEY_CONTEXT)),

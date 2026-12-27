@@ -18,9 +18,11 @@ pub use win32_paste::{
     start_external_window_tracker, PasteShortcut, TrackedExternalWindow, MAX_EXTERNAL_WINDOW_MRU,
 };
 pub use window_ctl::{
-    choose_window_position_near_cursor, hide_win32_hwnd, is_win32_hwnd_visible_or_unbound,
-    resolve_default_app_data_dir, should_start_minimized_from_args, show_win32_hwnd_near_cursor,
-    trim_win32_working_set,
+    acquire_single_instance, choose_window_position_near_cursor, ensure_win32_user_font_installed,
+    hide_win32_hwnd, is_win32_autostart_enabled, is_win32_hwnd_visible_or_unbound,
+    resolve_default_app_data_dir, set_win32_autostart, set_win32_hwnd_always_on_top,
+    should_start_minimized_from_args, show_win32_hwnd_near_cursor, trim_win32_working_set,
+    SingleInstanceGuard,
 };
 
 #[cfg(test)]

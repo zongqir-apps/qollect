@@ -1,0 +1,173 @@
+//! Standalone right-click context menu module for History & Collection cards.
+//! Matches legacy Qollect's 3-group context menu (`Copy/Plain/Multi/QuickPaste`,
+//! `Tag/Note/Edit/Email/Share/Reveal`, `Delete`) with `.occlude()` backdrop isolation.
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, MouseButton, MouseDownEvent, Pixels, Point, Window, div, px};
+use qollect_presenter::CardViewModel;
+
+use crate::theme::{MacHudPalette, lucide_icon};
+
+#[derive(Debug, Clone)]
+pub struct CardContextMenuState {
+    pub card_index: usize,
+    pub item_id: String,
+    pub item_type: String,
+    pub snippet: String,
+    pub position: Point<Pixels>,
+}
+
+impl CardContextMenuState {
+    pub fn from_card(card_index: usize, card: &CardViewModel, position: Point<Pixels>) -> Self {
+        Self {
+            card_index,
+            item_id: card.id.clone(),
+            item_type: card.item_type.clone(),
+            snippet: card.snippet.clone(),
+            position,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuCommand {
+    Copy,
+    CopyPlainText,
+    ToggleMultiSelect,
+    QuickPaste,
+    EditTags,
+    EditNote,
+    EditContent,
+    SendEmail,
+    Share,
+    RevealInFolder,
+    Delete,
+}
+
+/// Render an occluded floating right-click context menu clamped safely inside `window.viewport_size()`.
+pub fn render_card_context_menu<V: 'static, F>(
+    menu: &CardContextMenuState,
+    palette: &MacHudPalette,
+    window: &Window,
+    cx: &mut Context<V>,
+    on_dismiss: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    on_command: F,
+) -> AnyElement
+where
+    F: Fn(&mut V, ContextMenuCommand, &CardContextMenuState, &mut Window, &mut Context<V>)
+        + Clone
+        + 'static,
+{
+    let is_text_like = matches!(menu.item_type.as_str(), "text" | "link" | "code");
+    let can_reveal = matches!(menu.item_type.as_str(), "image" | "file");
+
+    let menu_w = 196.0_f32;
+    let menu_h = if is_text_like { 338.0_f32 } else { 306.0_f32 };
+    let vp = window.viewport_size();
+    let max_x = (f32::from(vp.width) - menu_w - 8.0).max(6.0);
+    let max_y = (f32::from(vp.height) - menu_h - 8.0).max(6.0);
+    let left = f32::from(menu.position.x).clamp(6.0, max_x);
+    let top = f32::from(menu.position.y).clamp(6.0, max_y);
+
+    let make_row = |id: &'static str,
+                    icon: &'static str,
+                    label: &'static str,
+                    shortcut: Option<&'static str>,
+                    danger: bool,
+                    cmd: ContextMenuCommand,
+                    menu_clone: CardContextMenuState,
+                    on_cmd: &F,
+                    cx: &mut Context<V>|
+     -> AnyElement {
+        let on_cmd = on_cmd.clone();
+        let fg = if danger { palette.danger_fg } else { palette.text_primary };
+        let icon_fg = if danger { palette.danger_fg } else { palette.text_secondary };
+        let hover_bg = if danger { palette.danger_hover_bg } else { palette.hover_pill_bg };
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                on_cmd(this, cmd, &menu_clone, window, cx);
+            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(lucide_icon(icon, 13.5, icon_fg))
+                    .child(div().text_size(px(12.5)).text_color(fg).child(label)),
+            )
+            .when_some(shortcut, |row, sc| {
+                row.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(if danger { palette.danger_fg } else { palette.text_tertiary })
+                        .child(sc),
+                )
+            })
+            .into_any_element()
+    };
+
+    let divider = || div().w_full().h(px(1.)).my(px(3.)).bg(palette.hairline).into_any_element();
+
+    let mut rows: Vec<AnyElement> = vec![
+        make_row("ctx-copy", "copy", "复制", Some("Ctrl+C"), false, ContextMenuCommand::Copy, menu.clone(), &on_command, cx),
+        make_row("ctx-plain", "file-text", "复制纯文本", None, false, ContextMenuCommand::CopyPlainText, menu.clone(), &on_command, cx),
+        make_row("ctx-multi", "check-square", "进入多选模式", Some("Ctrl+Click"), false, ContextMenuCommand::ToggleMultiSelect, menu.clone(), &on_command, cx),
+    ];
+    if is_text_like {
+        rows.push(make_row("ctx-paste", "clipboard-paste", "复制并尝试快速粘贴", Some("Enter"), false, ContextMenuCommand::QuickPaste, menu.clone(), &on_command, cx));
+    }
+    rows.push(divider());
+    rows.push(make_row("ctx-tags", "tag", "标签", Some("T"), false, ContextMenuCommand::EditTags, menu.clone(), &on_command, cx));
+    rows.push(make_row("ctx-note", "pencil", "编辑备注", Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
+    if is_text_like {
+        rows.push(make_row("ctx-edit", "file-pen-line", "编辑原文", None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
+    }
+    rows.push(make_row("ctx-email", "mail", "发到邮箱", None, false, ContextMenuCommand::SendEmail, menu.clone(), &on_command, cx));
+    rows.push(make_row("ctx-share", "share-2", "分享", None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
+    if can_reveal {
+        rows.push(make_row("ctx-reveal", "folder-open", "打开所在文件夹", None, false, ContextMenuCommand::RevealInFolder, menu.clone(), &on_command, cx));
+    }
+    rows.push(divider());
+    rows.push(make_row("ctx-delete", "trash-2", "删除", Some("Del"), true, ContextMenuCommand::Delete, menu.clone(), &on_command, cx));
+
+    div()
+        .id("hud-context-menu-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            on_dismiss(this, window, cx);
+        }))
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(
+            v_flex()
+                .id("hud-context-menu-card")
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_w))
+                .p(px(5.))
+                .rounded(px(10.))
+                .bg(palette.drawer_bg)
+                .border_1()
+                .border_color(palette.input_border)
+                .shadow(palette.drawer_shadows())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(rows),
+        )
+        .into_any_element()
+}

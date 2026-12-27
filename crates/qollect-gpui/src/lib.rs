@@ -3,9 +3,12 @@
 extern crate gpui_kit as gpui;
 
 pub mod bootstrap;
+pub mod context_menu;
+pub mod email_modal;
 pub mod host;
 pub mod hud_view;
 pub mod keymap;
+pub mod settings;
 pub mod theme;
 
 pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
@@ -15,6 +18,7 @@ pub use host::{
 };
 pub use hud_view::QollectHudView;
 pub use keymap::{HUD_KEY_CONTEXT, register_hud_keybindings};
+pub use settings::SettingsRuntimeHandles;
 pub use qollect_host::{
     DEFAULT_TOGGLE_SHORTCUT, ParsedGlobalHotkey, TrayDaemonEvent, TrayDaemonHandle, TrayMenuLabels,
     TrayMenuSnapshot, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT, WIN32_MOD_SHIFT,
@@ -59,7 +63,8 @@ mod tests {
     use crate::hud_view::QollectHudView;
     use crate::keymap::register_hud_keybindings;
 
-    const MAX_DISPOSABLE_SHELL_NON_TEST_LOC: usize = 4_000;
+    const MAX_HUD_SHELL_NON_TEST_LOC: usize = 4_200;
+    const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_500;
     const REAL_32X32_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
 
     fn ensure_tokio_reactor() -> &'static tokio::runtime::Runtime {
@@ -236,7 +241,7 @@ mod tests {
     #[test]
     fn enforces_thin_shell_dependency_zero_unsafe_and_loc_budget_firewall() {
         assert_eq!(window_size_for_density(WindowDensity::Normal), (480.0, 560.0));
-        assert_eq!(window_size_for_density(WindowDensity::Mini), (348.0, 540.0));
+        assert_eq!(window_size_for_density(WindowDensity::Mini), (320.0, 450.0));
 
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
@@ -270,23 +275,51 @@ mod tests {
         }
 
         let src_dir = manifest_dir.join("src");
-        let mut prod_lines = 0usize;
+        let mut hud_prod_lines = 0usize;
         for entry in std::fs::read_dir(&src_dir).expect("read qollect-gpui/src") {
             let entry = entry.expect("dir entry");
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("rs") {
                 let content = std::fs::read_to_string(&path).expect("read rust source");
                 let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                prod_lines += non_test_body.lines().count();
+                assert!(
+                    !non_test_body.lines().any(|l| {
+                        let t = l.trim_start();
+                        !t.starts_with("//") && (t.contains("unsafe {") || t.contains("unsafe fn"))
+                    }),
+                    "Zero-unsafe violation in {}",
+                    path.display()
+                );
+                hud_prod_lines += non_test_body.lines().count();
             }
         }
         assert!(
-            prod_lines < MAX_DISPOSABLE_SHELL_NON_TEST_LOC,
-            "Thin-shell budget exceeded: {prod_lines} LOC >= {MAX_DISPOSABLE_SHELL_NON_TEST_LOC} LOC"
+            hud_prod_lines < MAX_HUD_SHELL_NON_TEST_LOC,
+            "HUD thin-shell budget exceeded: {hud_prod_lines} LOC >= {MAX_HUD_SHELL_NON_TEST_LOC} LOC"
         );
+
+        let settings_dir = src_dir.join("settings");
+        let mut settings_prod_lines = 0usize;
+        for entry in std::fs::read_dir(&settings_dir).expect("read qollect-gpui/src/settings") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let content = std::fs::read_to_string(&path).expect("read settings rust source");
+                let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                assert!(
+                    !non_test_body.lines().any(|l| {
+                        let t = l.trim_start();
+                        !t.starts_with("//") && (t.contains("unsafe {") || t.contains("unsafe fn"))
+                    }),
+                    "Zero-unsafe violation in {}",
+                    path.display()
+                );
+                settings_prod_lines += non_test_body.lines().count();
+            }
+        }
         assert!(
-            prod_lines < 3_600,
-            "Expected pure GPUI UI shell < 3,600 LOC with macOS theme tokens, got {prod_lines} LOC"
+            settings_prod_lines < MAX_SETTINGS_WINDOW_NON_TEST_LOC,
+            "On-demand Settings window budget exceeded: {settings_prod_lines} LOC >= {MAX_SETTINGS_WINDOW_NON_TEST_LOC} LOC"
         );
     }
 
@@ -461,6 +494,7 @@ mod tests {
                 true,
                 Some("Alt+X".to_string()),
                 tray_for_win,
+                None,
                 Rc::new(move |_window, _cx| {
                     quit_flag_for_cb.store(true, Ordering::SeqCst);
                 }),

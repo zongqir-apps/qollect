@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 /// credentials never cross IPC into WebView / Zustand state.
 pub const MASKED_EMAIL_PASSWORD: &str = "••••••••";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmailRelayConfig {
     #[serde(default)]
     pub enabled: bool,
