@@ -10,8 +10,8 @@ fn build_qr_code(content: &str) -> Result<QrCode, ShareError> {
         .map_err(|e| ShareError::QrGeneration(e.to_string()))
 }
 
-/// Generate a QR code as a base64-encoded PNG data URL.
-pub fn generate_qr_base64(content: &str) -> Result<String, ShareError> {
+/// Generate a crisp PNG-encoded QR code as raw bytes (for native GPUI rendering without base64 roundtrip).
+pub fn generate_qr_png_bytes(content: &str) -> Result<Vec<u8>, ShareError> {
     let code = build_qr_code(content)?;
 
     let module_count = code.width() as u32;
@@ -47,6 +47,12 @@ pub fn generate_qr_base64(content: &str) -> Result<String, ShareError> {
     )
     .map_err(|e| ShareError::QrGeneration(e.to_string()))?;
 
+    Ok(png_bytes)
+}
+
+/// Generate a QR code as a base64-encoded PNG data URL.
+pub fn generate_qr_base64(content: &str) -> Result<String, ShareError> {
+    let png_bytes = generate_qr_png_bytes(content)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     Ok(format!("data:image/png;base64,{}", b64))
 }

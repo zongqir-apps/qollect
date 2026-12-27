@@ -32,3 +32,13 @@ pub fn create_platform() -> Result<Arc<dyn PlatformClipboard>, ClipboardError> {
         Ok(Arc::new(MacosClipboard::new()?))
     }
 }
+
+/// Cleanly stop the OS clipboard listener thread during application shutdown.
+pub fn stop_platform_clipboard_listener() {
+    #[cfg(target_os = "windows")]
+    windows::windows::stop_windows_clipboard_listener();
+    #[cfg(target_os = "linux")]
+    linux::stop_linux_clipboard_listener();
+    #[cfg(target_os = "macos")]
+    macos::stop_macos_clipboard_listener();
+}

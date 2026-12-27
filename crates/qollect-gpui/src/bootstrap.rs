@@ -157,12 +157,13 @@ async fn init_core_and_presenter(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let start_locked = general_cfg
-        .lock_password_hash
-        .as_deref()
-        .is_some_and(|h| !h.trim().is_empty());
-
-    let app_lock = Arc::new(AppLockState::new(start_locked));
+    // `app_lock` UI is intentionally excluded in GPUI v1; never freeze background capture due to
+    // any stale `lock_password_hash` carried over from a legacy database.
+    let app_lock = Arc::new(AppLockState::new(false));
+    qollect_core::platform::clipboard_trait::set_ignore_sensitive_clipboard(
+        general_cfg.ignore_sensitive_clipboard_enabled,
+    );
+    qollect_core::crash_log::record_lifecycle_event("STARTUP", "qollect-gpui bootstrap initialized");
     let bridge = PresenterEventBridge::new();
     let manager = Arc::new(ClipboardManager::new(
         platform,

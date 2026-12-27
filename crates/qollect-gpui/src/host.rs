@@ -438,10 +438,19 @@ pub fn attach_resident_daemon_coordinator(
                             TrayDaemonEvent::QuitApp => {
                                 shell_host.request_exit();
                                 tray_daemon.shutdown();
+                                qollect_core::platform::stop_platform_clipboard_listener();
                                 let mgr_for_shutdown = Arc::clone(&manager);
                                 qollect_core::async_rt::block_on(async move {
                                     mgr_for_shutdown.prepare_shutdown().await;
                                 });
+                                let db_path = manager.data_dir().join("qollect.db");
+                                if let Err(err) = qollect_core::core::db_obfuscate::obfuscate_db(&db_path) {
+                                    eprintln!("[qollect-gpui] DB obfuscate on exit warning: {err}");
+                                }
+                                qollect_core::crash_log::record_lifecycle_event(
+                                    "SHUTDOWN",
+                                    "qollect-gpui graceful exit",
+                                );
                                 on_quit(window, cx);
                                 quit_triggered = true;
                                 return;
@@ -450,9 +459,11 @@ pub fn attach_resident_daemon_coordinator(
                     }
 
                     let snap = hud_entity.read(cx).snapshot();
+                    let live_hotkey_label =
+                        tray_daemon.current_hotkey_label().or_else(|| hotkey_label.clone());
                     let next_menu = TrayMenuSnapshot {
                         language: snap.language.clone(),
-                        hotkey_label: hotkey_label.clone(),
+                        hotkey_label: live_hotkey_label,
                         is_hud_visible: shell_host.is_window_visible(),
                         is_paused: manager.is_paused(),
                         is_mini_density: snap.density == WindowDensity::Mini,

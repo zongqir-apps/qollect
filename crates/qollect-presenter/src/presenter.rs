@@ -4,8 +4,12 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use qollect_core::core::clipboard_manager::ClipboardManager;
-use qollect_core::core::models::{ClipboardItem, WindowMetadata};
+use qollect_core::core::models::{ClipboardItem, TagFacet, WindowMetadata};
 use qollect_core::email::{EmailRelayConfig, EmailService};
+use qollect_core::share::qr_generator::generate_qr_png_bytes;
+use qollect_core::share::relay::{
+    lookup_cached_share, upload_encrypted_share, validate_share_relay_url, UploadedShareResult,
+};
 use qollect_core::share::service::{prepare_share_data, ShareMethod};
 use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
 use tokio::sync::{watch, Mutex};
@@ -28,9 +32,36 @@ pub const SEARCH_DEBOUNCE_DELAY_MS: u64 = 120;
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// Structured preparation output for the native GPUI Share Modal (`LocalQr` offline vs E2EE Relay upload).
+#[derive(Debug, Clone)]
+pub enum PreparedShareModal {
+    /// Short text (`<= 450B`): rendered directly as an offline QR PNG without touching the network.
+    LocalQr {
+        qr_png_bytes: Vec<u8>,
+        text: String,
+    },
+    /// Unexpired in-memory cache hit from a previous E2EE upload.
+    CloudReady {
+        qr_png_bytes: Vec<u8>,
+        download_url: String,
+        ttl_seconds: u64,
+        filename: Option<String>,
+    },
+    /// Content exceeds offline QR budget or is media/file; requires explicit user privacy confirmation
+    /// before AES-256-GCM encryption + HTTPS relay upload.
+    NeedsPrivacyConfirm {
+        item_id: String,
+        content_type: String,
+        filename: Option<String>,
+        payload_bytes: usize,
+        relay_base_url: String,
+    },
+}
+
 struct PresenterState {
     revision: u64,
     language: String,
+    auto_paste_enabled: bool,
     surface_mode: SurfaceMode,
     density: WindowDensity,
     is_panel_visible: bool,
@@ -38,6 +69,7 @@ struct PresenterState {
     collection_filter: StreamFilterState,
     raw_items: Vec<ClipboardItem>,
     available_tags: Vec<String>,
+    tag_facets: Vec<TagFacet>,
     focused_index: Option<usize>,
     selected_ids: Vec<String>,
     queue_mode: PasteQueueMode,
@@ -53,6 +85,7 @@ impl Default for PresenterState {
         Self {
             revision: 0,
             language: qollect_core::locale::get_system_language(),
+            auto_paste_enabled: true,
             surface_mode: SurfaceMode::History,
             density: WindowDensity::Normal,
             is_panel_visible: false,
@@ -60,6 +93,7 @@ impl Default for PresenterState {
             collection_filter: StreamFilterState::default(),
             raw_items: Vec::new(),
             available_tags: Vec::new(),
+            tag_facets: Vec::new(),
             focused_index: None,
             selected_ids: Vec::new(),
             queue_mode: PasteQueueMode::Off,
@@ -222,6 +256,127 @@ impl QollectPresenter {
         &self.manager
     }
 
+    /// Hydrate the complete, untruncated original text content of an item directly from SQLite.
+    /// Prevents `EditContent` from ever overwriting full text with a truncated preview/snippet.
+    pub async fn load_full_item_content(&self, item_id: &str) -> Result<String, String> {
+        let item = self
+            .manager
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| format!("读取原文失败: {e}"))?
+            .ok_or_else(|| "找不到该条目，可能已被删除".to_string())?;
+        Ok(item.content.unwrap_or_default())
+    }
+
+    async fn extract_share_payload(
+        &self,
+        item_id: &str,
+    ) -> Result<(ClipboardItem, Vec<u8>, String, Option<String>, bool), String> {
+        let full = self
+            .manager
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "条目不存在或已被删除".to_string())?;
+        let image_dir = self.manager.image_dir().to_path_buf();
+        let (img_bytes, img_ext) = if full.type_ == "image" {
+            let (orig, thumb) = extract_image_paths(full.image_paths.as_deref(), &image_dir);
+            if let Some(p) = orig.or(thumb) {
+                let ext = Path::new(&p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png")
+                    .to_string();
+                (std::fs::read(&p).ok(), Some(ext))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let prepared = prepare_share_data(
+            &full.type_,
+            full.content.as_deref(),
+            img_bytes,
+            img_ext.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        match prepared.method {
+            ShareMethod::LocalQr => {
+                let text = prepared.text.unwrap_or_default();
+                let raw = text.as_bytes().to_vec();
+                Ok((full, raw, "text".to_string(), None, true))
+            }
+            ShareMethod::NeedUpload | ShareMethod::CloudUpload => {
+                let b64 = prepared
+                    .data_base64
+                    .ok_or_else(|| "分享数据准备失败：缺少载荷".to_string())?;
+                use base64::Engine as _;
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("解码分享数据失败: {e}"))?;
+                let relay_type = match full.type_.as_str() {
+                    "image" => "image",
+                    "file" => "file",
+                    _ => "text",
+                }
+                .to_string();
+                Ok((full, raw, relay_type, prepared.filename, false))
+            }
+        }
+    }
+
+    /// Prepare share modal state: instant offline QR (`<= 450B`), RAM cache hit, or privacy confirm.
+    pub async fn prepare_share_modal(&self, item_id: &str) -> Result<PreparedShareModal, String> {
+        let (full, raw, relay_type, filename, is_local_qr) =
+            self.extract_share_payload(item_id).await?;
+        if is_local_qr {
+            let text = String::from_utf8_lossy(&raw).to_string();
+            let qr_png_bytes = generate_qr_png_bytes(&text).map_err(|e| e.to_string())?;
+            return Ok(PreparedShareModal::LocalQr { qr_png_bytes, text });
+        }
+
+        let share_cfg = self.manager.load_share_config().await.unwrap_or_default();
+        let relay_base_url = validate_share_relay_url(share_cfg.relay_url.as_deref())
+            .map_err(|e| e.to_string())?;
+        let cache_key = format!("{}|{}|{}", relay_base_url, full.id, full.content_hash);
+        if let Some(hit) = lookup_cached_share(&cache_key) {
+            return Ok(PreparedShareModal::CloudReady {
+                qr_png_bytes: hit.qr_png_bytes,
+                download_url: hit.download_url,
+                ttl_seconds: hit.ttl_seconds,
+                filename,
+            });
+        }
+
+        Ok(PreparedShareModal::NeedsPrivacyConfirm {
+            item_id: full.id,
+            content_type: relay_type,
+            filename,
+            payload_bytes: raw.len(),
+            relay_base_url,
+        })
+    }
+
+    /// Execute AES-256-GCM local encryption + HTTPS E2EE relay upload after user privacy consent.
+    pub async fn execute_cloud_share_upload(
+        &self,
+        item_id: &str,
+    ) -> Result<UploadedShareResult, String> {
+        let (full, raw, relay_type, filename, _) = self.extract_share_payload(item_id).await?;
+        let share_cfg = self.manager.load_share_config().await.unwrap_or_default();
+        let item_cache_key = format!("{}|{}", full.id, full.content_hash);
+        upload_encrypted_share(
+            share_cfg.relay_url.as_deref(),
+            Some(&item_cache_key),
+            &raw,
+            &relay_type,
+            filename,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     /// Dispatch a user or system intent, mutate presenter/core state atomically, broadcast a new
     /// `Arc<ViewSnapshot>` if state changed, and return declarative `ShellEffect`s for the thin UI shell.
     pub async fn dispatch(&self, action: PresenterAction) -> Result<Vec<ShellEffect>, String> {
@@ -235,6 +390,7 @@ impl QollectPresenter {
                     if !cfg.language.trim().is_empty() {
                         state.language = cfg.language;
                     }
+                    state.auto_paste_enabled = cfg.auto_paste_on_double_click;
                     if cfg.startup_favorites_view_enabled {
                         state.surface_mode = SurfaceMode::Collection;
                     }
@@ -244,6 +400,12 @@ impl QollectPresenter {
             }
 
             PresenterAction::RefreshFromCore => {
+                if let Ok(Some(cfg)) = self.manager.config_repo().load_general_config().await {
+                    if !cfg.language.trim().is_empty() {
+                        state.language = cfg.language;
+                    }
+                    state.auto_paste_enabled = cfg.auto_paste_on_double_click;
+                }
                 self.reload_stream_into_state(&mut state, true).await?;
                 self.publish_snapshot(&mut state).await;
             }
@@ -387,16 +549,78 @@ impl QollectPresenter {
             }
 
             PresenterAction::ToggleTagFilter(tag) => {
-                let normalized = tag.trim().to_string();
-                if normalized.is_empty() {
+                let raw = tag.trim();
+                let stripped = raw
+                    .strip_prefix("AI:")
+                    .or_else(|| raw.strip_prefix("ai:"))
+                    .unwrap_or(raw)
+                    .trim();
+                if stripped.is_empty() {
                     return Ok(effects);
                 }
+                let normalized = stripped.to_string();
                 {
                     let filter = state.active_filter_mut();
-                    if let Some(pos) = filter.selected_tags.iter().position(|t| t == &normalized) {
+                    if let Some(pos) = filter
+                        .selected_tags
+                        .iter()
+                        .position(|t| t.eq_ignore_ascii_case(&normalized))
+                    {
                         filter.selected_tags.remove(pos);
                     } else {
                         filter.selected_tags.push(normalized);
+                    }
+                    filter.page_limit = DEFAULT_PAGE_SIZE;
+                }
+                self.reload_stream_into_state(&mut state, false).await?;
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::ToggleTagMatchMode => {
+                {
+                    let filter = state.active_filter_mut();
+                    filter.tag_match_all = !filter.tag_match_all;
+                    filter.page_limit = DEFAULT_PAGE_SIZE;
+                }
+                self.reload_stream_into_state(&mut state, false).await?;
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::ClearTagFilters => {
+                {
+                    let filter = state.active_filter_mut();
+                    if filter.selected_tags.is_empty() {
+                        return Ok(effects);
+                    }
+                    filter.selected_tags.clear();
+                    filter.page_limit = DEFAULT_PAGE_SIZE;
+                }
+                self.reload_stream_into_state(&mut state, false).await?;
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::ApplyInlineTagSuggestion { tag } => {
+                let clean = tag.trim().to_string();
+                if clean.is_empty() {
+                    return Ok(effects);
+                }
+                state.search_seq = state.search_seq.wrapping_add(1);
+                {
+                    let filter = state.active_filter_mut();
+                    let parts: Vec<&str> = filter.input_query.split_whitespace().collect();
+                    let next_query = if parts.last().is_some_and(|p| p.starts_with('#')) {
+                        parts[..parts.len() - 1].join(" ")
+                    } else {
+                        filter.input_query.trim().to_string()
+                    };
+                    filter.input_query = next_query.clone();
+                    filter.committed_query = next_query;
+                    if !filter
+                        .selected_tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&clean))
+                    {
+                        filter.selected_tags.push(clean);
                     }
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
@@ -454,6 +678,41 @@ impl QollectPresenter {
                 }
             }
 
+            PresenterAction::SelectRangeTo { item_id } => {
+                if let Some(target_idx) = state.raw_items.iter().position(|it| it.id == item_id) {
+                    let anchor_idx = state
+                        .selected_ids
+                        .last()
+                        .and_then(|last_id| state.raw_items.iter().position(|it| &it.id == last_id))
+                        .or(state.focused_index)
+                        .unwrap_or(target_idx);
+                    let (start, end) = if anchor_idx <= target_idx {
+                        (anchor_idx, target_idx)
+                    } else {
+                        (target_idx, anchor_idx)
+                    };
+                    for idx in start..=end {
+                        let id = state.raw_items[idx].id.clone();
+                        if !state.selected_ids.contains(&id) {
+                            state.selected_ids.push(id);
+                        }
+                    }
+                    state.focused_index = Some(target_idx);
+                    self.publish_snapshot(&mut state).await;
+                }
+            }
+
+            PresenterAction::RecognizeItemOcr { item_id } => {
+                let text = self.manager.recognize_image_and_update(&item_id).await?;
+                let chars = text.chars().count();
+                state.cached_full_focused = None;
+                self.reload_stream_into_state(&mut state, true).await?;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: format!("已识别 {chars} 字并写入搜索索引"),
+                });
+                self.publish_snapshot(&mut state).await;
+            }
+
             PresenterAction::ClearSelection => {
                 if !state.selected_ids.is_empty() {
                     state.selected_ids.clear();
@@ -509,7 +768,9 @@ impl QollectPresenter {
                         state.is_panel_visible = false;
                         effects.push(ShellEffect::HideWindow);
                     }
-                    effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    if state.auto_paste_enabled {
+                        effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    }
                     self.publish_snapshot(&mut state).await;
                 } else if let Some(target_idx) = state
                     .focused_index
@@ -522,9 +783,47 @@ impl QollectPresenter {
                         .await?;
                     state.is_panel_visible = false;
                     effects.push(ShellEffect::HideWindow);
-                    effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    if state.auto_paste_enabled {
+                        effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    }
                     self.publish_snapshot(&mut state).await;
                 }
+            }
+
+            PresenterAction::QuickPasteById {
+                item_id,
+                plain_text_only,
+            } => {
+                if let Some(idx) = state.raw_items.iter().position(|it| it.id == item_id) {
+                    state.focused_index = Some(idx);
+                }
+                let item = self.resolve_full_item_by_id(&state, &item_id).await?;
+                self.write_item_to_clipboard(&item, plain_text_only, false)
+                    .await?;
+                state.is_panel_visible = false;
+                effects.push(ShellEffect::HideWindow);
+                if state.auto_paste_enabled {
+                    effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                }
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::OpenQuickNoteById { item_id } => {
+                if let Some(idx) = state.raw_items.iter().position(|it| it.id == item_id) {
+                    state.focused_index = Some(idx);
+                }
+                effects.push(ShellEffect::OpenQuickNoteOverlay { item_id });
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::OpenQuickTagById { item_id } => {
+                if let Some(idx) = state.raw_items.iter().position(|it| it.id == item_id) {
+                    state.focused_index = Some(idx);
+                }
+                effects.push(ShellEffect::OpenQuickTagOverlay {
+                    item_ids: vec![item_id],
+                });
+                self.publish_snapshot(&mut state).await;
             }
 
             PresenterAction::ConfirmMergeSelectedPaste { separator } => {
@@ -589,6 +888,47 @@ impl QollectPresenter {
                     }
                 };
                 self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::PreviewAndCopyTransform { rule_id } => {
+                let Some(focused_id) = resolve_action_target_id(&state, None) else {
+                    return Ok(effects);
+                };
+                let already_active = state
+                    .active_preview_transform
+                    .as_ref()
+                    .is_some_and(|(id, rule)| id == &focused_id && *rule == rule_id);
+                if already_active {
+                    state.active_preview_transform = None;
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "已还原原文".to_string(),
+                    });
+                    self.publish_snapshot(&mut state).await;
+                } else {
+                    let full = self.resolve_full_item_by_id(&state, &focused_id).await?;
+                    let source_text = if full.type_ == "image" {
+                        full.ocr_text.as_deref().unwrap_or_default()
+                    } else {
+                        full.content.as_deref().unwrap_or_default()
+                    };
+                    let ctx = TransformContext::new(
+                        &state.language,
+                        full.code_language.as_deref(),
+                        (self.now_fn)(),
+                    );
+                    if let Some(transformed) = apply_transform(rule_id, source_text, &ctx) {
+                        self.manager
+                            .copy_plain_text(&transformed)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        state.active_preview_transform = Some((focused_id, rule_id));
+                        let label = rule_id.label(&state.language);
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: format!("已转换并复制：{label}"),
+                        });
+                        self.publish_snapshot(&mut state).await;
+                    }
+                }
             }
 
             PresenterAction::ApplyTransformAndPaste {
@@ -1097,16 +1437,13 @@ impl QollectPresenter {
         let filter = state.active_filter().clone();
         let limit = filter.page_limit.clamp(1, MAX_PAGE_LIMIT);
 
+        let text_query = filter.effective_text_query();
         let mut fetched = match surface {
             SurfaceMode::History => {
                 if filter.has_committed_user_filters() {
                     let core_filters = filter.to_core_search_filters(SurfaceMode::History);
                     self.manager
-                        .search_items_with_filters_ui(
-                            filter.committed_query.trim(),
-                            core_filters,
-                            limit + 1,
-                        )
+                        .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
                         .await
                         .map_err(|e| e.to_string())?
                 } else {
@@ -1120,11 +1457,7 @@ impl QollectPresenter {
                 if filter.has_committed_user_filters() {
                     let core_filters = filter.to_core_search_filters(SurfaceMode::Collection);
                     self.manager
-                        .search_items_with_filters_ui(
-                            filter.committed_query.trim(),
-                            core_filters,
-                            limit + 1,
-                        )
+                        .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
                         .await
                         .map_err(|e| e.to_string())?
                 } else {
@@ -1141,16 +1474,16 @@ impl QollectPresenter {
             fetched.truncate(limit);
         }
 
-        let available_tags = self
+        let tag_facets = self
             .manager
-            .get_user_tags(
-                None,
-                80,
+            .get_tag_facets(
+                120,
                 surface == SurfaceMode::Collection,
                 filter.workbench_pinned_only,
             )
             .await
             .unwrap_or_default();
+        let available_tags: Vec<String> = tag_facets.iter().map(|f| f.tag.clone()).collect();
 
         // Prune selected IDs that are no longer visible in the active stream.
         state
@@ -1170,6 +1503,7 @@ impl QollectPresenter {
 
         state.raw_items = fetched;
         state.available_tags = available_tags;
+        state.tag_facets = tag_facets;
         state.has_more = has_more;
         Ok(())
     }
@@ -1312,6 +1646,7 @@ impl QollectPresenter {
             is_panel_visible: state.is_panel_visible,
             active_filter: state.active_filter().clone(),
             available_tags: state.available_tags.clone(),
+            tag_facets: state.tag_facets.clone(),
             cards,
             focused_index: state.focused_index,
             selected_ids: state.selected_ids.clone(),

@@ -151,17 +151,26 @@ pub fn push_common_search_filters(
         let mut pushed_group = false;
 
         if !tag_filters.is_empty() {
+            let joiner = if filters.tag_match_all == Some(true) {
+                " AND "
+            } else {
+                " OR "
+            };
             qb.push("(");
             for (idx, tag) in tag_filters.into_iter().enumerate() {
                 if idx > 0 {
-                    qb.push(" OR ");
+                    qb.push(joiner);
                 }
+                let bare = tag.strip_prefix("ai:").map(str::trim).unwrap_or(tag.as_str());
+                let ai_variant = format!("ai:{bare}");
                 qb.push("(json_valid(");
                 qb.push(cols.tags_col);
                 qb.push(") AND EXISTS (SELECT 1 FROM json_each(");
                 qb.push(cols.tags_col);
-                qb.push(") WHERE LOWER(CAST(value AS TEXT)) = ");
-                qb.push_bind(tag);
+                qb.push(") WHERE LOWER(TRIM(CAST(value AS TEXT))) = ");
+                qb.push_bind(bare.to_string());
+                qb.push(" OR LOWER(TRIM(CAST(value AS TEXT))) = ");
+                qb.push_bind(ai_variant);
                 qb.push("))");
             }
             qb.push(")");
@@ -251,6 +260,7 @@ mod tests {
         let filters = SearchFilters {
             type_filter: Some("text".to_string()),
             tag_filter: Some(vec!["O'Brien 100%".to_string(), "工作_标签".to_string()]),
+            tag_match_all: Some(true),
             source_filter: Some(vec!["Chrome".to_string()]),
             type_tag_filter: Some(vec!["link".to_string()]),
             date_range: Some(DateRange {

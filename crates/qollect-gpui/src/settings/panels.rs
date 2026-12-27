@@ -31,8 +31,8 @@ impl SettingsWindowView {
                     .child(choice_row(
                         "界面语言",
                         "切换界面显示语言（保存后立即生效）",
-                        &[("zh-CN", "简体中文"), ("en", "English")],
-                        &self.general.language,
+                        &[("zh-CN", "简体中文"), ("en-US", "English")],
+                        if self.general.language.starts_with("en") { "en-US" } else { "zh-CN" },
                         p,
                         cx,
                         |this, val, window, cx| {
@@ -50,7 +50,8 @@ impl SettingsWindowView {
                         cx,
                         |this, val, window, cx| {
                             this.general.theme_mode = val.to_string();
-                            this.save_general_now("主题外观偏好已保存", window, cx);
+                            crate::theme::apply_theme_mode(val, Some(window), cx);
+                            this.save_general_now("主题外观已即时切换", window, cx);
                         },
                     ))
                     .child(hairline(p))
@@ -243,9 +244,11 @@ impl SettingsWindowView {
                     ))
                     .child(hairline(p))
                     .child(
-                        h_flex().w_full().items_end().gap(px(8.))
-                            .child(div().flex_1().child(labeled_input("全局唤出热键（如 alt+x / ctrl+shift+v）", &self.shortcut_input, "st-hk-input", p)))
-                            .child(action_pill("st-hk-apply", "应用并热重载", true, p, cx, |t, w, cx| t.apply_hotkey(w, cx))),
+                        h_flex().w_full().items_end().gap(px(6.))
+                            .child(div().flex_1().child(labeled_input("全局唤出热键（可点击录制或直接输入）", &self.shortcut_input, "st-hk-input", p)))
+                            .child(action_pill("st-hk-rec", if self.recording_shortcut { "等待按键..." } else { "按键录制" }, self.recording_shortcut, p, cx, |t, w, cx| t.toggle_shortcut_recording(w, cx)))
+                            .child(action_pill("st-hk-reset", "恢复默认", false, p, cx, |t, w, cx| t.reset_default_hotkey(w, cx)))
+                            .child(action_pill("st-hk-apply", "应用", true, p, cx, |t, w, cx| t.apply_hotkey(w, cx))),
                     ),
             ))
             .child(card_shell(
@@ -277,10 +280,12 @@ impl SettingsWindowView {
             AIProvider::Custom { .. } => "自定义 OpenAI 兼容",
         };
 
+        let is_custom_ai = matches!(self.ai.current_provider, AIProvider::Custom { .. });
+
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("集成与识别", "所有凭据均复用 qollect-core 加密存储（•••••••• 表示保留已存密钥）", p))
+            .child(section_heading("集成与识别", "所有密钥均加密保存，输入栏留空即保持已存密钥不变，点击眼睛可切换显隐", p))
             // 1. Email SMTP
             .child(card_shell(
                 p,
@@ -293,7 +298,7 @@ impl SettingsWindowView {
                         .child(div().flex_1().child(labeled_input("发件人邮箱", &self.email_from, "st-em-from", p)))
                         .child(div().flex_1().child(labeled_input("登录账号", &self.email_user, "st-em-user", p))))
                     .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input("授权码 / 密码", &self.email_pass, "st-em-pass", p)))
+                        .child(div().flex_1().child(labeled_secret_input("授权码 / 密码", &self.email_pass, "st-em-pass", p)))
                         .child(div().flex_1().child(labeled_input("默认收件人", &self.email_recips, "st-em-recips", p))))
                     .child(h_flex().w_full().justify_between().items_center().pt(px(2.))
                         .child(action_pill("st-em-enc", if self.email.encryption == "starttls" { "加密: STARTTLS" } else if self.email.encryption == "none" { "加密: NONE" } else { "加密: TLS" }, false, p, cx, |t, _, cx| {
@@ -310,12 +315,17 @@ impl SettingsWindowView {
                 v_flex().w_full().gap(px(8.))
                     .child(toggle_row("st-ai-en", "AI 智能打标与命名", "自动为剪贴板内容生成 #AI: 语义标签与标题", self.ai.enabled, p, cx, |t, _, cx| { t.ai.enabled = !t.ai.enabled; cx.notify(); }))
                     .child(h_flex().w_full().justify_between().items_center()
-                        .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(format!("当前供应商: {ai_provider_label}")))
+                        .child(div().text_size(px(12.)).text_color(p.text_secondary).child(format!("当前供应商: {ai_provider_label}")))
                         .child(action_pill("st-ai-prov", "切换供应商", false, p, cx, |t, w, cx| t.cycle_ai_provider(w, cx))))
+                    .when(is_custom_ai, |col| {
+                        col.child(labeled_input("自定义 Base URL (OpenAI 兼容)", &self.ai_custom_url, "st-ai-url", p))
+                    })
                     .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input("API Key", &self.ai_key, "st-ai-key", p)))
+                        .child(div().flex_1().child(labeled_secret_input("API Key", &self.ai_key, "st-ai-key", p)))
                         .child(div().flex_1().child(labeled_input("模型名称", &self.ai_model, "st-ai-model", p))))
-                    .child(h_flex().w_full().justify_end().child(action_pill("st-ai-save", "保存 AI 配置", true, p, cx, |t, w, cx| t.save_ai(w, cx)))),
+                    .child(h_flex().w_full().justify_end().gap(px(6.))
+                        .child(action_pill("st-ai-test", "测试连接", false, p, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
+                        .child(action_pill("st-ai-save", "保存 AI 配置", true, p, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
             ))
             // 3. OCR Config
             .child(card_shell(
@@ -324,12 +334,14 @@ impl SettingsWindowView {
                     .child(toggle_row("st-ocr-en", "文字识别（OCR）", "为截图与图片自动提取可搜索文本", self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
                     .child(toggle_row("st-ocr-auto", "新图片自动 OCR", "截屏或复制图片进入历史时自动触发识别", self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
                     .child(h_flex().w_full().justify_between().items_center()
-                        .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(format!("当前引擎: {}", self.ocr.current_provider.name())))
+                        .child(div().text_size(px(12.)).text_color(p.text_secondary).child(format!("当前引擎: {}", self.ocr.current_provider.name())))
                         .child(action_pill("st-ocr-prov", "切换 OCR 引擎", false, p, cx, |t, w, cx| t.cycle_ocr_provider(w, cx))))
                     .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input("API Key (云端引擎)", &self.ocr_key, "st-ocr-key", p)))
+                        .child(div().flex_1().child(labeled_secret_input("API Key (云端引擎)", &self.ocr_key, "st-ocr-key", p)))
                         .child(div().flex_1().child(labeled_input("模型名 (可选)", &self.ocr_model, "st-ocr-model", p))))
-                    .child(h_flex().w_full().justify_end().child(action_pill("st-ocr-save", "保存 OCR 配置", true, p, cx, |t, w, cx| t.save_ocr(w, cx)))),
+                    .child(h_flex().w_full().justify_end().gap(px(6.))
+                        .child(action_pill("st-ocr-test", "测试引擎", false, p, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
+                        .child(action_pill("st-ocr-save", "保存 OCR 配置", true, p, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
             ))
             // 4. Collector Config
             .child(card_shell(
@@ -337,17 +349,22 @@ impl SettingsWindowView {
                 v_flex().w_full().gap(px(8.))
                     .child(toggle_row("st-col-en", "自托管分析收集（Collector）", "将剪贴板与聊天上下文同步上报至你的自托管分析服务", self.collector.enabled, p, cx, |t, _, cx| { t.collector.enabled = !t.collector.enabled; cx.notify(); }))
                     .child(labeled_input("上报端点 URL", &self.collector_endpoint, "st-col-url", p))
-                    .child(labeled_input("认证 Token", &self.collector_token, "st-col-tok", p))
-                    .child(h_flex().w_full().justify_end().child(action_pill("st-col-save", "保存 Collector 配置", true, p, cx, |t, w, cx| t.save_collector(w, cx)))),
+                    .child(labeled_secret_input("认证 Token", &self.collector_token, "st-col-tok", p))
+                    .child(h_flex().w_full().justify_end().gap(px(6.))
+                        .child(action_pill("st-col-test", "测试连接", false, p, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
+                        .child(action_pill("st-col-sync", "立即同步", false, p, cx, |t, w, cx| t.sync_collector_now(w, cx)))
+                        .child(action_pill("st-col-save", "保存配置", true, p, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
             ))
             // 5. Share Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
-                    .child(div().text_size(px(12.5)).font_semibold().text_color(p.text_primary).child("分享中继（Share Relay）"))
-                    .child(labeled_input("中继服务 URL (留空仅用本地二维码)", &self.share_relay_url, "st-sh-url", p))
+                    .child(div().text_size(px(13.)).font_semibold().text_color(p.text_primary).child("分享中继（Share Relay）"))
+                    .child(labeled_input("中继服务 URL (留空使用默认 https://qollect-share.zongqir.com)", &self.share_relay_url, "st-sh-url", p))
                     .child(toggle_row("st-sh-nonascii", "强制上传非 ASCII 长文本", "避免中文二维码过密难以扫码", self.share.force_upload_non_ascii_text, p, cx, |t, _, cx| { t.share.force_upload_non_ascii_text = !t.share.force_upload_non_ascii_text; cx.notify(); }))
-                    .child(h_flex().w_full().justify_end().child(action_pill("st-sh-save", "保存分享配置", true, p, cx, |t, w, cx| t.save_share(w, cx)))),
+                    .child(h_flex().w_full().justify_end().gap(px(6.))
+                        .child(action_pill("st-sh-test", "测试 /healthz", false, p, cx, |t, w, cx| t.save_or_test_share(true, w, cx)))
+                        .child(action_pill("st-sh-save", "保存分享配置", true, p, cx, |t, w, cx| t.save_or_test_share(false, w, cx)))),
             ))
             .into_any_element()
     }
@@ -427,10 +444,19 @@ fn stat_tile(label: &'static str, value: String, p: &MacHudPalette) -> impl Into
 
 fn labeled_input(label: &'static str, state: &Entity<InputState>, id: &'static str, p: &MacHudPalette) -> impl IntoElement {
     v_flex().w_full().gap(px(4.))
-        .child(div().text_size(px(11.)).text_color(p.text_secondary).child(label))
+        .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(label))
         .child(
             div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.)).bg(p.input_bg).border_1().border_color(p.input_border).flex().items_center()
                 .child(Input::new(state).id(id).appearance(false).bordered(false).w_full()),
+        )
+}
+
+fn labeled_secret_input(label: &'static str, state: &Entity<InputState>, id: &'static str, p: &MacHudPalette) -> impl IntoElement {
+    v_flex().w_full().gap(px(4.))
+        .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(label))
+        .child(
+            div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.)).bg(p.input_bg).border_1().border_color(p.input_border).flex().items_center()
+                .child(Input::new(state).id(id).mask_toggle().appearance(false).bordered(false).w_full()),
         )
 }
 
@@ -484,11 +510,13 @@ where
             h_flex().gap(px(4.)).flex_shrink_0().children(options.iter().enumerate().map(|(ix, &(val, label))| {
                 let active = current == val;
                 let cb = on_pick.clone();
+                let hover_bg = if active { p.accent_soft_bg } else { p.hover_pill_bg };
                 div()
                     .id(gpui_kit::SharedString::from(format!("st-choice-{title}-{ix}"))).px(px(9.)).py(px(4.)).rounded(px(6.)).cursor_pointer()
                     .text_size(px(11.5))
                     .bg(if active { p.accent_soft_bg } else { p.chip_bg })
                     .text_color(if active { p.accent } else { p.text_secondary })
+                    .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(move |this, _, window, cx| cb(this, val, window, cx)))
                     .child(label)
             })),
@@ -506,11 +534,13 @@ fn action_pill<F>(
 where
     F: Fn(&mut SettingsWindowView, &mut Window, &mut Context<SettingsWindowView>) + 'static,
 {
+    let hover_bg = if primary { p.accent } else { p.hover_pill_bg };
     div()
         .id(id).h(px(28.)).px(px(12.)).rounded(px(99.)).cursor_pointer()
         .bg(if primary { p.accent } else { p.chip_bg })
         .text_color(if primary { p.text_on_accent } else { p.text_primary })
         .text_size(px(11.5)).font_semibold().flex().items_center().justify_center().flex_shrink_0()
+        .hover(move |s| s.bg(hover_bg))
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         .child(label)
 }

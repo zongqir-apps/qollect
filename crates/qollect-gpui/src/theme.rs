@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use gpui_kit::component::{Icon, Theme};
-use gpui_kit::{App, BoxShadow, Hsla, SharedString, Styled as _, px, rgba};
+use gpui_kit::component::{Icon, Theme, ThemeMode};
+use gpui_kit::{App, BoxShadow, Hsla, SharedString, Styled as _, Window, px, rgba};
 
 pub const MIN_GLASS_OPACITY: f32 = 0.72;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
@@ -94,6 +94,17 @@ fn resolve_puhuiti_family(cx: &App) -> Option<SharedString> {
         .into_iter()
         .find(|n| n.contains("PuHuiTi") || n.contains("普惠体"))
         .map(SharedString::from)
+}
+
+/// Apply user-selected `theme_mode` (`"light"` | `"dark"` | `"system"`) live across all GPUI windows.
+pub fn apply_theme_mode(mode: &str, window: Option<&mut Window>, cx: &mut App) {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "light" => Theme::change(ThemeMode::Light, window, cx),
+        "dark" => Theme::change(ThemeMode::Dark, window, cx),
+        _ => Theme::sync_system_appearance(window, cx),
+    }
+    apply_macos_theme_overrides(cx);
+    cx.refresh_windows();
 }
 
 /// Calibrate `gpui-component` global Theme tokens to match Qollect's bright minimalist aesthetic.
@@ -191,7 +202,7 @@ impl MacHudPalette {
                 favorite_gold: rgba_alpha(0xFF9F0A, 1.0),
                 favorite_soft_bg: rgba_alpha(0xFF9F0A, 0.16),
                 favorite_row_bg: rgba_alpha(0xFF9F0A, 0.10),
-                favorite_row_border: rgba_alpha(0xFF9F0A, 0.28),
+                favorite_row_border: rgba_alpha(0xFF9F0A, 0.16),
                 danger_hover_bg: rgba_alpha(0xFF453A, 0.18),
                 danger_fg: rgba_alpha(0xFF453A, 1.0),
                 text_primary: rgba_alpha(0xF5F5F7, 1.0),
@@ -223,7 +234,7 @@ impl MacHudPalette {
                 favorite_gold: rgba_alpha(0xD97706, 1.0),
                 favorite_soft_bg: rgba_alpha(0xFF9500, 0.12),
                 favorite_row_bg: rgba_alpha(0xFF9500, 0.065),
-                favorite_row_border: rgba_alpha(0xF59E0B, 0.30),
+                favorite_row_border: rgba_alpha(0xF59E0B, 0.14),
                 danger_hover_bg: rgba_alpha(0xFF3B30, 0.10),
                 danger_fg: rgba_alpha(0xDC2626, 1.0),
                 text_primary: rgba_alpha(0x222226, 1.0),

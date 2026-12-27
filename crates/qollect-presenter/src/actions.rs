@@ -43,18 +43,28 @@ pub enum PresenterAction {
     SetTypeFilter(ContentTypeFilter),
     /// Toggle a tag filter on the active stream (`History` and `Collection` keep separate tag filters).
     ToggleTagFilter(String),
+    /// Toggle tag filter matching mode between AND (intersection) and OR (union).
+    ToggleTagMatchMode,
+    /// Clear only selected tag filters without resetting search text or type filter.
+    ClearTagFilters,
+    /// Consume a trailing `#prefix` in search input and promote `tag` into `selected_tags`.
+    ApplyInlineTagSuggestion { tag: String },
     /// Toggle `is_pinned` (`Workbench` pin filter) on the active stream.
     ToggleWorkbenchPinnedFilter,
     /// Reset active stream's search query and structured filters.
     ClearActiveFilters,
     /// Expand pagination window (`DEFAULT_PAGE_SIZE` increment up to `MAX_PAGE_LIMIT`).
     LoadMore,
-    /// Toggle multi-select membership for an item ID (`Alt+Click` / checkbox).
+    /// Toggle multi-select membership for an item ID (`Ctrl+Click` / `Alt+Click` / checkbox).
     ToggleSelectItem(String),
+    /// Select a contiguous range of items from the current focus/anchor to `item_id` (`Shift+Click`).
+    SelectRangeTo { item_id: String },
     /// Select all currently loaded cards (`Ctrl+A`).
     SelectAllVisible,
     /// Clear multi-select / queue (`Esc` stage 1).
     ClearSelection,
+    /// Manually trigger OCR recognition on an image item and refresh its preview.
+    RecognizeItemOcr { item_id: String },
     /// Two-stage Escape key handler:
     /// 1) If multi-select is non-empty -> clear selection;
     /// 2) Else if search/filter is active -> clear active filters;
@@ -75,6 +85,8 @@ pub enum PresenterAction {
     PasteQuickEntity { value: String },
     /// Toggle transformed preview display for the focused item (`None` resets to raw text).
     TogglePreviewTransform { rule_id: Option<TransformRuleId> },
+    /// Preview a smart transform in-place and copy the converted result to clipboard without hiding HUD.
+    PreviewAndCopyTransform { rule_id: TransformRuleId },
     /// Apply a smart text transform against the full item body, copy to clipboard, and optionally auto-paste.
     ApplyTransformAndPaste {
         item_id: Option<String>,
@@ -90,6 +102,16 @@ pub enum PresenterAction {
         item_id: String,
         plain_text_only: bool,
     },
+    /// Atomically copy a specific item by ID, hide HUD, and trigger auto-paste if enabled.
+    /// Eliminates async races from dispatching `FocusIndex` + `ConfirmPaste` separately.
+    QuickPasteById {
+        item_id: String,
+        plain_text_only: bool,
+    },
+    /// Atomically open the Quick Note overlay for a specific item ID.
+    OpenQuickNoteById { item_id: String },
+    /// Atomically open the Quick Tag overlay for a specific item ID.
+    OpenQuickTagById { item_id: String },
     /// Delete a specific item by ID (context menu delete).
     DeleteItem { item_id: String },
     /// Delete focused item (or all `selected_ids` when multi-select is active).

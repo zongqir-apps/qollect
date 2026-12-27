@@ -1770,6 +1770,17 @@ impl ClipboardManager {
             .await
     }
 
+    pub async fn get_tag_facets(
+        &self,
+        limit: i32,
+        only_favorite: bool,
+        only_pinned: bool,
+    ) -> Result<Vec<crate::core::models::TagFacet>, sqlx::Error> {
+        self.repository
+            .get_tag_facets(limit, only_favorite, only_pinned)
+            .await
+    }
+
     pub async fn copy_to_clipboard_ext(
         &self,
         item: &ClipboardItem,
@@ -2159,6 +2170,197 @@ impl ClipboardManager {
             .map_err(|e| e.to_string())?;
         self.repository.shrink_memory().await;
         Ok(())
+    }
+
+    /// Manually run OCR against an image clipboard item, persist `ocr_text`, and notify subscribers.
+    pub async fn recognize_image_and_update(&self, item_id: &str) -> Result<String, String> {
+        let item = self
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| format!("读取图片记录失败: {e}"))?
+            .ok_or_else(|| "找不到该图片记录".to_string())?;
+        if item.type_ != "image" {
+            return Err("仅图片条目支持文字识别".to_string());
+        }
+        let img_json = item
+            .image_paths
+            .as_deref()
+            .ok_or_else(|| "图片路径信息缺失".to_string())?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(img_json).map_err(|_| "无法解析图片路径".to_string())?;
+        let rel = parsed
+            .get("original")
+            .or_else(|| parsed.get("thumbnail"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "原图文件不存在".to_string())?;
+        let full_path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            self.image_dir.join(rel)
+        };
+        if !full_path.is_file() {
+            return Err("原图文件已被移动或清理".to_string());
+        }
+
+        let ocr_cfg = self.load_ocr_config().await.unwrap_or_default();
+        let service = crate::ocr::OcrService::new(ocr_cfg)
+            .map_err(|e| format!("OCR 引擎初始化失败（请先在设置中配置 OCR）: {e}"))?;
+        let res = service
+            .recognize(&full_path.to_string_lossy())
+            .await
+            .map_err(|e| format!("文字识别失败: {e}"))?;
+        let text = res.text.trim().to_string();
+        if text.is_empty() {
+            return Err("未在图片中识别出文字内容".to_string());
+        }
+        self.update_ocr_text(item_id, &text)
+            .await
+            .map_err(|e| format!("保存识别结果失败: {e}"))?;
+        self.app_handle.emit(CoreEvent::ClipboardChanged);
+        Ok(text)
+    }
+
+    /// Save a timestamped copy of a clipboard image into the user's Downloads directory and return its path.
+    pub fn save_image_copy_to_downloads(&self, image_path: &str) -> Result<PathBuf, String> {
+        let src = PathBuf::from(image_path);
+        if !src.is_file() {
+            return Err("原图文件不存在".to_string());
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("png");
+        let base_dir = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .map(|h| {
+                let dl = h.join("Downloads");
+                if dl.is_dir() { dl } else { h }
+            })
+            .unwrap_or_else(|| self.app_dir.clone());
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let dst = base_dir.join(format!("qollect-image-{stamp}.{ext}"));
+        std::fs::copy(&src, &dst).map_err(|e| format!("另存图片失败: {e}"))?;
+        Ok(dst)
+    }
+
+    /// Validate OCR configuration & provider readiness (without requiring a sample image).
+    pub fn test_ocr_config(config: &crate::ocr::OcrConfig) -> Result<String, String> {
+        let _svc = crate::ocr::OcrService::new(config.clone())
+            .map_err(|e| format!("OCR 配置校验失败: {e}"))?;
+        Ok(format!("OCR 引擎就绪 ({})", config.current_provider.name()))
+    }
+
+    /// Manually trigger AI semantic tag + title generation for an item and persist to SQLite.
+    pub async fn generate_ai_tags_for_item(&self, item_id: &str) -> Result<Vec<String>, String> {
+        let mut item = self
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| format!("读取条目失败: {e}"))?
+            .ok_or_else(|| "找不到该条目".to_string())?;
+        let source_text = if item.type_ == "image" {
+            item.ocr_text.clone().unwrap_or_default()
+        } else {
+            item.content.clone().unwrap_or_default()
+        };
+        if source_text.trim().is_empty() {
+            return Err("当前条目没有可供 AI 分析的文本内容".to_string());
+        }
+        let ai_cfg = self.load_ai_config().await.unwrap_or_default();
+        if !ai_cfg.enabled || ai_cfg.get_current_api_key().trim().is_empty() {
+            return Err("请先在设置 → 集成与识别中启用 AI 并填入 API Key".to_string());
+        }
+        let lang = self
+            .load_general_config()
+            .await
+            .map(|c| c.language)
+            .unwrap_or_else(|_| "zh-CN".to_string());
+        let service = AIService::new(ai_cfg);
+        let (tags, code_lang, title, queries) = service
+            .generate_tags(&source_text, &lang)
+            .await
+            .map_err(|e| format!("AI 打标失败: {e}"))?;
+
+        let mut existing: Vec<String> = item
+            .tags
+            .as_ref()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_default();
+        for t in &tags {
+            let formatted = format!("AI:{t}");
+            if !existing.iter().any(|e| e.eq_ignore_ascii_case(&formatted)) {
+                existing.push(formatted);
+            }
+        }
+        if !existing.is_empty() {
+            item.tags = serde_json::to_string(&existing).ok();
+        }
+        if item.code_language.is_none() {
+            item.code_language = code_lang;
+        }
+        if let Some(ai_title) = title.as_deref() {
+            if let Some(next_meta) = Self::merge_ai_naming_metadata(item.metadata.as_deref(), ai_title) {
+                item.metadata = Some(next_meta);
+            }
+        }
+        if title.is_some() || !queries.is_empty() {
+            if let Some(next_meta) = Self::merge_ai_retrieval_metadata(
+                item.metadata.as_deref(),
+                title.as_deref(),
+                &queries,
+            ) {
+                item.metadata = Some(next_meta);
+            }
+        }
+        self.repository
+            .update(&item)
+            .await
+            .map_err(|e| format!("写入 AI 标签失败: {e}"))?;
+        self.app_handle.emit(CoreEvent::ClipboardChanged);
+        Ok(tags)
+    }
+
+    /// Execute a signature Qollect AI Assistant preset (`extract`/`summarize`/`rewrite`/`translate`/`reply`)
+    /// or custom user instruction against clipboard content.
+    pub async fn run_ai_assistant_action(
+        &self,
+        content: &str,
+        preset: &str,
+        custom_prompt: Option<&str>,
+    ) -> Result<String, String> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err("当前条目没有可供 AI 处理的文本".to_string());
+        }
+        let ai_cfg = self.load_ai_config().await.unwrap_or_default();
+        if !ai_cfg.enabled || ai_cfg.get_current_api_key().trim().is_empty() {
+            return Err("请先在设置 → 集成与识别中启用 AI 并填入 API Key".to_string());
+        }
+        let service = AIService::new(ai_cfg);
+        if preset == "translate" {
+            let has_cjk = trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let target = if has_cjk { "en-US" } else { "zh-CN" };
+            return service
+                .translate_text(trimmed, "auto", target)
+                .await
+                .map_err(|e| format!("AI 翻译失败: {e}"));
+        }
+        let system_prompt = match preset {
+            "extract" => "You are a sharp analytical assistant. Extract the core mechanism, key tension/contradiction, and one executable takeaway. Output concise plain text in the same language as the input, without Markdown boilerplate or fluff.",
+            "summarize" => "Summarize the input into concise, decision-relevant bullet points in the same language. Remove repetition and preserve exact numbers/entities.",
+            "rewrite" => "Polish and improve the clarity, flow, and tone of the text while strictly preserving all named entities, numbers, facts, and intent. Return only the rewritten text.",
+            "reply" => "Draft a concise, natural, directly sendable reply to the input message in the same language. No placeholders, no preamble, no explanation.",
+            _ => "Follow the user's instruction accurately and concisely based on the provided clipboard content. Return only the resulting output without filler.",
+        };
+        let user_prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(instr) => format!("Instruction:\n{instr}\n\nClipboard content:\n{trimmed}"),
+            None => trimmed.to_string(),
+        };
+        service
+            .generate_structured_text(system_prompt, &user_prompt, 1200, 0.35)
+            .await
+            .map_err(|e| format!("AI 处理失败: {e}"))
     }
 
     pub async fn toggle_favorite(&self, id: &str) -> Result<bool, sqlx::Error> {

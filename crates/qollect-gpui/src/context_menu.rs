@@ -36,18 +36,25 @@ pub enum ContextMenuCommand {
     CopyPlainText,
     ToggleMultiSelect,
     QuickPaste,
+    MergeSelectedPaste,
+    CycleQueueMode,
+    ClearSelection,
     EditTags,
     EditNote,
     EditContent,
     SendEmail,
     Share,
+    OpenTarget,
     RevealInFolder,
     Delete,
 }
 
 /// Render an occluded floating right-click context menu clamped safely inside `window.viewport_size()`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_card_context_menu<V: 'static, F>(
     menu: &CardContextMenuState,
+    selected_count: usize,
+    pending_delete_id: Option<&str>,
     palette: &MacHudPalette,
     window: &Window,
     cx: &mut Context<V>,
@@ -59,11 +66,13 @@ where
         + Clone
         + 'static,
 {
+    let is_multi = selected_count >= 2;
     let is_text_like = matches!(menu.item_type.as_str(), "text" | "link" | "code");
+    let can_open = matches!(menu.item_type.as_str(), "link" | "file");
     let can_reveal = matches!(menu.item_type.as_str(), "image" | "file");
 
-    let menu_w = 196.0_f32;
-    let menu_h = if is_text_like { 338.0_f32 } else { 306.0_f32 };
+    let menu_w = 204.0_f32;
+    let menu_h = if is_multi { 188.0 } else if is_text_like { 360.0 } else { 326.0 };
     let vp = window.viewport_size();
     let max_x = (f32::from(vp.width) - menu_w - 8.0).max(6.0);
     let max_y = (f32::from(vp.height) - menu_h - 8.0).max(6.0);
@@ -119,27 +128,62 @@ where
 
     let divider = || div().w_full().h(px(1.)).my(px(3.)).bg(palette.hairline).into_any_element();
 
-    let mut rows: Vec<AnyElement> = vec![
-        make_row("ctx-copy", "copy", "复制", Some("Ctrl+C"), false, ContextMenuCommand::Copy, menu.clone(), &on_command, cx),
-        make_row("ctx-plain", "file-text", "复制纯文本", None, false, ContextMenuCommand::CopyPlainText, menu.clone(), &on_command, cx),
-        make_row("ctx-multi", "check-square", "进入多选模式", Some("Ctrl+Click"), false, ContextMenuCommand::ToggleMultiSelect, menu.clone(), &on_command, cx),
-    ];
-    if is_text_like {
-        rows.push(make_row("ctx-paste", "clipboard-paste", "复制并尝试快速粘贴", Some("Enter"), false, ContextMenuCommand::QuickPaste, menu.clone(), &on_command, cx));
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if is_multi {
+        let batch_key = format!("__batch_{selected_count}");
+        let delete_armed = pending_delete_id == Some(batch_key.as_str());
+        rows.push(make_row("ctx-ms-merge", "clipboard-paste", "合并复制并粘贴", Some("Ctrl+Enter"), false, ContextMenuCommand::MergeSelectedPaste, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-ms-queue", "list-ordered", "切换粘贴队列 (FIFO/LIFO)", Some("Alt+Q"), false, ContextMenuCommand::CycleQueueMode, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-ms-tags", "tag", "批量编辑标签", Some("Alt+T"), false, ContextMenuCommand::EditTags, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-ms-clear", "x", "取消全部选择", Some("Esc"), false, ContextMenuCommand::ClearSelection, menu.clone(), &on_command, cx));
+        rows.push(divider());
+        rows.push(make_row(
+            "ctx-delete",
+            "trash-2",
+            if delete_armed { "再点一次确认批量删除" } else { "批量删除所选项" },
+            if delete_armed { Some("确认") } else { Some("Del") },
+            true,
+            ContextMenuCommand::Delete,
+            menu.clone(),
+            &on_command,
+            cx,
+        ));
+    } else {
+        rows.push(make_row("ctx-copy", "copy", "复制", None, false, ContextMenuCommand::Copy, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-plain", "file-text", "复制纯文本", None, false, ContextMenuCommand::CopyPlainText, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-multi", "check-square", "进入多选模式", Some("Ctrl+Click"), false, ContextMenuCommand::ToggleMultiSelect, menu.clone(), &on_command, cx));
+        if is_text_like {
+            rows.push(make_row("ctx-paste", "clipboard-paste", "复制并尝试快速粘贴", Some("Enter"), false, ContextMenuCommand::QuickPaste, menu.clone(), &on_command, cx));
+        }
+        rows.push(divider());
+        rows.push(make_row("ctx-tags", "tag", "标签", Some("Alt+T"), false, ContextMenuCommand::EditTags, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-note", "pencil", "编辑备注", Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
+        if is_text_like {
+            rows.push(make_row("ctx-edit", "file-pen-line", "编辑原文", None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
+        }
+        rows.push(make_row("ctx-email", "mail", "发到邮箱", None, false, ContextMenuCommand::SendEmail, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-share", "share-2", "分享", None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
+        if can_open {
+            let open_label = if menu.item_type == "link" { "打开链接" } else { "打开文件" };
+            rows.push(make_row("ctx-open", "external-link", open_label, None, false, ContextMenuCommand::OpenTarget, menu.clone(), &on_command, cx));
+        }
+        if can_reveal {
+            rows.push(make_row("ctx-reveal", "folder-open", "打开所在文件夹", None, false, ContextMenuCommand::RevealInFolder, menu.clone(), &on_command, cx));
+        }
+        rows.push(divider());
+        let delete_armed = pending_delete_id == Some(menu.item_id.as_str());
+        rows.push(make_row(
+            "ctx-delete",
+            "trash-2",
+            if delete_armed { "再点一次确认删除" } else { "删除" },
+            if delete_armed { Some("确认") } else { Some("Del") },
+            true,
+            ContextMenuCommand::Delete,
+            menu.clone(),
+            &on_command,
+            cx,
+        ));
     }
-    rows.push(divider());
-    rows.push(make_row("ctx-tags", "tag", "标签", Some("T"), false, ContextMenuCommand::EditTags, menu.clone(), &on_command, cx));
-    rows.push(make_row("ctx-note", "pencil", "编辑备注", Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
-    if is_text_like {
-        rows.push(make_row("ctx-edit", "file-pen-line", "编辑原文", None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
-    }
-    rows.push(make_row("ctx-email", "mail", "发到邮箱", None, false, ContextMenuCommand::SendEmail, menu.clone(), &on_command, cx));
-    rows.push(make_row("ctx-share", "share-2", "分享", None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
-    if can_reveal {
-        rows.push(make_row("ctx-reveal", "folder-open", "打开所在文件夹", None, false, ContextMenuCommand::RevealInFolder, menu.clone(), &on_command, cx));
-    }
-    rows.push(divider());
-    rows.push(make_row("ctx-delete", "trash-2", "删除", Some("Del"), true, ContextMenuCommand::Delete, menu.clone(), &on_command, cx));
 
     div()
         .id("hud-context-menu-backdrop")

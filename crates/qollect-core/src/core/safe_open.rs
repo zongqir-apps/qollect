@@ -300,6 +300,149 @@ pub fn reveal_path_in_explorer(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Safe metadata & bounded 4KB UTF-8 text preview for file clipboard items (blocks UNC paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntryPreview {
+    pub path: String,
+    pub name: String,
+    pub parent_dir: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub text_snippet: Option<String>,
+}
+
+fn is_previewable_text_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "log"
+            | "rs"
+            | "py"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "html"
+            | "css"
+            | "scss"
+    )
+}
+
+pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
+    use std::io::Read as _;
+
+    let lines: Vec<&str> = raw_paths
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(12)
+        .collect();
+    let allow_text_snippet = lines.len() == 1;
+
+    lines
+        .into_iter()
+        .map(|raw| {
+            let clean = raw.trim_matches('"');
+            let p = Path::new(clean);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(clean)
+                .to_string();
+            let parent_dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            // Never touch UNC/network paths during passive preview inspection.
+            if clean.starts_with("\\\\") || clean.starts_with("//") {
+                return FileEntryPreview {
+                    path: clean.to_string(),
+                    name,
+                    parent_dir,
+                    exists: false,
+                    is_dir: false,
+                    size_bytes: 0,
+                    text_snippet: None,
+                };
+            }
+
+            match std::fs::metadata(p) {
+                Ok(meta) => {
+                    let is_dir = meta.is_dir();
+                    let size_bytes = if is_dir { 0 } else { meta.len() };
+                    let text_snippet = if allow_text_snippet
+                        && !is_dir
+                        && size_bytes > 0
+                        && !is_sensitive_app_data_path(p)
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(is_previewable_text_extension)
+                    {
+                        std::fs::File::open(p).ok().and_then(|mut f| {
+                            let mut buf = vec![0u8; (size_bytes as usize).min(4096)];
+                            let n = f.read(&mut buf).ok()?;
+                            buf.truncate(n);
+                            if buf.contains(&0) {
+                                return None;
+                            }
+                            let text = String::from_utf8_lossy(&buf).trim().to_string();
+                            (!text.is_empty()).then_some(text)
+                        })
+                    } else {
+                        None
+                    };
+                    FileEntryPreview {
+                        path: clean.to_string(),
+                        name,
+                        parent_dir,
+                        exists: true,
+                        is_dir,
+                        size_bytes,
+                        text_snippet,
+                    }
+                }
+                Err(_) => FileEntryPreview {
+                    path: clean.to_string(),
+                    name,
+                    parent_dir,
+                    exists: false,
+                    is_dir: false,
+                    size_bytes: 0,
+                    text_snippet: None,
+                },
+            }
+        })
+        .collect()
+}
+
 /// Resolve a Windows `.lnk` shortcut target natively via COM `IShellLinkW` + `IPersistFile`
 /// without ever spawning PowerShell.
 #[cfg(target_os = "windows")]

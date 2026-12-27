@@ -1,4 +1,4 @@
-use qollect_core::core::models::{DateRange, SearchFilters};
+use qollect_core::core::models::{DateRange, SearchFilters, TagFacet};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
@@ -62,6 +62,46 @@ impl ContentTypeFilter {
     }
 }
 
+fn default_tag_match_all() -> bool {
+    true
+}
+
+fn is_hex_color_literal(s: &str) -> bool {
+    matches!(s.len(), 3 | 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Split `#tag` tokens (excluding CSS hex colors like `#34C759`) from free-text keywords.
+pub fn parse_inline_tag_query(raw: &str) -> (Vec<String>, String) {
+    let mut tags = Vec::new();
+    let mut text_parts = Vec::new();
+    for tok in raw.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('#') {
+            let clean = rest.trim_matches(|c: char| matches!(c, ',' | '，' | ';' | '；'));
+            if !clean.is_empty() && !is_hex_color_literal(clean) {
+                if !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(clean)) {
+                    tags.push(clean.to_string());
+                }
+                continue;
+            }
+        }
+        text_parts.push(tok);
+    }
+    (tags, text_parts.join(" "))
+}
+
+/// If the search input ends with an active `#prefix` token, return `Some(prefix)` for live autocomplete.
+pub fn extract_trailing_tag_prefix(raw: &str) -> Option<&str> {
+    if raw.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let last_tok = raw.split_whitespace().last()?;
+    let rest = last_tok.strip_prefix('#')?;
+    if !rest.is_empty() && is_hex_color_literal(rest) {
+        return None;
+    }
+    Some(rest)
+}
+
 /// Independent filter state per stream (`history_filter` vs `collection_filter`)
 /// so switching tabs never leaks queries or tag selections across surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +112,8 @@ pub struct StreamFilterState {
     pub committed_query: String,
     pub type_filter: ContentTypeFilter,
     pub selected_tags: Vec<String>,
+    #[serde(default = "default_tag_match_all")]
+    pub tag_match_all: bool,
     pub date_range: Option<(i64, i64)>,
     pub workbench_pinned_only: bool,
     pub page_limit: usize,
@@ -85,6 +127,7 @@ impl Default for StreamFilterState {
             committed_query: String::new(),
             type_filter: ContentTypeFilter::All,
             selected_tags: Vec::new(),
+            tag_match_all: true,
             date_range: None,
             workbench_pinned_only: false,
             page_limit: DEFAULT_PAGE_SIZE,
@@ -118,12 +161,17 @@ impl StreamFilterState {
         !self.committed_query.trim().is_empty() || self.has_structured_filters(surface)
     }
 
+    pub fn effective_text_query(&self) -> String {
+        parse_inline_tag_query(self.committed_query.trim()).1
+    }
+
     pub fn to_core_search_filters(&self, surface: SurfaceMode) -> SearchFilters {
         let mut tag_filter = Vec::new();
         let mut source_filter = Vec::new();
         let mut type_tag_filter = Vec::new();
 
-        for raw_tag in &self.selected_tags {
+        let (inline_tags, _) = parse_inline_tag_query(self.committed_query.trim());
+        for raw_tag in self.selected_tags.iter().chain(inline_tags.iter()) {
             let trimmed = raw_tag.trim();
             if trimmed.is_empty() {
                 continue;
@@ -144,7 +192,7 @@ impl StreamFilterState {
                 if !t.is_empty() {
                     type_tag_filter.push(t);
                 }
-            } else {
+            } else if !tag_filter.iter().any(|t: &String| t.eq_ignore_ascii_case(trimmed)) {
                 tag_filter.push(trimmed.to_string());
             }
         }
@@ -152,6 +200,7 @@ impl StreamFilterState {
         SearchFilters {
             type_filter: self.type_filter.as_db_type().map(ToString::to_string),
             tag_filter: (!tag_filter.is_empty()).then_some(tag_filter),
+            tag_match_all: Some(self.tag_match_all),
             source_filter: (!source_filter.is_empty()).then_some(source_filter),
             type_tag_filter: (!type_tag_filter.is_empty()).then_some(type_tag_filter),
             date_range: self.date_range.map(|(start, end)| DateRange { start, end }),
@@ -278,6 +327,7 @@ pub struct ViewSnapshot {
     pub is_panel_visible: bool,
     pub active_filter: StreamFilterState,
     pub available_tags: Vec<String>,
+    pub tag_facets: Vec<TagFacet>,
     pub cards: Vec<CardViewModel>,
     pub focused_index: Option<usize>,
     pub selected_ids: Vec<String>,
@@ -298,6 +348,7 @@ impl Default for ViewSnapshot {
             is_panel_visible: false,
             active_filter: StreamFilterState::default(),
             available_tags: Vec::new(),
+            tag_facets: Vec::new(),
             cards: Vec::new(),
             focused_index: None,
             selected_ids: Vec::new(),

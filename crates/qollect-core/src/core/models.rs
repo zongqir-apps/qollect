@@ -498,10 +498,19 @@ impl ClipboardContent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagFacet {
+    pub tag: String,
+    pub count: i64,
+    pub is_ai_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchFilters {
     pub type_filter: Option<String>,
     pub tag_filter: Option<Vec<String>>,
+    #[serde(default)]
+    pub tag_match_all: Option<bool>,
     pub source_filter: Option<Vec<String>>,
     pub type_tag_filter: Option<Vec<String>>,
     pub date_range: Option<DateRange>,
@@ -665,6 +674,7 @@ impl Default for SearchFilters {
         Self {
             type_filter: None,
             tag_filter: None,
+            tag_match_all: None,
             source_filter: None,
             type_tag_filter: None,
             date_range: None,

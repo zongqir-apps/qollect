@@ -1323,6 +1323,66 @@ impl ClipboardRepository {
         Ok(tags)
     }
 
+    pub async fn get_tag_facets(
+        &self,
+        limit: i32,
+        only_favorite: bool,
+        only_pinned: bool,
+    ) -> Result<Vec<crate::core::models::TagFacet>, sqlx::Error> {
+        let normalized_limit = limit.clamp(1, 200);
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT
+                norm_tag,
+                COUNT(DISTINCT item_id) AS item_count,
+                MIN(is_ai) AS is_ai_only
+            FROM (
+                SELECT
+                    ci.id AS item_id,
+                    ci.updated_at AS updated_at,
+                    TRIM(
+                        CASE
+                            WHEN SUBSTR(UPPER(TRIM(CAST(j.value AS TEXT))), 1, 3) = 'AI:'
+                                THEN SUBSTR(TRIM(CAST(j.value AS TEXT)), 4)
+                            ELSE TRIM(CAST(j.value AS TEXT))
+                        END
+                    ) AS norm_tag,
+                    CASE
+                        WHEN SUBSTR(UPPER(TRIM(CAST(j.value AS TEXT))), 1, 3) = 'AI:' THEN 1
+                        ELSE 0
+                    END AS is_ai
+                FROM clipboard_items AS ci
+                JOIN json_each(ci.tags) AS j
+                WHERE ci.is_deleted = 0
+                  AND ci.tags IS NOT NULL
+                  AND json_valid(ci.tags) = 1
+                  AND (? = 0 OR ci.is_favorite = 1)
+                  AND (? = 0 OR ci.is_pinned = 1)
+            )
+            WHERE norm_tag != ''
+              AND SUBSTR(UPPER(norm_tag), 1, 7) != 'SOURCE:'
+              AND SUBSTR(UPPER(norm_tag), 1, 5) != 'TYPE:'
+            GROUP BY LOWER(norm_tag)
+            ORDER BY is_ai_only ASC, item_count DESC, MAX(updated_at) DESC, norm_tag COLLATE NOCASE ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(only_favorite)
+        .bind(only_pinned)
+        .bind(normalized_limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(tag, count, is_ai)| crate::core::models::TagFacet {
+                tag,
+                count,
+                is_ai_only: is_ai != 0,
+            })
+            .collect())
+    }
+
     fn rank_search_results(items: &mut [ClipboardItem], query: &str) {
         let lower_query = query.trim().to_lowercase();
         items.sort_by_cached_key(|item| {

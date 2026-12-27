@@ -9,8 +9,8 @@ pub use hotkey::{
     WIN32_MOD_SHIFT, WIN32_MOD_WIN,
 };
 pub use tray_daemon::{
-    build_tray_menu_labels, build_tray_tooltip, TrayDaemonEvent, TrayDaemonHandle, TrayMenuLabels,
-    TrayMenuSnapshot,
+    build_tray_menu_labels, build_tray_tooltip, wake_existing_instance, TrayDaemonEvent,
+    TrayDaemonHandle, TrayMenuLabels, TrayMenuSnapshot,
 };
 pub use win32_paste::{
     compute_paste_strategy, get_last_external_active_window, is_ignored_shell_class,

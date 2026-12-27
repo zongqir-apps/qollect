@@ -5,16 +5,22 @@ pub mod presenter;
 pub mod transforms;
 
 pub use actions::{PresenterAction, ShellEffect};
+pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 pub use qollect_core::email::EmailRelayConfig;
 pub use format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
     TimelineTone,
 };
+pub use qollect_core::core::models::TagFacet;
 pub use model::{
     CardViewModel, ContentTypeFilter, PasteQueueMode, PreviewViewModel, StreamFilterState,
-    SurfaceMode, TimelineGroupOffsets, ViewSnapshot, WindowDensity,
+    SurfaceMode, TimelineGroupOffsets, ViewSnapshot, WindowDensity, extract_trailing_tag_prefix,
+    parse_inline_tag_query,
 };
-pub use presenter::{ClockFn, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS};
+pub use presenter::{
+    ClockFn, PreparedShareModal, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS,
+};
+pub use qollect_core::share::UploadedShareResult;
 pub use transforms::{
     apply_transform, resolve_matching_transforms, TransformCategory, TransformContext,
     TransformOption, TransformRuleId, ALL_TRANSFORM_RULES, MAX_TRANSFORM_MATCH_LENGTH,
@@ -1126,5 +1132,182 @@ mod tests {
         let pasted = harness.clipboard.take_written();
         assert_eq!(pasted.len(), 1);
         assert!(pasted[0].contains("\n  \"count\": 2"));
+    }
+
+    #[tokio::test]
+    async fn hydrates_untruncated_content_prepares_qr_share_and_respects_auto_paste_toggle() {
+        let fixed_now = 1_775_095_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let short_id = insert_timed_text(
+            &harness.manager,
+            "https://qollect.app/quick",
+            fixed_now - 20,
+            false,
+            false,
+            &[],
+        )
+        .await;
+        let long_body = "长正文保护测试-".repeat(4_000);
+        assert!(long_body.len() > RENDER_TRUNCATE_BYTE_THRESHOLD);
+        let long_id = insert_timed_text(
+            &harness.manager,
+            &long_body,
+            fixed_now - 10,
+            false,
+            false,
+            &[],
+        )
+        .await;
+
+        harness
+            .presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .unwrap();
+
+        // Full content hydration must NEVER return the 2000-char truncated preview body
+        let hydrated = harness
+            .presenter
+            .load_full_item_content(&long_id)
+            .await
+            .expect("hydrate full content");
+        assert_eq!(hydrated, long_body);
+
+        // Short text -> instant offline QR PNG
+        match harness
+            .presenter
+            .prepare_share_modal(&short_id)
+            .await
+            .expect("prepare local qr")
+        {
+            crate::PreparedShareModal::LocalQr { qr_png_bytes, text } => {
+                assert_eq!(text, "https://qollect.app/quick");
+                assert!(qr_png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+            }
+            other => panic!("expected LocalQr, got {other:?}"),
+        }
+
+        // Long text (>450B) -> requires E2EE privacy confirmation before cloud relay upload
+        match harness
+            .presenter
+            .prepare_share_modal(&long_id)
+            .await
+            .expect("prepare cloud share")
+        {
+            crate::PreparedShareModal::NeedsPrivacyConfirm {
+                content_type,
+                payload_bytes,
+                relay_base_url,
+                ..
+            } => {
+                assert_eq!(content_type, "text");
+                assert_eq!(payload_bytes, long_body.len());
+                assert!(relay_base_url.starts_with("https://"));
+            }
+            other => panic!("expected NeedsPrivacyConfirm, got {other:?}"),
+        }
+
+        // Disable auto_paste_on_double_click in general_config -> QuickPasteById copies & hides WITHOUT TriggerForegroundAutoPaste
+        let mut cfg = qollect_core::config::GeneralConfig::default();
+        cfg.auto_paste_on_double_click = false;
+        cfg.language = "en-US".to_string();
+        harness.manager.save_general_config(&cfg).await.unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::RefreshFromCore)
+            .await
+            .unwrap();
+        assert_eq!(harness.presenter.snapshot().language, "en-US");
+
+        let eff_no_paste = harness
+            .presenter
+            .dispatch(PresenterAction::QuickPasteById {
+                item_id: short_id.clone(),
+                plain_text_only: false,
+            })
+            .await
+            .unwrap();
+        assert!(eff_no_paste.contains(&ShellEffect::HideWindow));
+        assert!(!eff_no_paste.contains(&ShellEffect::TriggerForegroundAutoPaste));
+
+        // Re-enable auto_paste_on_double_click -> QuickPasteById emits TriggerForegroundAutoPaste again
+        cfg.auto_paste_on_double_click = true;
+        harness.manager.save_general_config(&cfg).await.unwrap();
+        harness
+            .presenter
+            .dispatch(PresenterAction::RefreshFromCore)
+            .await
+            .unwrap();
+        let eff_with_paste = harness
+            .presenter
+            .dispatch(PresenterAction::QuickPasteById {
+                item_id: short_id,
+                plain_text_only: false,
+            })
+            .await
+            .unwrap();
+        assert!(eff_with_paste.contains(&ShellEffect::TriggerForegroundAutoPaste));
+    }
+
+    #[tokio::test]
+    async fn supports_and_or_tag_facets_inline_hash_query_and_non_closing_transform_preview() {
+        let (tags, text) = crate::parse_inline_tag_query("#工作 #AI:架构 #34C759 复盘");
+        assert_eq!(tags, vec!["工作", "AI:架构"]);
+        assert_eq!(text, "#34C759 复盘");
+        assert_eq!(crate::extract_trailing_tag_prefix("复盘 #工"), Some("工"));
+        assert_eq!(crate::extract_trailing_tag_prefix("#34C759"), None);
+
+        let fixed_now = 1_775_100_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        insert_timed_text(&harness.manager, "Rust 架构评审方案", fixed_now - 30, false, false, &["工作", "AI:架构"]).await;
+        insert_timed_text(&harness.manager, "纯工作日报模板", fixed_now - 20, false, false, &["工作"]).await;
+        insert_timed_text(&harness.manager, "1775100000", fixed_now - 10, false, false, &[]).await;
+
+        harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+        let snap = harness.presenter.snapshot();
+        assert!(snap.tag_facets.iter().any(|f| f.tag == "工作" && f.count == 2 && !f.is_ai_only));
+        assert!(snap.tag_facets.iter().any(|f| f.tag == "架构" && f.count == 1 && f.is_ai_only));
+
+        // Clicking PreviewAndCopyTransform on timestamp copies & previews in-place WITHOUT HideWindow!
+        let eff = harness.presenter.dispatch(PresenterAction::PreviewAndCopyTransform {
+            rule_id: TransformRuleId::TimestampConvert,
+        }).await.unwrap();
+        assert!(!eff.contains(&ShellEffect::HideWindow));
+        assert!(harness.presenter.snapshot().preview.as_ref().unwrap().transformed_preview_text.is_some());
+        assert_eq!(harness.clipboard.take_written().len(), 1);
+
+        // Second click restores original text
+        harness.presenter.dispatch(PresenterAction::PreviewAndCopyTransform {
+            rule_id: TransformRuleId::TimestampConvert,
+        }).await.unwrap();
+        assert!(harness.presenter.snapshot().preview.as_ref().unwrap().transformed_preview_text.is_none());
+
+        // Inline `#工作 评审` composite query
+        harness.presenter.dispatch(PresenterAction::SearchImmediate("#工作 评审".into())).await.unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+        assert!(harness.presenter.snapshot().cards[0].snippet.contains("架构评审"));
+
+        // Clear and test AND (default) vs OR multi-tag filter (including stripped AI:架构)
+        harness.presenter.dispatch(PresenterAction::ClearActiveFilters).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::ToggleTagFilter("工作".into())).await.unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+        harness.presenter.dispatch(PresenterAction::ToggleTagFilter("AI:架构".into())).await.unwrap();
+        assert!(harness.presenter.snapshot().active_filter.tag_match_all);
+        assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+
+        harness.presenter.dispatch(PresenterAction::ToggleTagMatchMode).await.unwrap();
+        assert!(!harness.presenter.snapshot().active_filter.tag_match_all);
+        assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+
+        // ApplyInlineTagSuggestion strips trailing `#工` and promotes tag into selected_tags
+        harness.presenter.dispatch(PresenterAction::ClearActiveFilters).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::UpdateSearchInput("评审 #工".into())).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::ApplyInlineTagSuggestion { tag: "工作".into() }).await.unwrap();
+        let after = harness.presenter.snapshot();
+        assert_eq!(after.active_filter.input_query, "评审");
+        assert_eq!(after.active_filter.selected_tags, vec!["工作"]);
+        assert_eq!(after.cards.len(), 1);
     }
 }

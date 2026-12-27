@@ -137,7 +137,31 @@ struct SharedDaemonState {
     hotkey_registered: AtomicBool,
     stopped: AtomicBool,
     #[cfg(target_os = "windows")]
+    instance_window_title: Option<String>,
+    #[cfg(target_os = "windows")]
     helper_hwnd: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "windows")]
+fn instance_window_title_for_key(instance_key: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in instance_key.to_ascii_lowercase().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("QollectTrayDaemon_{hash:016x}")
+}
+
+/// Wake an already-running Qollect instance scoped by `instance_key` so a second launch
+/// pops up the existing HUD instead of silently exiting.
+#[cfg(target_os = "windows")]
+pub fn wake_existing_instance(instance_key: &str) -> bool {
+    imp_win32::wake_existing_window(&instance_window_title_for_key(instance_key))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn wake_existing_instance(_instance_key: &str) -> bool {
+    false
 }
 
 /// Thread-safe handle to the background Win32 `RegisterHotKey` + `Shell_NotifyIconW` daemon
@@ -153,12 +177,23 @@ impl TrayDaemonHandle {
         initial_hotkey: Option<ParsedGlobalHotkey>,
         initial_snapshot: TrayMenuSnapshot,
     ) -> Self {
+        Self::spawn_with_instance_key(initial_hotkey, initial_snapshot, None)
+    }
+
+    pub fn spawn_with_instance_key(
+        initial_hotkey: Option<ParsedGlobalHotkey>,
+        initial_snapshot: TrayMenuSnapshot,
+        instance_key: Option<&str>,
+    ) -> Self {
+        let _ = instance_key;
         let inner = Arc::new(SharedDaemonState {
             events: Mutex::new(VecDeque::with_capacity(16)),
             menu_snapshot: Mutex::new(initial_snapshot),
             desired_hotkey: Mutex::new(initial_hotkey),
             hotkey_registered: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            #[cfg(target_os = "windows")]
+            instance_window_title: instance_key.map(instance_window_title_for_key),
             #[cfg(target_os = "windows")]
             helper_hwnd: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -188,6 +223,8 @@ impl TrayDaemonHandle {
                 hotkey_registered: AtomicBool::new(has_hk),
                 stopped: AtomicBool::new(false),
                 #[cfg(target_os = "windows")]
+                instance_window_title: None,
+                #[cfg(target_os = "windows")]
                 helper_hwnd: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
@@ -206,6 +243,14 @@ impl TrayDaemonHandle {
 
     pub fn current_menu_snapshot(&self) -> TrayMenuSnapshot {
         self.inner.menu_snapshot.lock().clone()
+    }
+
+    pub fn current_hotkey_label(&self) -> Option<String> {
+        self.inner
+            .desired_hotkey
+            .lock()
+            .as_ref()
+            .map(|hk| hk.display_label.clone())
     }
 
     pub fn is_hotkey_registered(&self) -> bool {
@@ -265,11 +310,11 @@ mod imp_win32 {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
         TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR,
-        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
         WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
     };
@@ -283,6 +328,20 @@ mod imp_win32 {
     pub const WM_APP_REBIND_HOTKEY: u32 = WM_APP + 2;
     pub const WM_APP_SYNC_TRAY: u32 = WM_APP + 3;
     pub const WM_APP_SHUTDOWN: u32 = WM_APP + 4;
+    pub const WM_APP_WAKE_HUD: u32 = WM_APP + 5;
+
+    pub fn wake_existing_window(window_title: &str) -> bool {
+        let class_wide = encode_wide_null("QollectGpuiTrayDaemonClass");
+        let title_wide = encode_wide_null(window_title);
+        unsafe {
+            match FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR(title_wide.as_ptr())) {
+                Ok(hwnd) if !hwnd.is_invalid() => {
+                    PostMessageW(Some(hwnd), WM_APP_WAKE_HUD, WPARAM(0), LPARAM(0)).is_ok()
+                }
+                _ => false,
+            }
+        }
+    }
 
     const HOTKEY_ID_TOGGLE_HUD: i32 = 0x514C_0001;
     const TRAY_ICON_UID: u32 = 1;
@@ -561,6 +620,11 @@ mod imp_win32 {
                     upsert_tray_icon(hwnd, ctx, false);
                     LRESULT(0)
                 }
+                WM_APP_WAKE_HUD => {
+                    win32_paste::record_external_active_window();
+                    ctx.shared.events.lock().push_back(TrayDaemonEvent::ShowHud);
+                    LRESULT(0)
+                }
                 WM_APP_SHUTDOWN => {
                     if ctx.hotkey_active {
                         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE_HUD);
@@ -594,12 +658,19 @@ mod imp_win32 {
             wm_taskbar_created,
         });
 
+        let title_wide = shared
+            .instance_window_title
+            .as_deref()
+            .map(encode_wide_null);
         let hwnd_res = unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class_name,
-                None,
+                title_wide
+                    .as_ref()
+                    .map(|w| PCWSTR(w.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
                 WINDOW_STYLE(0),
                 0,
                 0,

@@ -23,13 +23,13 @@ use qollect_presenter::WindowDensity;
 
 fn main() {
     let data_dir = resolve_default_app_data_dir();
-    let _single_instance_guard = match qollect_host::acquire_single_instance(
-        &data_dir.to_string_lossy(),
-    ) {
+    let instance_key = data_dir.to_string_lossy().to_string();
+    let _single_instance_guard = match qollect_host::acquire_single_instance(&instance_key) {
         Some(guard) => guard,
         None => {
+            let _ = qollect_host::wake_existing_instance(&instance_key);
             eprintln!(
-                "[qollect-gpui] Another instance is already running for {}",
+                "[qollect-gpui] Another instance is already running for {} (wakeup sent)",
                 data_dir.display()
             );
             return;
@@ -66,7 +66,7 @@ fn main() {
         .is_some_and(|h| !h.trim().is_empty());
 
     let initial_snap = presenter.snapshot();
-    let tray_daemon = TrayDaemonHandle::spawn(
+    let tray_daemon = TrayDaemonHandle::spawn_with_instance_key(
         startup_hotkey,
         TrayMenuSnapshot {
             language: initial_snap.language.clone(),
@@ -74,8 +74,9 @@ fn main() {
             is_hud_visible: initial_visible,
             is_paused: manager.is_paused(),
             is_mini_density: initial_snap.density == WindowDensity::Mini,
-            can_lock,
+            can_lock: false,
         },
+        Some(&instance_key),
     );
 
     let native_host = NativeShellHost::new(Arc::clone(&manager), initial_visible);
@@ -91,12 +92,14 @@ fn main() {
     // so DirectWrite maps the font file zero-copy from disk instead of heap-copying 14 MB.
     qollect_gpui::theme::pre_register_os_fonts();
 
+    let initial_theme_mode = general_cfg.theme_mode.clone();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             qollect_gpui::theme::register_bundled_fonts(cx);
-            qollect_gpui::theme::apply_macos_theme_overrides(cx);
+            qollect_gpui::theme::apply_theme_mode(&initial_theme_mode, None, cx);
             register_hud_keybindings(cx);
 
             let initial_density = presenter.snapshot().density;
@@ -128,6 +131,7 @@ fn main() {
             let hk_label_for_win = hotkey_label.clone();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
+                settings_for_win.bind_hud_window(window.window_handle());
                 let hud = cx.new(|cx| {
                     let mut view = QollectHudView::new(
                         presenter_for_win,

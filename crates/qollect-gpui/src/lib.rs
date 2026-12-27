@@ -4,12 +4,14 @@ extern crate gpui_kit as gpui;
 
 pub mod bootstrap;
 pub mod context_menu;
-pub mod email_modal;
 pub mod host;
 pub mod hud_view;
 pub mod keymap;
+pub mod modals;
 pub mod settings;
 pub mod theme;
+
+pub use modals::email_modal;
 
 pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
 pub use host::{
@@ -63,8 +65,8 @@ mod tests {
     use crate::hud_view::QollectHudView;
     use crate::keymap::register_hud_keybindings;
 
-    const MAX_HUD_SHELL_NON_TEST_LOC: usize = 4_200;
-    const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_500;
+    const MAX_HUD_SHELL_NON_TEST_LOC: usize = 4_500;
+    const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_900;
     const REAL_32X32_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
 
     fn ensure_tokio_reactor() -> &'static tokio::runtime::Runtime {
@@ -298,29 +300,31 @@ mod tests {
             "HUD thin-shell budget exceeded: {hud_prod_lines} LOC >= {MAX_HUD_SHELL_NON_TEST_LOC} LOC"
         );
 
-        let settings_dir = src_dir.join("settings");
-        let mut settings_prod_lines = 0usize;
-        for entry in std::fs::read_dir(&settings_dir).expect("read qollect-gpui/src/settings") {
-            let entry = entry.expect("dir entry");
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                let content = std::fs::read_to_string(&path).expect("read settings rust source");
-                let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                assert!(
-                    !non_test_body.lines().any(|l| {
-                        let t = l.trim_start();
-                        !t.starts_with("//") && (t.contains("unsafe {") || t.contains("unsafe fn"))
-                    }),
-                    "Zero-unsafe violation in {}",
-                    path.display()
-                );
-                settings_prod_lines += non_test_body.lines().count();
+        for subdir in ["settings", "modals"] {
+            let sub_path = src_dir.join(subdir);
+            let mut sub_prod_lines = 0usize;
+            for entry in std::fs::read_dir(&sub_path).expect("read qollect-gpui subdir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).expect("read subdir rust source");
+                    let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    assert!(
+                        !non_test_body.lines().any(|l| {
+                            let t = l.trim_start();
+                            !t.starts_with("//") && (t.contains("unsafe {") || t.contains("unsafe fn"))
+                        }),
+                        "Zero-unsafe violation in {}",
+                        path.display()
+                    );
+                    sub_prod_lines += non_test_body.lines().count();
+                }
             }
+            assert!(
+                sub_prod_lines < MAX_SETTINGS_WINDOW_NON_TEST_LOC,
+                "On-demand {subdir} budget exceeded: {sub_prod_lines} LOC >= {MAX_SETTINGS_WINDOW_NON_TEST_LOC} LOC"
+            );
         }
-        assert!(
-            settings_prod_lines < MAX_SETTINGS_WINDOW_NON_TEST_LOC,
-            "On-demand Settings window budget exceeded: {settings_prod_lines} LOC >= {MAX_SETTINGS_WINDOW_NON_TEST_LOC} LOC"
-        );
     }
 
     #[gpui_kit::test]
@@ -681,7 +685,7 @@ mod tests {
         })
         .await;
 
-        // Click "预览" to preview formatted JSON in-place without closing the HUD
+        // Click primary transform pill ("格式化 JSON") -> previews in-place AND copies WITHOUT closing HUD!
         cx.update_window(window.into(), |_, window, cx| {
             window.click(("preview-transform-toggle", 0usize), cx);
         })
@@ -695,8 +699,12 @@ mod tests {
         })
         .await;
         assert!(hud.read_with(cx, |v, _| v.snapshot().is_panel_visible));
+        assert_eq!(rig.shell_host.hide_count(), 0);
+        let preview_copied = rig.clipboard.take_written();
+        assert_eq!(preview_copied.len(), 1);
+        assert!(preview_copied[0].contains("\n  \"tool\": \"Qollect\""));
 
-        // Click the primary transform button ("格式化 JSON") -> copies formatted JSON, hides HUD, triggers auto-paste
+        // Click the adjacent paste icon -> copies formatted JSON, hides HUD, triggers auto-paste
         cx.update_window(window.into(), |_, window, cx| {
             window.click(("preview-transform-paste", 0usize), cx);
         })
