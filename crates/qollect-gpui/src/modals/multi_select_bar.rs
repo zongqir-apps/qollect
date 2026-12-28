@@ -23,6 +23,7 @@ pub fn render_multi_select_bar<V: 'static, F>(
     selected_count: usize,
     queue_mode: PasteQueueMode,
     delete_armed: bool,
+    corner_r: f32,
     palette: &MacHudPalette,
     cx: &mut Context<V>,
     on_event: F,
@@ -49,6 +50,7 @@ where
     };
 
     h_flex().id("hud-multi-select-bar").occlude().w_full().px(px(10.)).py(px(6.)).gap(px(6.)).items_center().justify_between()
+        .rounded_b(px(corner_r))
         .bg(palette.drawer_bg).border_t_1().border_color(palette.input_border)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(

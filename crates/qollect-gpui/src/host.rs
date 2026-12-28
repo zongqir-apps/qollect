@@ -10,7 +10,6 @@ fn monotonic_ms() -> u64 {
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Entity, Window, px, size};
-use qollect_core::core::app_lock::AppLockState;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_host::{
     TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, apply_win32_rounded_corners,
@@ -91,22 +90,6 @@ impl NativeShellHost {
         let trim_state = Arc::new(IdleTrimState {
             visible: AtomicBool::new(initial_visible),
             sleep_generation: AtomicU64::new(0),
-        });
-        let janitor_mgr = Arc::clone(&manager);
-        let janitor_state = Arc::clone(&trim_state);
-        qollect_core::async_rt::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                if janitor_mgr.is_shutting_down() {
-                    break;
-                }
-                if !janitor_state.visible.load(Ordering::SeqCst)
-                    && qollect_core::core::tokenizer::is_loaded()
-                {
-                    janitor_mgr.shrink_database_memory().await;
-                    trim_win32_working_set();
-                }
-            }
         });
         Arc::new(Self {
             manager,
@@ -360,7 +343,7 @@ impl HudShellHost for RecordingShellHost {
 
 /// Wire a warm GPUI `QollectHudView` window to close-interception (`SW_HIDE` to tray) and
 /// foreground polling of `TrayDaemonEvent`s (`WM_HOTKEY` toggle, tray show/hide, density switch,
-/// pause/resume recording, app lock, and WAL-flushing quit).
+/// pause/resume recording, and WAL-flushing quit).
 #[allow(clippy::too_many_arguments)]
 pub fn attach_resident_daemon_coordinator(
     window: &mut Window,
@@ -368,8 +351,6 @@ pub fn attach_resident_daemon_coordinator(
     shell_host: Arc<dyn HudShellHost>,
     native_host_opt: Option<Arc<NativeShellHost>>,
     manager: Arc<ClipboardManager>,
-    app_lock: Arc<AppLockState>,
-    can_lock: bool,
     hotkey_label: Option<String>,
     tray_daemon: TrayDaemonHandle,
     settings_handles: Option<SettingsRuntimeHandles>,
@@ -489,18 +470,6 @@ pub fn attach_resident_daemon_coordinator(
                                     manager.pause();
                                 }
                             }
-                            TrayDaemonEvent::LockApp => {
-                                if can_lock {
-                                    app_lock.lock();
-                                    hide_hud_on_ui_thread(
-                                        &shell_host,
-                                        native_host_opt.as_ref(),
-                                        &hud_entity,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }
                             TrayDaemonEvent::OpenSettings => {
                                 if let Some(ref handles) = settings_handles {
                                     handles.open_or_focus(cx);
@@ -537,7 +506,6 @@ pub fn attach_resident_daemon_coordinator(
                         is_hud_visible: shell_host.is_window_visible(),
                         is_paused: manager.is_paused(),
                         is_mini_density: snap.density == WindowDensity::Mini,
-                        can_lock,
                     };
                     if last_synced.as_ref() != Some(&next_menu) {
                         tray_daemon.sync_tray_state(next_menu.clone());

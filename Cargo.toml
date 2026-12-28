@@ -5,11 +5,10 @@ members = [
     "crates/qollect-host",
     "crates/qollect-gpui",
 ]
-exclude = ["src-tauri", "tools/check-updater-signature"]
 resolver = "2"
 
 [workspace.package]
-version = "0.8.4"
+version = "1.2.0"
 edition = "2021"
 license = "ISC"
 

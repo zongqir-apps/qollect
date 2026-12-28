@@ -102,13 +102,9 @@ pub fn is_allowed_collector_endpoint(endpoint: &str) -> bool {
     {
         return false;
     }
-    let port = parsed.port_or_known_default();
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => {
             if http_client::is_blocked_ipv4(ip) {
-                return false;
-            }
-            if ip.is_loopback() && port.is_some_and(http_client::is_internal_mcp_port) {
                 return false;
             }
             match parsed.scheme() {
@@ -122,9 +118,6 @@ pub fn is_allowed_collector_endpoint(endpoint: &str) -> bool {
                 return false;
             }
             let loopback = http_client::is_loopback_ip(std::net::IpAddr::V6(ip));
-            if loopback && port.is_some_and(http_client::is_internal_mcp_port) {
-                return false;
-            }
             match parsed.scheme() {
                 "https" => true,
                 "http" => loopback,
@@ -137,9 +130,6 @@ pub fn is_allowed_collector_endpoint(endpoint: &str) -> bool {
             }
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
             let is_loopback_domain = lower == "localhost" || lower.ends_with(".localhost");
-            if is_loopback_domain && port.is_some_and(http_client::is_internal_mcp_port) {
-                return false;
-            }
             match parsed.scheme() {
                 "https" => true,
                 "http" => is_loopback_domain,

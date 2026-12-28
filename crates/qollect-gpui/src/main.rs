@@ -47,7 +47,6 @@ fn main() {
     let initial_visible = !runtime.start_minimized;
     let presenter = Arc::clone(&runtime.presenter);
     let manager = Arc::clone(&runtime.manager);
-    let app_lock = Arc::clone(&runtime.app_lock);
     let general_cfg = runtime.general_config.clone();
 
     let shortcut_override = std::env::var("QOLLECT_TOGGLE_SHORTCUT")
@@ -63,10 +62,6 @@ fn main() {
     };
     let startup_hotkey = resolve_startup_hotkey(hk_enabled, hk_spec);
     let hotkey_label = startup_hotkey.as_ref().map(|hk| hk.display_label.clone());
-    let can_lock = general_cfg
-        .lock_password_hash
-        .as_deref()
-        .is_some_and(|h| !h.trim().is_empty());
 
     let initial_snap = presenter.snapshot();
     let tray_daemon = TrayDaemonHandle::spawn_with_instance_key(
@@ -77,7 +72,6 @@ fn main() {
             is_hud_visible: initial_visible,
             is_paused: manager.is_paused(),
             is_mini_density: initial_snap.density == WindowDensity::Mini,
-            can_lock: false,
         },
         Some(&instance_key),
     );
@@ -87,7 +81,6 @@ fn main() {
         Arc::clone(&manager),
         Arc::clone(&presenter),
         Arc::clone(&runtime.input_capture),
-        Arc::clone(&runtime.chat_capture),
         Some(tray_daemon.clone()),
     );
 
@@ -135,7 +128,6 @@ fn main() {
             let native_for_win = Arc::clone(&native_host);
             let host_dyn: Arc<dyn HudShellHost> = native_host.clone();
             let manager_for_win = Arc::clone(&manager);
-            let lock_for_win = Arc::clone(&app_lock);
             let tray_for_win = tray_daemon.clone();
             let settings_for_win = settings_handles.clone();
             let hk_label_for_win = hotkey_label.clone();
@@ -150,6 +142,7 @@ fn main() {
                         cx,
                     );
                     view.set_settings_handles(settings_for_win.clone());
+                    view.schedule_startup_update_check(window, cx);
                     view
                 });
                 attach_resident_daemon_coordinator(
@@ -158,8 +151,6 @@ fn main() {
                     host_dyn,
                     Some(native_for_win),
                     manager_for_win,
-                    lock_for_win,
-                    can_lock,
                     hk_label_for_win,
                     tray_for_win,
                     Some(settings_for_win),

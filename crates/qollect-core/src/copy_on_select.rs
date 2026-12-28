@@ -12,7 +12,6 @@ pub struct CopyOnSelectState {
     smart_replace_enabled: AtomicBool,
     key_fallback_enabled: AtomicBool,
     paused: Arc<AtomicBool>,
-    app_lock: Arc<crate::core::app_lock::AppLockState>,
 }
 
 impl CopyOnSelectState {
@@ -22,7 +21,6 @@ impl CopyOnSelectState {
         smart_replace_enabled: bool,
         key_fallback_enabled: bool,
         paused: Arc<AtomicBool>,
-        app_lock: Arc<crate::core::app_lock::AppLockState>,
     ) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
@@ -30,13 +28,12 @@ impl CopyOnSelectState {
             smart_replace_enabled: AtomicBool::new(smart_replace_enabled),
             key_fallback_enabled: AtomicBool::new(key_fallback_enabled),
             paused,
-            app_lock,
         }
     }
 
-    /// True only when Copy-on-Select is enabled AND recording is neither paused nor locked.
+    /// True only when Copy-on-Select is enabled AND recording is not paused.
     pub fn is_active(&self) -> bool {
-        self.is_enabled() && !self.paused.load(Ordering::Relaxed) && !self.app_lock.is_locked()
+        self.is_enabled() && !self.paused.load(Ordering::Relaxed)
     }
 
     pub fn update(

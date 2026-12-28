@@ -102,7 +102,7 @@ impl SettingsWindowView {
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("采集与感知", "剪贴板过滤规则、输入补录与微信/企业微信独立聊天感知", p))
+            .child(section_heading("采集与感知", "剪贴板过滤规则与聚焦输入补录", p))
             .child(card_shell(
                 p,
                 v_flex()
@@ -160,63 +160,6 @@ impl SettingsWindowView {
                         },
                     )),
             ))
-            .child(card_shell(
-                p,
-                v_flex()
-                    .w_full()
-                    .gap(px(10.))
-                    .child(toggle_row(
-                        "st-chat-master",
-                        "聊天上下文感知（总开关）",
-                        "停留聊天窗口停顿 3 秒或切窗时自动抓取对话上下文并同步至 Collector",
-                        self.general.chat_context_capture_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.chat_context_capture_enabled = !this.general.chat_context_capture_enabled;
-                            this.save_general_now("聊天上下文感知已更新", window, cx);
-                        },
-                    ))
-                    .child(hairline(p))
-                    .child(toggle_row(
-                        "st-chat-wechat",
-                        "微信感知（WeChat / Weixin）",
-                        "独立控制个人微信桌面端（wechat.exe / weixin.exe）的上下文抓取",
-                        self.general.chat_context_wechat_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.chat_context_wechat_enabled = !this.general.chat_context_wechat_enabled;
-                            this.save_general_now("微信感知开关已实时生效", window, cx);
-                        },
-                    ))
-                    .child(hairline(p))
-                    .child(toggle_row(
-                        "st-chat-wecom",
-                        "企业微信感知（WeCom / WXWork）",
-                        "独立控制企业微信桌面端（wxwork.exe / wecom.exe）的上下文抓取",
-                        self.general.chat_context_wecom_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.chat_context_wecom_enabled = !this.general.chat_context_wecom_enabled;
-                            this.save_general_now("企业微信感知开关已实时生效", window, cx);
-                        },
-                    ))
-                    .child(hairline(p))
-                    .child(choice_row(
-                        "聊天提取方式",
-                        "本地 OCR 零 Token 消耗；云端视觉 LLM 识别角色与多轮对话更准确",
-                        &[("local_ocr", "本地 OCR"), ("cloud_llm", "云端视觉 LLM")],
-                        &self.general.chat_context_capture_mode,
-                        p,
-                        cx,
-                        |this, val, window, cx| {
-                            this.general.chat_context_capture_mode = val.to_string();
-                            this.save_general_now("聊天提取方式已实时生效", window, cx);
-                        },
-                    )),
-            ))
             .into_any_element()
     }
 
@@ -230,7 +173,8 @@ impl SettingsWindowView {
             ("Enter / Shift+Enter", "自动粘贴 / 纯文本粘贴"),
             ("Tab", "在「历史」与「收藏」之间切换"),
             ("F2 / Alt+T", "快速编辑备注 / 标签"),
-            ("Alt+D", "切换常规抽屉视图与 320×450 Mini 视图"),
+            ("Alt+D / Ctrl+M", "快捷切换 320×450 ↔ 480×560 尺寸"),
+            ("? / F1", "打开主面板快捷键速查浮层"),
             ("Esc", "逐层返回（关弹窗 → 清搜索 → 隐藏到托盘）"),
         ];
 
@@ -360,7 +304,7 @@ impl SettingsWindowView {
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-col-en", "自托管分析收集（Collector）", "将剪贴板与聊天上下文同步上报至你的自托管分析服务", self.collector.enabled, p, cx, |t, _, cx| { t.collector.enabled = !t.collector.enabled; cx.notify(); }))
+                    .child(toggle_row("st-col-en", "自托管分析收集（Collector）", "将剪贴板记录同步上报至你的自托管分析服务", self.collector.enabled, p, cx, |t, _, cx| { t.collector.enabled = !t.collector.enabled; cx.notify(); }))
                     .child(labeled_input("上报端点 URL", &self.collector_endpoint, "st-col-url", p))
                     .child(labeled_secret_input("认证 Token", &self.collector_token, "st-col-tok", p))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
@@ -374,7 +318,6 @@ impl SettingsWindowView {
                 v_flex().w_full().gap(px(8.))
                     .child(div().text_size(px(13.)).font_semibold().text_color(p.text_primary).child("分享中继（Share Relay）"))
                     .child(labeled_input("中继服务 URL (留空使用默认 https://qollect-share.zongqir.com)", &self.share_relay_url, "st-sh-url", p))
-                    .child(toggle_row("st-sh-nonascii", "强制上传非 ASCII 长文本", "避免中文二维码过密难以扫码", self.share.force_upload_non_ascii_text, p, cx, |t, _, cx| { t.share.force_upload_non_ascii_text = !t.share.force_upload_non_ascii_text; cx.notify(); }))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
                         .child(action_pill("st-sh-test", "测试 /healthz", false, p, cx, |t, w, cx| t.save_or_test_share(true, w, cx)))
                         .child(action_pill("st-sh-save", "保存分享配置", true, p, cx, |t, w, cx| t.save_or_test_share(false, w, cx)))),
@@ -419,18 +362,6 @@ impl SettingsWindowView {
                     .child(
                         h_flex().w_full().justify_between().items_center().gap(px(8.))
                             .child(v_flex().gap(px(2.))
-                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child("备份与迁移（JSON）"))
-                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("导出至数据目录/backups，或从最新备份去重导入")))
-                            .child(
-                                h_flex().gap(px(6.))
-                                    .child(action_pill("st-export-json", "导出备份", false, p, cx, |t, w, cx| t.export_backup_json(w, cx)))
-                                    .child(action_pill("st-import-json", "导入最新备份", false, p, cx, |t, w, cx| t.import_latest_backup_json(w, cx))),
-                            ),
-                    )
-                    .child(hairline(p))
-                    .child(
-                        h_flex().w_full().justify_between().items_center().gap(px(8.))
-                            .child(v_flex().gap(px(2.))
                                 .child(div().text_size(px(12.5)).text_color(p.danger_fg).child("清空全部数据"))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("永久清除本地全部剪贴板历史、收藏与图片缓存（需二次确认）")))
                             .child(
@@ -459,6 +390,64 @@ impl SettingsWindowView {
                         .child(div().flex_1().child(labeled_input("最大保留条数", &self.cleanup_max_items_input, "st-clean-max", p)))
                         .child(div().flex_1().child(labeled_input("最长保留天数", &self.cleanup_max_days_input, "st-clean-days", p))))
                     .child(h_flex().w_full().justify_end().child(action_pill("st-clean-save", "保存清理策略", true, p, cx, |t, w, cx| t.save_cleanup_policy(w, cx)))),
+            ))
+            .into_any_element()
+    }
+
+    pub(super) fn render_about_tab(
+        &self,
+        p: &MacHudPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cur = env!("QOLLECT_APP_VERSION");
+        let avail = self.handles.available_update();
+        let prog = self.update_progress;
+        let pct = prog.and_then(|(d, tot)| tot.filter(|&t| t > 0).map(|t| ((d as f64 / t as f64) * 100.0).clamp(0.0, 100.0)));
+        v_flex()
+            .w_full()
+            .gap(px(12.))
+            .child(section_heading("关于与更新", "版本信息、R2 静默检查与 SHA-256 校验原地升级", p))
+            .child(card_shell(
+                p,
+                v_flex().w_full().gap(px(10.))
+                    .child(h_flex().w_full().justify_between().items_center()
+                        .child(v_flex().gap(px(2.))
+                            .child(div().text_size(px(13.5)).font_semibold().text_color(p.text_primary).child(format!("Qollect Native GPUI v{cur}")))
+                            .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("零 WebView2 纯 Rust 原生剪贴板引擎 · 托盘休眠约 2 MB")))
+                        .child(action_pill(
+                            "st-upd-check",
+                            if self.update_checking { "检查中..." } else { "检查更新" },
+                            avail.is_none(),
+                            p,
+                            cx,
+                            |t, w, cx| t.check_for_updates_now(w, cx),
+                        )))
+                    .when_some(self.update_status.clone(), |c, s| c.child(div().text_size(px(11.5)).text_color(p.accent).child(s)))
+                    .when_some(self.update_error.clone(), |c, e| c.child(div().text_size(px(11.5)).text_color(p.danger_fg).child(e)))
+                    .when_some(avail, |c, m| {
+                        c.child(hairline(p))
+                            .child(div().text_size(px(12.5)).font_semibold().text_color(p.text_primary).child(format!("新版本可用：v{}", m.version)))
+                            .when(!m.notes.trim().is_empty(), |col| col.child(div().text_size(px(11.5)).text_color(p.text_secondary).child(m.notes.clone())))
+                            .when_some(prog, |col, (d, tot)| {
+                                let mb = d as f64 / (1024.0 * 1024.0);
+                                let info = match (tot, pct) {
+                                    (Some(t), Some(pc)) => format!("{mb:.1} / {:.1} MB ({pc:.0}%)", t as f64 / (1024.0 * 1024.0)),
+                                    _ => format!("{mb:.1} MB"),
+                                };
+                                col.child(v_flex().w_full().gap(px(4.))
+                                    .child(div().w_full().h(px(6.)).rounded(px(99.)).bg(p.chip_bg).overflow_hidden()
+                                        .child(div().h_full().rounded(px(99.)).bg(p.accent).w(gpui_kit::relative(pct.unwrap_or(15.0) as f32 / 100.0))))
+                                    .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(info)))
+                            })
+                            .child(h_flex().w_full().justify_end().child(action_pill(
+                                "st-upd-install",
+                                if self.update_downloading { "下载并校验中..." } else { "一键下载并安装" },
+                                true,
+                                p,
+                                cx,
+                                |t, w, cx| t.download_and_install_update(w, cx),
+                            )))
+                    }),
             ))
             .into_any_element()
     }

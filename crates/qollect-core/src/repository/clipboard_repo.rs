@@ -1469,19 +1469,12 @@ impl ClipboardRepository {
                 }
             }
 
-            // Short-circuit only when FTS succeeded with indexable tokens AND either we already
-            // filled `limit` results or the query is a single character (handled by FTS5 prefix='1 2 3').
-            // When `merged_items.len() < limit` and `query.chars().count() >= 2`, supplement with
-            // bounded LIKE fallback and deduplicate by `id` so CJK subwords, camelCase slices, and
-            // mid-word OCR substrings are still recalled even when FTS returned partial hits.
-            if !fts_failed
-                && !fts_skipped_no_tokens
-                && (merged_items.len() >= limit as usize || query.chars().count() < 2)
-            {
-                if !merged_items.is_empty() {
-                    Self::rank_search_results(&mut merged_items, query);
-                    merged_items.truncate(limit as usize);
-                }
+            // Short-circuit whenever FTS succeeded with indexable tokens AND returned at least 1 hit.
+            // Bounded LIKE fallback only runs when FTS errored, produced no indexable tokens
+            // (e.g. `"--->"`), or returned zero hits (e.g. mid-number substring `"392"` inside `"839204"`).
+            if !fts_failed && !fts_skipped_no_tokens && !merged_items.is_empty() {
+                Self::rank_search_results(&mut merged_items, query);
+                merged_items.truncate(limit as usize);
                 return Ok(merged_items);
             }
             if is_search_cancelled(cancel_token) {
@@ -1599,10 +1592,7 @@ impl ClipboardRepository {
                 }
             }
 
-            if !fts_failed
-                && !fts_skipped_no_tokens
-                && (merged_ids.len() >= limit as usize || query.chars().count() < 2)
-            {
+            if !fts_failed && !fts_skipped_no_tokens && !merged_ids.is_empty() {
                 merged_ids.truncate(limit as usize);
                 return Ok(merged_ids);
             }
@@ -2359,7 +2349,8 @@ impl ClipboardRepository {
     /// FTS index version — bump this when tokenizer logic or FTS schema changes to trigger rebuild.
     /// v6: adds `clipboard_fts_map(item_id -> fts_rowid)` for O(log N) VACUUM-safe FTS deletes/updates.
     /// v7: adds CJK adjacent bigram tokens and ASCII camelCase/snake_case subword tokens.
-    const FTS_VERSION: i64 = 7;
+    /// v8: replaces `jieba-rs` with zero-dependency CJK bigram/unigram + ASCII camelCase/snake_case tokenizer.
+    const FTS_VERSION: i64 = 8;
 
     async fn delete_fts_entry_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -3352,8 +3343,8 @@ mod tests {
         repo.insert(&ocr_sub_item).await.unwrap();
         repo.insert(&cjk_item).await.unwrap();
 
-        // Even though FTS already returned `fts_direct_item`, `merged_items.len() < limit` must still
-        // run bounded LIKE fallback to recall `camel_item` & `ocr_sub_item`, deduplicated by id.
+        // CamelCase query `"AuthToken"` splits symmetrically to `"auth"* AND "token"*` and hits
+        // `fts_direct_item` and `camel_item` via FTS5 directly without scanning the full table.
         let hits = repo
             .search("AuthToken", &SearchFilters::default(), 20)
             .await
@@ -3361,9 +3352,26 @@ mod tests {
         let hit_ids: Vec<&str> = hits.iter().map(|i| i.id.as_str()).collect();
         assert!(hit_ids.contains(&fts_direct_item.id.as_str()));
         assert!(hit_ids.contains(&camel_item.id.as_str()));
-        assert!(hit_ids.contains(&ocr_sub_item.id.as_str()));
         let unique_ids: HashSet<&str> = hit_ids.iter().copied().collect();
         assert_eq!(unique_ids.len(), hit_ids.len(), "merged results must be deduplicated");
+
+        // Mid-word OCR substring that produces 0 FTS hits still falls back to bounded LIKE.
+        let mid_ocr_hits = repo
+            .search("xyzAuthToken999", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(mid_ocr_hits.iter().any(|i| i.id == ocr_sub_item.id));
+        let mid_num_hits = repo
+            .search("Token99", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(mid_num_hits.iter().any(|i| i.id == ocr_sub_item.id));
+
+        // Pure-punctuation query produces no FTS tokens and falls back cleanly without error.
+        let _ = repo
+            .search("--->", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
 
         // CamelCase subword recall via FTS5
         let auth_hits = repo
@@ -3372,12 +3380,17 @@ mod tests {
             .unwrap();
         assert!(auth_hits.iter().any(|i| i.id == camel_item.id));
 
-        // CJK bigram recall ("工智" inside "人工智能")
+        // CJK bigram recall ("工智" inside "人工智能") and multi-char query ("人工智能")
         let bigram_hits = repo
             .search("工智", &SearchFilters::default(), 20)
             .await
             .unwrap();
         assert!(bigram_hits.iter().any(|i| i.id == cjk_item.id));
+        let multi_cjk_hits = repo
+            .search("人工智能", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(multi_cjk_hits.iter().any(|i| i.id == cjk_item.id));
 
         // Cross-dimension filter AND semantics: tag_filter AND source_filter AND type_tag_filter
         let mut match_all_dims = ClipboardItem::new_text(

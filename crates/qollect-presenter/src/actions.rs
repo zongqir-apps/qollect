@@ -49,8 +49,6 @@ pub enum PresenterAction {
     ClearTagFilters,
     /// Consume a trailing `#prefix` in search input and promote `tag` into `selected_tags`.
     ApplyInlineTagSuggestion { tag: String },
-    /// Toggle `is_pinned` (`Workbench` pin filter) on the active stream.
-    ToggleWorkbenchPinnedFilter,
     /// Reset active stream's search query and structured filters.
     ClearActiveFilters,
     /// Expand pagination window (`DEFAULT_PAGE_SIZE` increment up to `MAX_PAGE_LIMIT`).
@@ -103,8 +101,6 @@ pub enum PresenterAction {
     },
     /// Toggle `Collection` favorite (`is_favorite`) on focused card or specific item ID.
     ToggleCollectionFavorite { item_id: Option<String> },
-    /// Toggle `Workbench` pin (`is_pinned`) on focused card or specific item ID.
-    ToggleWorkbenchPin { item_id: Option<String> },
     /// Copy a specific item to system clipboard without hiding the HUD or auto-pasting.
     CopyItemOnly {
         item_id: String,

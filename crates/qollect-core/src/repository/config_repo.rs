@@ -2,7 +2,6 @@ use crate::ai::AIConfig;
 use crate::config::secure_store::{seal_json, unseal_json};
 use crate::config::GeneralConfig;
 use crate::config::CollectorConfig;
-use crate::mcp::McpConfig;
 use crate::ocr::OcrConfig;
 use crate::share::ShareConfig;
 use crate::email::EmailRelayConfig;
@@ -190,48 +189,6 @@ impl ConfigRepository {
                     Ok(None)
                 }
             }
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// 保存 MCP 配置
-    pub async fn save_mcp_config(&self, config: &McpConfig) -> Result<(), sqlx::Error> {
-        let value = encode_config_value(config, true)?;
-        let now = chrono::Utc::now().timestamp();
-
-        sqlx::query(
-            r#"
-            INSERT INTO app_config (key, value, updated_at)
-            VALUES ('mcp_config', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
-            "#,
-        )
-        .bind(&value)
-        .bind(now)
-        .bind(&value)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    /// 加载 MCP 配置
-    pub async fn load_mcp_config(&self) -> Result<Option<McpConfig>, sqlx::Error> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT value FROM app_config WHERE key = 'mcp_config'")
-                .fetch_optional(&self.pool)
-                .await?;
-
-        if let Some((value,)) = row {
-            let (decoded_value, was_plaintext) = decode_config_value_with_status(&value, true)?;
-            let config: McpConfig = serde_json::from_str(&decoded_value)
-                .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-            if was_plaintext {
-                let _ = self.save_mcp_config(&config).await;
-            }
-            Ok(Some(config))
         } else {
             Ok(None)
         }

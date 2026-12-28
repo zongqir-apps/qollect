@@ -26,6 +26,7 @@ pub enum ShareModalPhase {
         filename: Option<String>,
         payload_bytes: usize,
         relay_base_url: String,
+        can_fallback_local_qr: bool,
     },
     Uploading {
         filename: Option<String>,
@@ -69,6 +70,7 @@ impl ShareModalState {
 pub enum ShareModalEvent {
     Close,
     ConfirmUpload,
+    UseLocalQr,
     RetryPrepare,
     CopyPayload,
     SwitchToEmail,
@@ -86,6 +88,7 @@ fn format_bytes_human(bytes: usize) -> String {
 
 pub fn render_share_modal<V: 'static, F>(
     modal: &ShareModalState,
+    corner_r: f32,
     palette: &MacHudPalette,
     cx: &mut Context<V>,
     on_event: F,
@@ -193,8 +196,10 @@ where
             filename,
             payload_bytes,
             relay_base_url,
+            can_fallback_local_qr,
         } => {
             let on_confirm = on_event.clone();
+            let on_local_qr = on_event.clone();
             let on_email = on_event.clone();
             let on_cancel = on_event.clone();
             let type_label = match content_type.as_str() {
@@ -235,8 +240,8 @@ where
                             div()
                                 .text_size(px(11.))
                                 .text_color(palette.text_secondary)
-                                .child(if content_type == "text" && *payload_bytes <= 450 {
-                                    "已开启「强制上传非 ASCII 长文本」，为避免中文二维码过密难以扫码，将先在本地用随机 256 位密钥加密，再上传密文至中继生成精简链接二维码，服务器无法解密。"
+                                .child(if *can_fallback_local_qr {
+                                    "非 ASCII 长文本默认先在本地用随机 256 位密钥加密，再上传密文至中继生成精简短链二维码（避免中文二维码过密难扫）。服务器无法解密，如希望纯离线也可改用离线二维码。"
                                 } else {
                                     "内容超过本地二维码容量（450B）或属于图片/文件。点击确认后，先在本地用随机 256 位密钥加密，再上传密文至中继，解密密钥仅保存在链接 # 后，服务器无法解密。"
                                 }),
@@ -277,14 +282,28 @@ where
                         .gap(px(6.))
                         .justify_between()
                         .items_center()
-                        .child(modal_btn(
-                            "btn-share-fallback-email",
-                            "改用发到邮箱",
-                            false,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_email(v, ShareModalEvent::SwitchToEmail, w, cx),
-                        ))
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .when(*can_fallback_local_qr, |row| {
+                                    row.child(modal_btn(
+                                        "btn-share-local-qr",
+                                        "改用离线二维码",
+                                        false,
+                                        palette,
+                                        cx,
+                                        move |v, w, cx| on_local_qr(v, ShareModalEvent::UseLocalQr, w, cx),
+                                    ))
+                                })
+                                .child(modal_btn(
+                                    "btn-share-fallback-email",
+                                    "改用发到邮箱",
+                                    false,
+                                    palette,
+                                    cx,
+                                    move |v, w, cx| on_email(v, ShareModalEvent::SwitchToEmail, w, cx),
+                                )),
+                        )
                         .child(
                             h_flex()
                                 .gap(px(6.))
@@ -467,6 +486,7 @@ where
         .absolute()
         .inset_0()
         .size_full()
+        .rounded(px(corner_r))
         .bg(rgba_alpha(0x000000, if palette.is_dark { 0.42 } else { 0.20 }))
         .flex()
         .items_center()

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use gpui_kit::component::{Icon, Theme, ThemeMode};
 use gpui_kit::{App, AppContext as _, BoxShadow, Hsla, SharedString, Styled as _, Window, px, rgba};
 
-pub const MIN_GLASS_OPACITY: f32 = 0.72;
+pub const MIN_GLASS_OPACITY: f32 = 0.40;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
 pub const DEFAULT_GLASS_OPACITY: f32 = 0.98;
 
@@ -212,13 +212,15 @@ pub struct MacHudPalette {
 impl MacHudPalette {
     pub fn resolve(is_dark: bool, raw_glass_opacity: f32) -> Self {
         let g = raw_glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
+        let drawer_a = (0.55 + g * 0.45).clamp(0.73, 1.0);
         if is_dark {
+            let card_a = (0.30 + g * 0.64).clamp(0.55, 0.94);
             Self {
                 is_dark: true,
                 window_bg: rgba_alpha(0x1E1E22, g * 0.96),
                 window_border: rgba_alpha(0xFFFFFF, 0.10),
-                drawer_bg: rgba_alpha(0x28282E, 0.99),
-                input_bg: rgba_alpha(0x2A2A2F, 0.92),
+                drawer_bg: rgba_alpha(0x28282E, drawer_a),
+                input_bg: rgba_alpha(0x2A2A2F, (0.45 + g * 0.47).clamp(0.64, 0.92)),
                 input_border: rgba_alpha(0xFFFFFF, 0.11),
                 hairline: rgba_alpha(0xFFFFFF, 0.06),
                 icon_circle_bg: rgba_alpha(0xFFFFFF, 0.08),
@@ -226,7 +228,7 @@ impl MacHudPalette {
                 row_hover_bg: rgba_alpha(0xFFFFFF, 0.045),
                 row_focused_bg: rgba_alpha(0x0A84FF, 0.12),
                 row_selected_bg: rgba_alpha(0x83D84A, 0.16),
-                collection_card_bg: rgba_alpha(0x2A2A30, 0.94),
+                collection_card_bg: rgba_alpha(0x2A2A30, card_a),
                 collection_card_border: rgba_alpha(0xFFFFFF, 0.08),
                 hover_pill_bg: rgba_alpha(0xFFFFFF, 0.08),
                 chip_bg: rgba_alpha(0xFFFFFF, 0.07),
@@ -247,11 +249,12 @@ impl MacHudPalette {
                 card_shadow: rgba_alpha(0x000000, 0.20),
             }
         } else {
+            let card_a = (0.35 + g * 0.63).clamp(0.60, 0.98);
             Self {
                 is_dark: false,
                 window_bg: rgba_alpha(0xFFFFFF, g * 0.98),
                 window_border: rgba_alpha(0x000000, 0.085),
-                drawer_bg: rgba_alpha(0xFFFFFF, 1.0),
+                drawer_bg: rgba_alpha(0xFFFFFF, drawer_a),
                 input_bg: rgba_alpha(0x000000, 0.028),
                 input_border: rgba_alpha(0x000000, 0.075),
                 hairline: rgba_alpha(0x000000, 0.045),
@@ -260,7 +263,7 @@ impl MacHudPalette {
                 row_hover_bg: rgba_alpha(0x000000, 0.022),
                 row_focused_bg: rgba_alpha(0x007AFF, 0.042),
                 row_selected_bg: rgba_alpha(0x83D84A, 0.12),
-                collection_card_bg: rgba_alpha(0xFFFDF8, 0.98),
+                collection_card_bg: rgba_alpha(0xFFFDF8, card_a),
                 collection_card_border: rgba_alpha(0x000000, 0.07),
                 hover_pill_bg: rgba_alpha(0x000000, 0.048),
                 chip_bg: rgba_alpha(0x000000, 0.042),
@@ -394,7 +397,8 @@ impl QuickNoteThemeId {
     }
 
     pub fn resolve(self, is_dark: bool, glass_opacity: f32) -> (Hsla, Hsla, Hsla) {
-        let a = (glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) * 0.98).min(1.0);
+        let g = glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
+        let a = (0.50 + g * 0.50).clamp(0.70, 0.98);
         if is_dark {
             match self {
                 Self::Default => (rgba_alpha(0x1E1E22, a), rgba_alpha(0xF5F5F7, 1.0), rgba_alpha(0xA1A1A6, 1.0)),

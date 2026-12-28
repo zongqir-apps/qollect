@@ -959,7 +959,7 @@ mod hud_wndproc_guard {
         }
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let logical_w = (cw as f32) * 96.0 / dpi;
-        let radius_dip = if logical_w <= 360.0 {
+        let radius_dip = if logical_w < 380.0 {
             WIN10_MINI_CORNER_RADIUS_DIP
         } else {
             WIN10_CORNER_RADIUS_DIP
@@ -967,8 +967,8 @@ mod hud_wndproc_guard {
         let diam = ((radius_dip * 2.0) * dpi / 96.0).round() as i32;
         let x1 = tl.x - wr.left;
         let y1 = tl.y - wr.top;
-        let x2 = x1 + cw + 1;
-        let y2 = y1 + ch + 1;
+        let x2 = x1 + cw;
+        let y2 = y1 + ch;
         let hrgn = CreateRoundRectRgn(x1, y1, x2, y2, diam, diam);
         if !hrgn.is_invalid() && SetWindowRgn(hwnd, Some(hrgn), true) == 0 {
             let _ = DeleteObject(hrgn.into());
@@ -1194,5 +1194,30 @@ pub fn hud_window_corner_radius_px() -> f32 {
     #[cfg(not(target_os = "windows"))]
     {
         10.0
+    }
+}
+
+/// Launch a verified Windows Inno Setup installer detached from the current process tree
+/// (`/SILENT /NORESTART /CLOSEAPPLICATIONS`) so Qollect can exit cleanly right after.
+pub fn launch_silent_windows_installer(installer_path: &std::path::Path) -> Result<(), String> {
+    if !installer_path.is_file() {
+        return Err(format!("安装文件不存在: {}", installer_path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::process::Command::new(installer_path)
+            .args(["/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS"])
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| format!("启动静默安装器失败: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = installer_path;
+        Err("当前平台不支持自动运行 Windows 安装包".to_string())
     }
 }

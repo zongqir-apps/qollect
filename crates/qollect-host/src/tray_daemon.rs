@@ -21,7 +21,6 @@ pub enum TrayDaemonEvent {
     ToggleDensity,
     TogglePauseRecording,
     OpenSettings,
-    LockApp,
     QuitApp,
 }
 
@@ -33,7 +32,6 @@ pub struct TrayMenuSnapshot {
     pub is_hud_visible: bool,
     pub is_paused: bool,
     pub is_mini_density: bool,
-    pub can_lock: bool,
 }
 
 impl Default for TrayMenuSnapshot {
@@ -44,7 +42,6 @@ impl Default for TrayMenuSnapshot {
             is_hud_visible: false,
             is_paused: false,
             is_mini_density: false,
-            can_lock: false,
         }
     }
 }
@@ -55,7 +52,6 @@ pub struct TrayMenuLabels {
     pub toggle_density: String,
     pub toggle_pause: String,
     pub open_settings: String,
-    pub lock_app: String,
     pub quit_app: String,
 }
 
@@ -113,12 +109,6 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
         "Settings...".to_string()
     };
 
-    let lock_app = if is_zh {
-        "立即锁定".to_string()
-    } else {
-        "Lock App".to_string()
-    };
-
     let quit_app = if is_zh {
         "退出 Qollect".to_string()
     } else {
@@ -130,7 +120,6 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
         toggle_density,
         toggle_pause,
         open_settings,
-        lock_app,
         quit_app,
     }
 }
@@ -274,6 +263,10 @@ impl TrayDaemonHandle {
 
     pub fn wake_coordinator(&self) {
         self.inner.event_notify.notify_one();
+    }
+
+    pub fn request_graceful_quit(&self) {
+        self.inner.enqueue_event(TrayDaemonEvent::QuitApp);
     }
 
     pub fn drain_events(&self) -> Vec<TrayDaemonEvent> {
@@ -443,13 +436,12 @@ mod imp_win32 {
     const CMD_TOGGLE_HUD: usize = 1001;
     const CMD_TOGGLE_DENSITY: usize = 1002;
     const CMD_TOGGLE_PAUSE: usize = 1003;
-    const CMD_LOCK_APP: usize = 1004;
     const CMD_QUIT_APP: usize = 1005;
     const CMD_OPEN_SETTINGS: usize = 1006;
 
-    const ACTIVE_PNG_BYTES: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
+    const ACTIVE_PNG_BYTES: &[u8] = include_bytes!("../assets/icon-32x32.png");
     const PAUSED_PNG_BYTES: &[u8] =
-        include_bytes!("../../../src-tauri/icons/icon-disconnected-32.png");
+        include_bytes!("../assets/icon-disconnected-32.png");
 
     struct DaemonThreadContext {
         shared: Arc<SharedDaemonState>,
@@ -684,7 +676,6 @@ mod imp_win32 {
                 CMD_TOGGLE_DENSITY => Some(TrayDaemonEvent::ToggleDensity),
                 CMD_TOGGLE_PAUSE => Some(TrayDaemonEvent::TogglePauseRecording),
                 CMD_OPEN_SETTINGS => Some(TrayDaemonEvent::OpenSettings),
-                CMD_LOCK_APP if snap.can_lock => Some(TrayDaemonEvent::LockApp),
                 CMD_QUIT_APP => Some(TrayDaemonEvent::QuitApp),
                 _ => None,
             };

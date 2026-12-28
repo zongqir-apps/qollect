@@ -57,6 +57,7 @@ pub enum PreparedShareModal {
         filename: Option<String>,
         payload_bytes: usize,
         relay_base_url: String,
+        can_fallback_local_qr: bool,
     },
 }
 
@@ -331,7 +332,6 @@ impl QollectPresenter {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在或已被删除".to_string())?;
         let image_dir = self.manager.image_dir().to_path_buf();
-        let share_cfg = self.manager.load_share_config().await.unwrap_or_default();
         let full_for_task = full.clone();
         let (raw, relay_type, filename, is_local_qr) =
             tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String, Option<String>, bool), String> {
@@ -372,7 +372,7 @@ impl QollectPresenter {
                     full_for_task.content.as_deref(),
                     img_bytes,
                     img_ext.as_deref(),
-                    share_cfg.force_upload_non_ascii_text,
+                    true,
                 )
                 .map_err(|e| e.to_string())?;
                 match prepared.method {
@@ -426,13 +426,27 @@ impl QollectPresenter {
             });
         }
 
+        let can_fallback_local_qr =
+            qollect_core::share::service::can_fallback_to_local_qr(&relay_type, raw.len());
         Ok(PreparedShareModal::NeedsPrivacyConfirm {
             item_id: full.id,
             content_type: relay_type,
             filename,
             payload_bytes: raw.len(),
             relay_base_url,
+            can_fallback_local_qr,
         })
+    }
+
+    /// Generate an offline local QR code on explicit user fallback (`<= 450B` text only).
+    pub async fn prepare_local_qr_fallback(&self, item_id: &str) -> Result<PreparedShareModal, String> {
+        let (full, raw, relay_type, _, _) = self.extract_share_payload(item_id).await?;
+        if !qollect_core::share::service::can_fallback_to_local_qr(&relay_type, raw.len()) {
+            return Err("当前内容超出离线二维码 450B 容量上限".to_string());
+        }
+        let text = full.content.unwrap_or_else(|| String::from_utf8_lossy(&raw).to_string());
+        let qr_png_bytes = generate_qr_png_bytes(&text).map_err(|e| e.to_string())?;
+        Ok(PreparedShareModal::LocalQr { qr_png_bytes, text })
     }
 
     /// Execute AES-256-GCM local encryption + HTTPS E2EE relay upload after user privacy consent.
@@ -768,17 +782,6 @@ impl QollectPresenter {
                     }
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
-                self.reload_stream_into_state(&mut state, false).await?;
-                self.publish_snapshot(&mut state).await;
-            }
-
-            PresenterAction::ToggleWorkbenchPinnedFilter => {
-                {
-                    let filter = state.active_filter_mut();
-                    filter.workbench_pinned_only = !filter.workbench_pinned_only;
-                    filter.page_limit = DEFAULT_PAGE_SIZE;
-                }
-                state.session_unfavorited_ids.clear();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
             }
@@ -1244,33 +1247,6 @@ impl QollectPresenter {
                                 .retain(|(id, _)| id != &target_id);
                         }
                     }
-                    state.cached_full_focused = None;
-                    self.reload_stream_into_state(&mut state, true).await?;
-                    self.publish_snapshot(&mut state).await;
-                }
-            }
-
-            PresenterAction::ToggleWorkbenchPin { item_id } => {
-                if let Some(target_id) = resolve_action_target_id(&state, item_id) {
-                    let mut full = self.resolve_full_item_by_id(&state, &target_id).await?;
-                    full.is_pinned = !full.is_pinned;
-                    full.content_updated = false;
-                    if full.is_pinned {
-                        full.pinned_at = Some((self.now_fn)());
-                        if full.workbench_id.is_none() {
-                            if let Ok(default_wb) =
-                                self.manager.ensure_default_workbench_id().await
-                            {
-                                full.workbench_id = Some(default_wb);
-                            }
-                        }
-                    } else {
-                        full.pinned_at = None;
-                    }
-                    self.manager
-                        .update_item(&full)
-                        .await
-                        .map_err(|e| e.to_string())?;
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(&mut state, true).await?;
                     self.publish_snapshot(&mut state).await;
@@ -1857,11 +1833,7 @@ impl QollectPresenter {
 
         let tag_facets = self
             .manager
-            .get_tag_facets(
-                120,
-                surface == SurfaceMode::Collection,
-                filter.workbench_pinned_only,
-            )
+            .get_tag_facets(120, surface == SurfaceMode::Collection, false)
             .await
             .unwrap_or_default();
         let available_tags: Vec<String> = tag_facets.iter().map(|f| f.tag.clone()).collect();
@@ -2008,9 +1980,6 @@ impl QollectPresenter {
         &self,
         state: &mut PresenterState,
     ) -> Option<PreviewViewModel> {
-        if state.density == WindowDensity::Mini {
-            return None;
-        }
         let idx = state.focused_index?;
         let light_item = state.raw_items.get(idx)?.clone();
 
@@ -2396,7 +2365,6 @@ fn project_card_model(
         user_note: item.user_note.clone(),
         code_language: item.code_language.clone(),
         is_collection_favorite: item.is_favorite,
-        is_workbench_pinned: item.is_pinned,
         is_focused,
         is_selected,
         queue_badge,
@@ -2475,6 +2443,5 @@ fn project_preview_model(
         active_transform_id,
         transformed_preview_text,
         is_collection_favorite: item.is_favorite,
-        is_workbench_pinned: item.is_pinned,
     }
 }

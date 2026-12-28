@@ -231,7 +231,6 @@ pub struct StreamFilterState {
     #[serde(default = "default_tag_match_all")]
     pub tag_match_all: bool,
     pub date_range: Option<(i64, i64)>,
-    pub workbench_pinned_only: bool,
     pub page_limit: usize,
     pub recent_searches: Vec<String>,
 }
@@ -245,7 +244,6 @@ impl Default for StreamFilterState {
             selected_tags: Vec::new(),
             tag_match_all: true,
             date_range: None,
-            workbench_pinned_only: false,
             page_limit: DEFAULT_PAGE_SIZE,
             recent_searches: Vec::new(),
         }
@@ -258,7 +256,6 @@ impl StreamFilterState {
             || self.type_filter != ContentTypeFilter::All
             || !self.selected_tags.is_empty()
             || self.date_range.is_some()
-            || self.workbench_pinned_only
     }
 
     pub fn has_user_applied_filters(&self) -> bool {
@@ -270,7 +267,6 @@ impl StreamFilterState {
             || self.type_filter != ContentTypeFilter::All
             || !self.selected_tags.is_empty()
             || self.date_range.is_some()
-            || self.workbench_pinned_only
     }
 
     pub fn should_use_search_query(&self, surface: SurfaceMode) -> bool {
@@ -333,7 +329,7 @@ impl StreamFilterState {
             source_filter: (!source_filter.is_empty()).then_some(source_filter),
             type_tag_filter: (!type_tag_filter.is_empty()).then_some(type_tag_filter),
             date_range: self.date_range.map(|(start, end)| DateRange { start, end }),
-            is_pinned: self.workbench_pinned_only.then_some(true),
+            is_pinned: None,
             is_favorite: (surface == SurfaceMode::Collection).then_some(true),
             workbench_id: None,
             require_code_language: (self.type_filter == ContentTypeFilter::Code).then_some(true),
@@ -371,7 +367,6 @@ impl StreamFilterState {
         self.type_filter = ContentTypeFilter::All;
         self.selected_tags.clear();
         self.date_range = None;
-        self.workbench_pinned_only = false;
         self.page_limit = DEFAULT_PAGE_SIZE;
     }
 }
@@ -417,8 +412,6 @@ pub struct CardViewModel {
     pub code_language: Option<String>,
     /// Strictly maps to `Collection` (`is_favorite`).
     pub is_collection_favorite: bool,
-    /// Strictly maps to `Workbench` (`is_pinned`).
-    pub is_workbench_pinned: bool,
     pub is_focused: bool,
     pub is_selected: bool,
     /// 1-based paste order badge when `PasteQueueMode` is `Fifo` or `Lifo`.
@@ -459,7 +452,6 @@ pub struct PreviewViewModel {
     pub active_transform_id: Option<TransformRuleId>,
     pub transformed_preview_text: Option<String>,
     pub is_collection_favorite: bool,
-    pub is_workbench_pinned: bool,
 }
 
 /// Immutable, atomic UI snapshot projected by `QollectPresenter` and consumed via `Arc<ViewSnapshot>`.

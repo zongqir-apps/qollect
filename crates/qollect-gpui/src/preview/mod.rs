@@ -44,6 +44,8 @@ impl QollectHudView {
     pub(crate) fn render_indented_preview_drawer(
         &self,
         preview: &PreviewViewModel,
+        is_compact: bool,
+        corner_r: f32,
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -71,17 +73,31 @@ impl QollectHudView {
         let can_reveal = matches!(preview.item_type.as_str(), "image" | "file");
         let delete_armed = self.pending_delete_id.as_deref() == Some(preview.id.as_str());
         let ai_tags_busy = self.in_flight_ai_tag_ids.contains(&preview.id);
+        let top_px = if is_compact { 28.0 } else { 34.0 };
+        let indent_px = if is_compact { 28.0 } else { 58.0 };
+        let inline_tf_cap = if is_compact { 2usize } else { 4usize };
+        let overflow_tfs: Vec<_> = preview.available_transforms.iter().skip(inline_tf_cap).cloned().collect();
+        let has_overflow_menu = !overflow_tfs.is_empty()
+            || (is_compact && (preview.has_raw_formats || can_ai_text || can_open || can_reveal || img_path_opt.is_some()));
+
+        let id_plain_menu = plain_id.clone();
+        let id_open_menu = id_open.clone();
+        let id_reveal_menu = id_reveal.clone();
+        let img_menu = img_path_opt.clone();
+        let sum_menu = sum_str.clone();
+        let id_email_menu = id_email.clone();
 
         v_flex()
             .id("hud-preview-pane")
             .test_support()
             .occlude()
             .absolute()
-            .top(px(34.))
+            .top(px(top_px))
             .bottom_0()
-            .left(px(58.))
+            .left(px(indent_px))
             .right_0()
             .rounded_tl(px(12.))
+            .rounded_br(px(corner_r))
             .bg(palette.drawer_bg)
             .border_l_1()
             .border_t_1()
@@ -489,21 +505,22 @@ impl QollectHudView {
                     .id("hud-preview-transforms")
                     .test_support()
                     .w_full()
-                    .min_h(px(38.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .flex_wrap()
+                    .h(px(if is_compact { 34.0 } else { 38.0 }))
+                    .px(px(if is_compact { 6.0 } else { 10.0 }))
                     .items_center()
                     .justify_between()
-                    .gap(px(3.))
+                    .gap(px(if is_compact { 2.0 } else { 3.0 }))
+                    .overflow_hidden()
                     .border_t_1()
                     .border_color(palette.hairline)
                     .child(
                         h_flex()
-                            .flex_wrap()
+                            .min_w_0()
+                            .flex_1()
                             .items_center()
-                            .gap(px(3.))
-                            .children(preview.available_transforms.iter().take(6).enumerate().map(
+                            .gap(px(if is_compact { 2.0 } else { 3.0 }))
+                            .overflow_hidden()
+                            .children(preview.available_transforms.iter().take(inline_tf_cap).enumerate().map(
                                 |(ix, opt)| {
                                     let rule_id = opt.id;
                                     let is_prev = preview.active_transform_id == Some(rule_id);
@@ -512,16 +529,13 @@ impl QollectHudView {
                                     } else {
                                         format!("转换并复制：{}", opt.label)
                                     };
-                                    self.render_icon_btn_tip(
+                                    self.render_icon_btn_sized(
                                         ("preview-transform-toggle", ix),
                                         transform_rule_icon(rule_id),
                                         tip,
                                         is_prev,
-                                        if is_prev {
-                                            palette.accent
-                                        } else {
-                                            palette.icon_muted
-                                        },
+                                        if is_prev { palette.accent } else { palette.icon_muted },
+                                        is_compact,
                                         palette,
                                         cx.listener(move |this, _, window, cx| {
                                             this.dispatch_intent(
@@ -533,7 +547,7 @@ impl QollectHudView {
                                     )
                                 },
                             ))
-                            .when(preview.has_raw_formats, |row| {
+                            .when(!is_compact && preview.has_raw_formats, |row| {
                                 row.child(self.render_icon_btn_tip(
                                     "btn-preview-plain",
                                     "clipboard-type",
@@ -554,40 +568,40 @@ impl QollectHudView {
                                 ))
                             })
                             .when(can_ai_text, |row| {
-                                row.child(self.render_icon_btn_tip(
+                                row.child(self.render_icon_btn_sized(
                                     "btn-preview-ai-assistant",
                                     "bot",
                                     "AI 随手助手（总结/润色/翻译）",
                                     self.ai_modal.is_some(),
-                                    if self.ai_modal.is_some() {
-                                        palette.accent
-                                    } else {
-                                        palette.icon_muted
-                                    },
+                                    if self.ai_modal.is_some() { palette.accent } else { palette.icon_muted },
+                                    is_compact,
                                     palette,
                                     cx.listener(|this, _, window, cx| {
                                         this.open_ai_assistant_for_preview(window, cx)
                                     }),
                                 ))
-                                .child(self.render_icon_btn_tip(
-                                    "btn-preview-ai-tags",
-                                    if ai_tags_busy { "loader-circle" } else { "sparkles" },
-                                    if ai_tags_busy { "AI 标签生成中..." } else { "AI 自动生成标签与标题" },
-                                    ai_tags_busy,
-                                    if ai_tags_busy { palette.accent } else { palette.icon_muted },
-                                    palette,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.trigger_ai_tags_for_preview(window, cx)
-                                    }),
-                                ))
+                                .when(!is_compact, |r| {
+                                    r.child(self.render_icon_btn_tip(
+                                        "btn-preview-ai-tags",
+                                        if ai_tags_busy { "loader-circle" } else { "sparkles" },
+                                        if ai_tags_busy { "AI 标签生成中..." } else { "AI 自动生成标签与标题" },
+                                        ai_tags_busy,
+                                        if ai_tags_busy { palette.accent } else { palette.icon_muted },
+                                        palette,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.trigger_ai_tags_for_preview(window, cx)
+                                        }),
+                                    ))
+                                })
                             })
                             .when(is_text, |row| {
-                                row.child(self.render_icon_btn_tip(
+                                row.child(self.render_icon_btn_sized(
                                     "btn-preview-edit-raw",
                                     "pencil",
                                     "编辑原文",
                                     false,
                                     palette.icon_muted,
+                                    is_compact,
                                     palette,
                                     cx.listener(move |this, _, window, cx| {
                                         let p = Arc::clone(&this.presenter);
@@ -612,50 +626,46 @@ impl QollectHudView {
                                     }),
                                 ))
                             })
-                            .child(self.render_icon_btn_tip(
+                            .child(self.render_icon_btn_sized(
                                 "btn-preview-note",
                                 "sticky-note",
                                 "编辑备注 (F2)",
                                 preview.user_note.is_some(),
-                                if preview.user_note.is_some() {
-                                    palette.accent
-                                } else {
-                                    palette.icon_muted
-                                },
+                                if preview.user_note.is_some() { palette.accent } else { palette.icon_muted },
+                                is_compact,
                                 palette,
                                 cx.listener(|this, _, window, cx| {
                                     this.dispatch_intent(PresenterAction::RequestQuickNote, window, cx)
                                 }),
                             ))
-                            .child(self.render_icon_btn_tip(
-                                "btn-preview-email",
-                                "mail",
-                                "发到邮箱",
-                                false,
-                                palette.icon_muted,
-                                palette,
-                                cx.listener({
-                                    let sum = sum_str.clone();
-                                    move |this, _, window, cx| {
-                                        this.open_email_modal_for_item(
-                                            id_email.clone(),
-                                            sum.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    }
-                                }),
-                            ))
-                            .child(self.render_icon_btn_tip(
+                            .when(!is_compact, |row| {
+                                row.child(self.render_icon_btn_tip(
+                                    "btn-preview-email",
+                                    "mail",
+                                    "发到邮箱",
+                                    false,
+                                    palette.icon_muted,
+                                    palette,
+                                    cx.listener({
+                                        let sum = sum_str.clone();
+                                        move |this, _, window, cx| {
+                                            this.open_email_modal_for_item(
+                                                id_email.clone(),
+                                                sum.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    }),
+                                ))
+                            })
+                            .child(self.render_icon_btn_sized(
                                 "btn-preview-share",
                                 "share-2",
                                 "生成二维码 / 加密分享",
                                 self.share_modal.is_some(),
-                                if self.share_modal.is_some() {
-                                    palette.accent
-                                } else {
-                                    palette.icon_muted
-                                },
+                                if self.share_modal.is_some() { palette.accent } else { palette.icon_muted },
+                                is_compact,
                                 palette,
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_share_modal_for_item(
@@ -669,61 +679,168 @@ impl QollectHudView {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap(px(3.))
-                            .when_some(img_path_opt, |row, path| {
-                                row.child(self.render_icon_btn_tip(
-                                    "btn-preview-save-img",
-                                    "download",
-                                    "另存原图到下载目录",
-                                    false,
-                                    palette.icon_muted,
-                                    palette,
-                                    cx.listener(move |t, _, w, cx| {
-                                        t.save_image_to_downloads(path.clone(), w, cx);
-                                    }),
-                                ))
+                            .gap(px(if is_compact { 2.0 } else { 3.0 }))
+                            .when(!is_compact, |row| {
+                                row.when_some(img_path_opt, |r, path| {
+                                    r.child(self.render_icon_btn_tip(
+                                        "btn-preview-save-img",
+                                        "download",
+                                        "另存原图到下载目录",
+                                        false,
+                                        palette.icon_muted,
+                                        palette,
+                                        cx.listener(move |t, _, w, cx| {
+                                            t.save_image_to_downloads(path.clone(), w, cx);
+                                        }),
+                                    ))
+                                })
+                                .when(can_open, |r| {
+                                    r.child(self.render_icon_btn_tip(
+                                        "btn-preview-open-target",
+                                        "external-link",
+                                        if preview.item_type == "link" { "在浏览器打开链接" } else { "打开文件" },
+                                        false,
+                                        palette.icon_muted,
+                                        palette,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.dispatch_intent(
+                                                PresenterAction::OpenItemTarget { item_id: id_open.clone() },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .when(can_reveal, |r| {
+                                    r.child(self.render_icon_btn_tip(
+                                        "btn-preview-reveal",
+                                        "folder-open",
+                                        "在文件夹中显示",
+                                        false,
+                                        palette.icon_muted,
+                                        palette,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.dispatch_intent(
+                                                PresenterAction::RevealItemInFolder { item_id: id_reveal.clone() },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
                             })
-                            .when(can_open, |row| {
-                                row.child(self.render_icon_btn_tip(
-                                    "btn-preview-open-target",
-                                    "external-link",
-                                    if preview.item_type == "link" { "在浏览器打开链接" } else { "打开文件" },
-                                    false,
-                                    palette.icon_muted,
+                            .when(has_overflow_menu, |row| {
+                                row.child(self.render_icon_btn_sized(
+                                    "btn-preview-more",
+                                    "ellipsis",
+                                    "更多操作",
+                                    self.more_actions_open,
+                                    if self.more_actions_open { palette.accent } else { palette.icon_muted },
+                                    is_compact,
                                     palette,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dispatch_intent(
-                                            PresenterAction::OpenItemTarget {
-                                                item_id: id_open.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                            .when(can_reveal, |row| {
-                                row.child(self.render_icon_btn_tip(
-                                    "btn-preview-reveal",
-                                    "folder-open",
-                                    "在文件夹中显示",
-                                    false,
-                                    palette.icon_muted,
-                                    palette,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dispatch_intent(
-                                            PresenterAction::RevealItemInFolder {
-                                                item_id: id_reveal.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
+                                    cx.listener(|this, _, _, cx| {
+                                        this.more_actions_open = !this.more_actions_open;
+                                        cx.notify();
                                     }),
                                 ))
                             }),
                     ),
             )
+            .when(self.more_actions_open && has_overflow_menu, |drawer| {
+                let menu_btn = |id: (&'static str, usize), icon: &'static str, lbl: String, on_click: Box<dyn Fn(&mut Self, &mut gpui_kit::Window, &mut Context<Self>)>, cx: &mut Context<Self>| {
+                    h_flex()
+                        .id(id)
+                        .w_full()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_primary)
+                        .hover(|s| s.bg(palette.hover_pill_bg))
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            t.more_actions_open = false;
+                            on_click(t, w, cx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(icon, 12.0, palette.icon_muted))
+                        .child(div().truncate().child(lbl))
+                };
+                let mut rows: Vec<gpui_kit::AnyElement> = Vec::new();
+                for (ix, opt) in overflow_tfs.into_iter().enumerate() {
+                    let rule_id = opt.id;
+                    rows.push(
+                        menu_btn(
+                            ("preview-more-tf", ix),
+                            transform_rule_icon(rule_id),
+                            format!("转换：{}", opt.label),
+                            Box::new(move |t, w, cx| {
+                                t.dispatch_intent(PresenterAction::PreviewAndCopyTransform { rule_id }, w, cx);
+                            }),
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                if is_compact && preview.has_raw_formats {
+                    let pid = id_plain_menu.clone();
+                    rows.push(menu_btn(("preview-more-act", 1), "clipboard-type", "复制纯文本".into(), Box::new(move |t, w, cx| {
+                        t.dispatch_intent(PresenterAction::CopyItemOnly { item_id: pid.clone(), plain_text_only: true }, w, cx);
+                    }), cx).into_any_element());
+                }
+                if is_compact && can_ai_text {
+                    rows.push(menu_btn(("preview-more-act", 2), "sparkles", "AI 生成标签".into(), Box::new(|t, w, cx| {
+                        t.trigger_ai_tags_for_preview(w, cx);
+                    }), cx).into_any_element());
+                    let eid = id_email_menu.clone();
+                    let esum = sum_menu.clone();
+                    rows.push(menu_btn(("preview-more-act", 3), "mail", "发到邮箱".into(), Box::new(move |t, w, cx| {
+                        t.open_email_modal_for_item(eid.clone(), esum.clone(), w, cx);
+                    }), cx).into_any_element());
+                }
+                if is_compact {
+                    if let Some(p) = img_menu.clone() {
+                        rows.push(menu_btn(("preview-more-act", 4), "download", "另存原图".into(), Box::new(move |t, w, cx| {
+                            t.save_image_to_downloads(p.clone(), w, cx);
+                        }), cx).into_any_element());
+                    }
+                    if can_open {
+                        let oid = id_open_menu.clone();
+                        let lbl = if preview.item_type == "link" { "打开链接" } else { "打开文件" };
+                        rows.push(menu_btn(("preview-more-act", 5), "external-link", lbl.into(), Box::new(move |t, w, cx| {
+                            t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: oid.clone() }, w, cx);
+                        }), cx).into_any_element());
+                    }
+                    if can_reveal {
+                        let rid = id_reveal_menu.clone();
+                        rows.push(menu_btn(("preview-more-act", 6), "folder-open", "所在文件夹".into(), Box::new(move |t, w, cx| {
+                            t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: rid.clone() }, w, cx);
+                        }), cx).into_any_element());
+                    }
+                }
+                drawer.child(
+                    v_flex()
+                        .id("hud-preview-more-menu")
+                        .occlude()
+                        .absolute()
+                        .bottom(px(if is_compact { 38.0 } else { 42.0 }))
+                        .right(px(8.))
+                        .w(px(164.))
+                        .p(px(4.))
+                        .gap(px(1.))
+                        .rounded(px(9.))
+                        .bg(palette.drawer_bg)
+                        .border_1()
+                        .border_color(palette.input_border)
+                        .shadow(palette.drawer_shadows())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(rows),
+                )
+            })
     }
 
     fn render_drawer_body(

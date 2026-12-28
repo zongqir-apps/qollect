@@ -4,9 +4,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use qollect_core::ai::AIConfig;
-use qollect_core::chat_context_capture::ChatContextCaptureState;
 use qollect_core::config::GeneralConfig;
-use qollect_core::core::app_lock::AppLockState;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::input_capture::InputCaptureState;
 use qollect_core::ocr::OcrService;
@@ -31,9 +29,7 @@ pub struct BootstrappedRuntime {
     pub data_dir: PathBuf,
     pub manager: Arc<ClipboardManager>,
     pub presenter: Arc<QollectPresenter>,
-    pub app_lock: Arc<AppLockState>,
     pub input_capture: Arc<InputCaptureState>,
-    pub chat_capture: Arc<ChatContextCaptureState>,
     pub general_config: GeneralConfig,
     pub start_minimized: bool,
 }
@@ -71,7 +67,7 @@ impl BootstrappedRuntime {
 
         qollect_host::start_external_window_tracker();
 
-        let (manager, presenter, app_lock, input_capture, chat_capture, general_config) =
+        let (manager, presenter, input_capture, general_config) =
             runtime.block_on(init_core_and_presenter(&app_dir, initial_visible))?;
 
         Ok(Self {
@@ -79,9 +75,7 @@ impl BootstrappedRuntime {
             data_dir: app_dir,
             manager,
             presenter,
-            app_lock,
             input_capture,
-            chat_capture,
             general_config,
             start_minimized: !initial_visible,
         })
@@ -95,9 +89,7 @@ async fn init_core_and_presenter(
     (
         Arc<ClipboardManager>,
         Arc<QollectPresenter>,
-        Arc<AppLockState>,
         Arc<InputCaptureState>,
-        Arc<ChatContextCaptureState>,
         GeneralConfig,
     ),
     String,
@@ -157,9 +149,6 @@ async fn init_core_and_presenter(
         .ok()
         .flatten()
         .unwrap_or_default();
-    // `app_lock` UI is intentionally excluded in GPUI v1; never freeze background capture due to
-    // any stale `lock_password_hash` carried over from a legacy database.
-    let app_lock = Arc::new(AppLockState::new(false));
     qollect_core::platform::clipboard_trait::set_ignore_sensitive_clipboard(
         general_cfg.ignore_sensitive_clipboard_enabled,
     );
@@ -173,7 +162,6 @@ async fn init_core_and_presenter(
         Arc::new(Mutex::new(ai_cfg)),
         Arc::new(Mutex::new(ocr_service)),
         bridge.as_event_sink(),
-        Arc::clone(&app_lock),
     ));
     // GPUI intentionally omits legacy auto-translation UI; suppress background auto-translate
     // so legacy DB configs with `auto_translate_enabled = true` never burn tokens silently.
@@ -187,19 +175,9 @@ async fn init_core_and_presenter(
     }
 
     let input_capture = Arc::new(InputCaptureState::new(general_cfg.input_capture_enabled));
-    let chat_capture = Arc::new(ChatContextCaptureState::new_with_targets(
-        general_cfg.chat_context_capture_enabled,
-        general_cfg.chat_context_wechat_enabled,
-        general_cfg.chat_context_wecom_enabled,
-        general_cfg.chat_context_capture_mode.clone(),
-    ));
     qollect_core::input_capture::start_input_capture_monitor(
         Arc::clone(&manager),
         Arc::clone(&input_capture),
-    );
-    qollect_core::chat_context_capture::start_chat_context_monitor(
-        Arc::clone(&manager),
-        Arc::clone(&chat_capture),
     );
 
     presenter.dispatch(PresenterAction::Initialize).await?;
@@ -207,12 +185,5 @@ async fn init_core_and_presenter(
         .dispatch(PresenterAction::SetPanelVisible(initial_visible))
         .await;
 
-    Ok((
-        manager,
-        presenter,
-        app_lock,
-        input_capture,
-        chat_capture,
-        general_cfg,
-    ))
+    Ok((manager, presenter, input_capture, general_cfg))
 }

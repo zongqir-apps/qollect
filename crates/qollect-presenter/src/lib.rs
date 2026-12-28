@@ -36,7 +36,6 @@ mod tests {
     use async_trait::async_trait;
     use parking_lot::Mutex;
     use qollect_core::ai::AIConfig;
-    use qollect_core::core::app_lock::AppLockState;
     use qollect_core::core::clipboard_manager::ClipboardManager;
     use qollect_core::core::models::{ClipboardContent, ClipboardItem, WindowMetadata};
     use qollect_core::platform::clipboard_trait::{
@@ -137,7 +136,6 @@ mod tests {
             Arc::new(Mutex::new(AIConfig::default())),
             Arc::new(Mutex::new(None)),
             bridge.as_event_sink(),
-            Arc::new(AppLockState::new(false)),
         ));
 
         let presenter = QollectPresenter::with_clock(manager.clone(), Arc::new(move || fixed_now));
@@ -393,8 +391,7 @@ mod tests {
         let snap = harness.presenter.snapshot();
         assert_eq!(snap.surface_mode, SurfaceMode::History);
         assert_eq!(snap.cards.len(), 3);
-        // Verify semantic separation: pin != favorite
-        assert!(snap.cards[0].is_workbench_pinned);
+        // Verify semantic surface: pin_only item is NOT treated as collection favorite
         assert!(!snap.cards[0].is_collection_favorite);
         assert_eq!(snap.cards[0].id, id_pin_only);
 
@@ -439,7 +436,7 @@ mod tests {
         assert_eq!(back_hist.active_filter.selected_tags, vec!["dev"]);
         assert_eq!(back_hist.cards.len(), 2);
 
-        // Clear History filter, then toggle Collection Favorite on `id_plain` and Workbench Pin on `id_fav`
+        // Clear History filter, then toggle Collection Favorite on `id_plain`
         harness
             .presenter
             .dispatch(PresenterAction::ClearActiveFilters)
@@ -452,22 +449,13 @@ mod tests {
             })
             .await
             .unwrap();
-        harness
-            .presenter
-            .dispatch(PresenterAction::ToggleWorkbenchPin {
-                item_id: Some(id_fav.clone()),
-            })
-            .await
-            .unwrap();
 
         let updated = harness.presenter.snapshot();
         let card_plain = updated.cards.iter().find(|c| c.id == id_plain).unwrap();
         assert!(card_plain.is_collection_favorite);
-        assert!(!card_plain.is_workbench_pinned);
 
         let card_fav = updated.cards.iter().find(|c| c.id == id_fav).unwrap();
         assert!(card_fav.is_collection_favorite);
-        assert!(card_fav.is_workbench_pinned);
     }
 
     #[tokio::test]
@@ -557,13 +545,16 @@ mod tests {
             last7_id
         );
 
-        // Switch to Mini density -> preview payload is dropped to save memory/layout work
+        // Switch to Mini density -> preview stays hydrated for unified single-window responsive layout
         harness
             .presenter
             .dispatch(PresenterAction::SetWindowDensity(WindowDensity::Mini))
             .await
             .unwrap();
-        assert!(harness.presenter.snapshot().preview.is_none());
+        assert_eq!(
+            harness.presenter.snapshot().preview.as_ref().unwrap().id,
+            last7_id
+        );
 
         // Test 3-stage Escape:
         // Setup selection + search filter simultaneously

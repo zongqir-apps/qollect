@@ -89,6 +89,7 @@ impl AiModalState {
 
 pub fn render_ai_modal<V: 'static, F>(
     modal: &AiModalState,
+    corner_r: f32,
     palette: &MacHudPalette,
     cx: &mut Context<V>,
     on_event: F,
@@ -115,6 +116,7 @@ where
         .absolute()
         .inset_0()
         .size_full()
+        .rounded(px(corner_r))
         .bg(rgba_alpha(0x000000, if palette.is_dark { 0.42 } else { 0.20 }))
         .flex()
         .items_center()

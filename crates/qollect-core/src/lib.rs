@@ -1,6 +1,5 @@
 pub mod ai;
 pub mod async_rt;
-pub mod chat_context_capture;
 pub mod collector;
 pub mod config;
 pub mod copy_on_select;
@@ -11,12 +10,12 @@ pub mod events;
 pub mod http_client;
 pub mod input_capture;
 pub mod locale;
-pub mod mcp;
 pub mod ocr;
 pub mod platform;
 pub mod repository;
 pub mod share;
 pub mod startup_metrics;
+pub mod updater;
 
 #[cfg(test)]
 mod boundary_tests {
@@ -27,7 +26,6 @@ mod boundary_tests {
     use parking_lot::Mutex;
 
     use crate::ai::AIConfig;
-    use crate::core::app_lock::AppLockState;
     use crate::core::clipboard_manager::ClipboardManager;
     use crate::core::models::{ClipboardContent, WindowMetadata};
     use crate::events::{CoreEvent, RecordingEventSink};
@@ -138,7 +136,6 @@ mod boundary_tests {
             Arc::new(Mutex::new(AIConfig::default())),
             Arc::new(Mutex::new(None)),
             sink.clone(),
-            Arc::new(AppLockState::new(false)),
         );
 
         let meta = WindowMetadata {

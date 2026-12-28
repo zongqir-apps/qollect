@@ -70,7 +70,13 @@ const LOCAL_QR_NON_ASCII_FORCE_UPLOAD_THRESHOLD: usize = 120;
 
 #[cfg(test)]
 fn should_use_local_qr_for_text(text: &str) -> bool {
-    should_use_local_qr_for_text_with_options(text, false)
+    should_use_local_qr_for_text_with_options(text, true)
+}
+
+pub fn can_fallback_to_local_qr(content_type: &str, byte_len: usize) -> bool {
+    matches!(content_type, "text" | "link" | "code")
+        && byte_len > 0
+        && byte_len <= LOCAL_QR_TEXT_LIMIT
 }
 
 fn should_use_local_qr_for_text_with_options(
@@ -121,7 +127,7 @@ pub fn prepare_share_data(
     image_bytes: Option<Vec<u8>>,
     image_ext: Option<&str>,
 ) -> Result<ShareResult, ShareError> {
-    prepare_share_data_with_options(content_type, content, image_bytes, image_ext, false)
+    prepare_share_data_with_options(content_type, content, image_bytes, image_ext, true)
 }
 
 /// Prepare item data for sharing with `ShareConfig.force_upload_non_ascii_text` honored.

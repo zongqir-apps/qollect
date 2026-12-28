@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_force_upload_non_ascii_text() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareConfig {
     #[serde(default)]
@@ -8,7 +12,7 @@ pub struct ShareConfig {
     pub provider: ShareProvider,
     #[serde(default)]
     pub s3_config: Option<S3Config>,
-    #[serde(default)]
+    #[serde(default = "default_force_upload_non_ascii_text")]
     pub force_upload_non_ascii_text: bool,
 }
 
@@ -18,7 +22,7 @@ impl Default for ShareConfig {
             relay_url: None,
             provider: ShareProvider::Relay,
             s3_config: None,
-            force_upload_non_ascii_text: false,
+            force_upload_non_ascii_text: default_force_upload_non_ascii_text(),
         }
     }
 }

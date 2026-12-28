@@ -107,7 +107,7 @@ pub enum TagPickerEvent { Close, ToggleTag(String), PromoteAiTag(String), Trigge
 pub enum TagFilterEvent { ToggleTag(String), ToggleMatchMode, ClearTags }
 
 pub fn render_tag_picker_modal<V: 'static, F>(
-    picker: &TagPickerState, facets: &[TagFacet], palette: &MacHudPalette, cx: &mut Context<V>, on_event: F,
+    picker: &TagPickerState, facets: &[TagFacet], corner_r: f32, palette: &MacHudPalette, cx: &mut Context<V>, on_event: F,
 ) -> AnyElement
 where
     F: Fn(&mut V, TagPickerEvent, &mut Window, &mut Context<V>) + Clone + 'static,
@@ -119,6 +119,7 @@ where
     let (on_bg, on_esc, on_ctrl_enter, on_x, on_ai, on_save) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
 
     div().id("hud-quick-overlay").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full()
+        .rounded(px(corner_r))
         .bg(rgba_alpha(0x000000, if palette.is_dark { 0.36 } else { 0.16 }))
         .flex().items_center().justify_center().px(px(14.))
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, TagPickerEvent::Close, w, cx); }))

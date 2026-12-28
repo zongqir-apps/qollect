@@ -44,7 +44,6 @@ mod tests {
     use gpui_kit::{AppContext as _, Entity, Role, TestAppContext, WindowHandle, px, size};
     use parking_lot::Mutex;
     use qollect_core::ai::AIConfig;
-    use qollect_core::core::app_lock::AppLockState;
     use qollect_core::core::clipboard_manager::ClipboardManager;
     use qollect_core::core::models::{ClipboardContent, ClipboardItem, WindowMetadata};
     use qollect_core::platform::clipboard_trait::{
@@ -68,7 +67,7 @@ mod tests {
 
     const MAX_HUD_SHELL_NON_TEST_LOC: usize = 4_500;
     const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_900;
-    const REAL_32X32_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
+    const REAL_32X32_PNG: &[u8] = include_bytes!("../../qollect-host/assets/icon-32x32.png");
 
     fn ensure_tokio_reactor() -> &'static tokio::runtime::Runtime {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -132,7 +131,6 @@ mod tests {
         clipboard: Arc<RecordingClipboard>,
         shell_host: Arc<RecordingShellHost>,
         manager: Arc<ClipboardManager>,
-        app_lock: Arc<AppLockState>,
         presenter: Arc<QollectPresenter>,
     }
 
@@ -153,7 +151,6 @@ mod tests {
 
         let clipboard = Arc::new(RecordingClipboard::default());
         let shell_host = RecordingShellHost::with_initial_visibility(initial_visible);
-        let app_lock = Arc::new(AppLockState::new(false));
 
         let (manager, presenter) = rt.block_on(async {
             let repo = ClipboardRepository::new(db_path)
@@ -171,7 +168,6 @@ mod tests {
                 Arc::new(Mutex::new(AIConfig::default())),
                 Arc::new(Mutex::new(None)),
                 bridge.as_event_sink(),
-                Arc::clone(&app_lock),
             ));
 
             let fixed_now = 1_775_100_000;
@@ -215,7 +211,6 @@ mod tests {
             clipboard,
             shell_host,
             manager,
-            app_lock,
             presenter,
         }
     }
@@ -384,6 +379,17 @@ mod tests {
         })
         .await;
 
+        // Unified single-window layout: clicking a card in Mini density still opens preview drawer!
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click(("hud-card", 0usize), cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            window.try_find("hud-preview-pane").is_some()
+                && hud.read(cx).snapshot().density == WindowDensity::Mini
+        })
+        .await;
+
         cx.update(|cx| {
             let snap = hud.read(cx).snapshot();
             assert_eq!(snap.surface_mode, SurfaceMode::Collection);
@@ -497,7 +503,6 @@ mod tests {
             Some(hk),
             TrayMenuSnapshot {
                 is_hud_visible: false,
-                can_lock: true,
                 ..TrayMenuSnapshot::default()
             },
         );
@@ -513,7 +518,6 @@ mod tests {
         let shell_for_win = Arc::clone(&rig.shell_host);
         let host_dyn: Arc<dyn HudShellHost> = shell_for_win.clone();
         let manager_for_win = Arc::clone(&rig.manager);
-        let lock_for_win = Arc::clone(&rig.app_lock);
         let tray_for_win = tray_daemon.clone();
 
         let mut hud_opt = None;
@@ -527,8 +531,6 @@ mod tests {
                 host_dyn,
                 None,
                 manager_for_win,
-                lock_for_win,
-                true,
                 Some("Alt+X".to_string()),
                 tray_for_win,
                 None,
@@ -574,12 +576,6 @@ mod tests {
         tray_daemon.push_event(TrayDaemonEvent::ShowHud);
         cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
             rig.shell_host.is_window_visible()
-        })
-        .await;
-
-        tray_daemon.push_event(TrayDaemonEvent::LockApp);
-        cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
-            rig.app_lock.is_locked() && !rig.shell_host.is_window_visible()
         })
         .await;
 

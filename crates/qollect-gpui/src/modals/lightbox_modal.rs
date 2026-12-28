@@ -62,6 +62,7 @@ pub enum LightboxEvent {
 pub fn render_lightbox_modal<V: 'static, F>(
     lb: &LightboxState,
     image_cache: &Entity<RetainAllImageCache>,
+    corner_r: f32,
     _palette: &MacHudPalette,
     window: &Window,
     cx: &mut Context<V>,
@@ -95,7 +96,7 @@ where
     );
 
     div()
-        .id("hud-lightbox-backdrop").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full().bg(rgba_alpha(0x000000, 0.84)).flex().flex_col()
+        .id("hud-lightbox-backdrop").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full().rounded(px(corner_r)).bg(rgba_alpha(0x000000, 0.84)).flex().flex_col()
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, LightboxEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, LightboxEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

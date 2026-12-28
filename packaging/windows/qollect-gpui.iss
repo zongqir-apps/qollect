@@ -58,15 +58,19 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\qollect-gpui.exe"; Description: "Launch Qollect now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\qollect-gpui.exe"; Flags: nowait; Check: WizardSilent
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  // Gracefully stop any running GPUI or legacy Tauri Qollect process so upgrades never lock exe/db.
-  Exec('taskkill.exe', '/IM qollect-gpui.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/IM qollect.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Give the running instance a moment to finish graceful shutdown and release SQLite WAL locks.
+  Sleep(900);
+  // Stop any lingering GPUI or legacy Qollect process WITHOUT /T so an installer spawned right before
+  // parent exit can never kill itself via process-tree termination.
+  Exec('taskkill.exe', '/IM qollect-gpui.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/IM qollect.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(350);
   Result := '';
 end;

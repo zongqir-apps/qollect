@@ -65,26 +65,16 @@ pub fn is_blocked_metadata_domain(domain: &str) -> bool {
     )
 }
 
-pub fn is_internal_mcp_port(port: u16) -> bool {
-    (38470..=38475).contains(&port)
-}
-
 pub fn validate_resolved_endpoint_ip(
     scheme: &str,
     ip: IpAddr,
-    port: u16,
+    _port: u16,
     allow_loopback_http: bool,
 ) -> Result<(), String> {
     if is_blocked_ssrf_ip(ip) {
         return Err("Blocked unspecified, link-local, multicast, or cloud metadata IP".to_string());
     }
     let loopback = is_loopback_ip(ip);
-    if loopback && is_internal_mcp_port(port) {
-        return Err(format!(
-            "Blocked internal Qollect MCP loopback port {}",
-            port
-        ));
-    }
     if scheme == "http" && !(allow_loopback_http && loopback) {
         return Err(
             "Remote HTTP endpoints must use https:// (http:// is allowed for loopback only)"
@@ -94,7 +84,7 @@ pub fn validate_resolved_endpoint_ip(
     Ok(())
 }
 
-/// Resolve DNS up-front, validate EVERY returned IP against SSRF/metadata/unspecified/MCP-port
+/// Resolve DNS up-front, validate EVERY returned IP against SSRF/metadata/unspecified
 /// policies, and pin the validated socket addresses into a `reqwest::Client` with `.no_proxy()`
 /// and redirects disabled so neither DNS rebinding nor environment proxies can bypass checks.
 pub async fn build_pinned_client_for_url(
@@ -202,11 +192,9 @@ mod tests {
     }
 
     #[test]
-    fn validates_resolved_ip_policies_for_loopback_http_and_mcp_ports() {
+    fn validates_resolved_ip_policies_for_loopback_http() {
         assert!(validate_resolved_endpoint_ip("http", IpAddr::V4(Ipv4Addr::LOCALHOST), 11434, true).is_ok());
         assert!(validate_resolved_endpoint_ip("http", IpAddr::V6(Ipv6Addr::LOCALHOST), 11434, true).is_ok());
-        assert!(validate_resolved_endpoint_ip("http", IpAddr::V4(Ipv4Addr::LOCALHOST), 38470, true).is_err());
-        assert!(validate_resolved_endpoint_ip("https", IpAddr::V6(Ipv6Addr::LOCALHOST), 38475, true).is_err());
         assert!(validate_resolved_endpoint_ip("http", IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 80, true).is_err());
         assert!(validate_resolved_endpoint_ip("https", IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443, true).is_err());
         assert!(validate_resolved_endpoint_ip("https", IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443, true).is_err());

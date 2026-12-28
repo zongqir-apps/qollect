@@ -146,6 +146,7 @@ pub enum EmailModalEvent {
 
 pub fn render_email_modal<V: 'static, F>(
     modal: &EmailModalState,
+    corner_r: f32,
     palette: &MacHudPalette,
     cx: &mut Context<V>,
     on_event: F,
@@ -195,6 +196,7 @@ where
         .absolute()
         .inset_0()
         .size_full()
+        .rounded(px(corner_r))
         .bg(palette.drawer_bg)
         .text_color(palette.text_primary)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -22,7 +22,6 @@ use gpui_kit::{
 };
 use parking_lot::Mutex;
 use qollect_core::ai::{AIConfig, AIProvider, AIService};
-use qollect_core::chat_context_capture::ChatContextCaptureState;
 use qollect_core::config::{CollectorConfig, GeneralConfig};
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::email::config::MASKED_EMAIL_PASSWORD;
@@ -30,6 +29,7 @@ use qollect_core::email::{EmailRelayConfig, EmailService};
 use qollect_core::input_capture::InputCaptureState;
 use qollect_core::ocr::{OcrConfig, OcrProviderType};
 use qollect_core::share::ShareConfig;
+use qollect_core::updater::{DownloadProgress, UpdateCheckOutcome, UpdateManifest};
 use qollect_host::{
     DEFAULT_TOGGLE_SHORTCUT, TrayDaemonHandle, is_win32_autostart_enabled, parse_global_hotkey,
     resolve_startup_hotkey, set_win32_autostart,
@@ -51,15 +51,17 @@ pub enum SettingsTab {
     Shortcuts,
     Integrations,
     Data,
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [(Self, &'static str, &'static str); 5] = [
+    pub const ALL: [(Self, &'static str, &'static str); 6] = [
         (Self::General, "常规与行为", "sliders-horizontal"),
         (Self::Capture, "采集与感知", "radar"),
         (Self::Shortcuts, "快捷键", "keyboard"),
         (Self::Integrations, "集成与识别", "plug"),
         (Self::Data, "数据与维护", "database"),
+        (Self::About, "关于与更新", "info"),
     ];
 }
 
@@ -68,8 +70,8 @@ pub struct SettingsRuntimeHandles {
     pub manager: Arc<ClipboardManager>,
     pub presenter: Arc<QollectPresenter>,
     pub input_capture: Arc<InputCaptureState>,
-    pub chat_capture: Arc<ChatContextCaptureState>,
     pub tray_daemon: Option<TrayDaemonHandle>,
+    available_update: Arc<Mutex<Option<UpdateManifest>>>,
     active_window: Arc<Mutex<Option<AnyWindowHandle>>>,
     opening: Arc<AtomicBool>,
     hud_window: Arc<Mutex<Option<AnyWindowHandle>>>,
@@ -80,19 +82,26 @@ impl SettingsRuntimeHandles {
         manager: Arc<ClipboardManager>,
         presenter: Arc<QollectPresenter>,
         input_capture: Arc<InputCaptureState>,
-        chat_capture: Arc<ChatContextCaptureState>,
         tray_daemon: Option<TrayDaemonHandle>,
     ) -> Self {
         Self {
             manager,
             presenter,
             input_capture,
-            chat_capture,
             tray_daemon,
+            available_update: Arc::new(Mutex::new(None)),
             active_window: Arc::new(Mutex::new(None)),
             opening: Arc::new(AtomicBool::new(false)),
             hud_window: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn available_update(&self) -> Option<UpdateManifest> {
+        self.available_update.lock().clone()
+    }
+
+    pub fn set_available_update(&self, manifest: Option<UpdateManifest>) {
+        *self.available_update.lock() = manifest;
     }
 
     pub fn bind_hud_window(&self, handle: AnyWindowHandle) {
@@ -202,6 +211,11 @@ pub(super) struct SettingsWindowView {
     pub(super) recording_shortcut: bool,
     pub(super) clear_all_armed: bool,
     clear_all_seq: u64,
+    pub(super) update_checking: bool,
+    pub(super) update_downloading: bool,
+    pub(super) update_progress: Option<(u64, Option<u64>)>,
+    pub(super) update_status: Option<String>,
+    pub(super) update_error: Option<String>,
     pub(super) toast: Option<(SharedString, bool)>,
     toast_seq: u64,
     // Form input entities
@@ -349,6 +363,11 @@ impl SettingsWindowView {
             recording_shortcut: false,
             clear_all_armed: false,
             clear_all_seq: 0,
+            update_checking: false,
+            update_downloading: false,
+            update_progress: None,
+            update_status: None,
+            update_error: None,
             toast: None,
             toast_seq: 0,
         }
@@ -418,9 +437,6 @@ impl SettingsWindowView {
             cfg.ignore_sensitive_clipboard_enabled,
         );
         self.handles.input_capture.set_enabled(cfg.input_capture_enabled);
-        self.handles.chat_capture.set_enabled(cfg.chat_context_capture_enabled);
-        self.handles.chat_capture.set_targets(cfg.chat_context_wechat_enabled, cfg.chat_context_wecom_enabled);
-        self.handles.chat_capture.set_mode(&cfg.chat_context_capture_mode);
 
         let manager = Arc::clone(&self.handles.manager);
         let presenter = Arc::clone(&self.handles.presenter);
@@ -791,57 +807,102 @@ impl SettingsWindowView {
         .detach();
     }
 
-    pub(super) fn export_backup_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let manager = Arc::clone(&self.handles.manager);
+    pub(super) fn check_for_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        self.update_status = Some("正在检查最新版本...".into());
+        cx.notify();
+        let current_ver = env!("QOLLECT_APP_VERSION").to_string();
+        let handles = self.handles.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let (count, path) = qollect_core::async_rt::block_on(async move {
-                        manager.export_backup_to_default_dir().await
-                    })?;
-                    let _ = qollect_core::core::safe_open::reveal_path_in_explorer(&path);
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("backup.json")
-                        .to_string();
-                    Ok::<_, String>((count, name))
+            let res = cx.background_executor().spawn(async move {
+                qollect_core::async_rt::block_on(async move {
+                    qollect_core::updater::check_for_update(&current_ver).await
                 })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((count, name)) => view.show_toast(format!("已导出 {count} 条记录至 backups/{name}"), window, cx),
-                Err(e) => view.show_error_toast(e, window, cx),
+            }).await;
+            let _ = this.update_in(cx, |v, _, cx| {
+                v.update_checking = false;
+                match res {
+                    Ok(UpdateCheckOutcome::Available(manifest)) => {
+                        v.update_status = Some(format!("发现新版本 v{}", manifest.version));
+                        handles.set_available_update(Some(manifest));
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                        v.update_status = Some(format!("当前已是最新版本 v{current}"));
+                        handles.set_available_update(None);
+                    }
+                    Err(err) => {
+                        v.update_status = None;
+                        v.update_error = Some(err);
+                    }
+                }
+                cx.notify();
             });
-        })
-        .detach();
+        }).detach();
     }
 
-    pub(super) fn import_latest_backup_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let manager = Arc::clone(&self.handles.manager);
-        let presenter = Arc::clone(&self.handles.presenter);
+    pub(super) fn download_and_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(manifest) = self.handles.available_update() else {
+            return;
+        };
+        self.update_downloading = true;
+        self.update_error = None;
+        self.update_progress = Some((0, None));
+        self.update_status = Some("正在下载安装包...".into());
+        cx.notify();
+        let dest_dir = self.handles.manager.data_dir().join("updates");
+        let shared_prog = Arc::new(Mutex::new((0u64, None::<u64>)));
+        let prog_reader = Arc::clone(&shared_prog);
+        let prog_writer = Arc::clone(&shared_prog);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_poll = Arc::clone(&done_flag);
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    qollect_core::async_rt::block_on(async move {
-                        let (imported, fname) = manager.import_latest_backup_from_default_dir().await?;
-                        let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
-                        let summary = manager.get_storage_summary().await;
-                        Ok::<_, String>((imported, fname, summary))
-                    })
+            while !done_poll.load(Ordering::Relaxed) {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let snap = *prog_reader.lock();
+                if this.update(cx, |v, cx| {
+                    v.update_progress = Some(snap);
+                    cx.notify();
+                }).is_err() { break; }
+            }
+        }).detach();
+        let tray = self.handles.tray_daemon.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx.background_executor().spawn(async move {
+                qollect_core::async_rt::block_on(async move {
+                    qollect_core::updater::download_and_verify_installer(&manifest, &dest_dir, |p: DownloadProgress| {
+                        *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
+                    }).await
                 })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((imported, name, (count, bytes))) => {
-                    view.storage_count = count;
-                    view.storage_bytes = bytes;
-                    view.show_toast(format!("已从 {name} 去重导入 {imported} 条新记录"), window, cx);
+            }).await;
+            done_flag.store(true, Ordering::Relaxed);
+            let _ = this.update_in(cx, |v, w, cx| {
+                v.update_downloading = false;
+                match res {
+                    Ok(exe_path) => {
+                        v.update_status = Some("SHA-256 校验通过，正在启动静默安装并重启...".into());
+                        match qollect_host::launch_silent_windows_installer(&exe_path) {
+                            Ok(()) => {
+                                if let Some(ref d) = tray { d.request_graceful_quit(); }
+                            }
+                            Err(err) => v.update_error = Some(err),
+                        }
+                    }
+                    Err(err) => {
+                        v.update_error = Some(err);
+                        v.update_status = None;
+                        v.show_error_toast("更新下载失败", w, cx);
+                    }
                 }
-                Err(e) => view.show_error_toast(e, window, cx),
+                cx.notify();
             });
-        })
-        .detach();
+        }).detach();
     }
 
     pub(super) fn arm_or_confirm_clear_all_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1060,12 +1121,15 @@ impl Render for SettingsWindowView {
                                         }
                                     }))
                                     .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
-                                    .child(div().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(label))
+                                    .child(div().flex_1().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(label))
+                                    .when(tab == SettingsTab::About && self.handles.available_update().is_some(), |r| {
+                                        r.child(div().w(px(6.)).h(px(6.)).rounded(px(99.)).bg(palette.accent))
+                                    })
                             }))
                             .child(div().flex_1())
                             .child(
                                 div().px(px(8.)).py(px(4.)).text_size(px(10.5)).text_color(palette.text_tertiary)
-                                    .child(format!("Native GPUI v{}", env!("CARGO_PKG_VERSION"))),
+                                    .child(format!("Native GPUI v{}", env!("QOLLECT_APP_VERSION"))),
                             ),
                     )
                     .child(
@@ -1081,6 +1145,7 @@ impl Render for SettingsWindowView {
                                 SettingsTab::Shortcuts => self.render_shortcuts_tab(&palette, cx),
                                 SettingsTab::Integrations => self.render_integrations_tab(&palette, cx),
                                 SettingsTab::Data => self.render_data_tab(&palette, cx),
+                                SettingsTab::About => self.render_about_tab(&palette, cx),
                             }),
                     ),
             )

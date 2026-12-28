@@ -19,31 +19,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  frontend-gate:
-    name: Frontend Lint, Typecheck, Test & Build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Full lint gate (oxlint + typecheck + style guard)
-        run: npm run lint
-
-      - name: Run frontend unit & regression tests
-        run: npm test
-
-      - name: Production frontend build
-        run: npm run build
-
   collector-test:
     name: Collector Go Vet & Race Tests
     runs-on: ubuntu-latest
@@ -62,8 +37,8 @@ jobs:
           go vet ./...
           go test -race -v ./...
 
-  windows-rust-gate:
-    name: Windows Rust Check, Test & Clippy
+  gpui-windows-gate:
+    name: GPUI Workspace Check, Test & Clippy (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -84,19 +59,14 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: |
-            src-tauri -> target
-          shared-key: "qollect-windows-ci"
+          workspaces: ". -> target"
+          shared-key: "qollect-gpui-windows-ci"
 
-      - name: Ensure dist placeholder for tauri::generate_context!
-        shell: bash
-        run: mkdir -p dist && printf '<!doctype html><html></html>\n' > dist/index.html
+      - name: Cargo check (workspace)
+        run: cargo check --workspace --all-targets
 
-      - name: Cargo check (lib + bin + tests)
-        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
-
-      - name: Cargo unit tests (lib)
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Cargo unit tests (workspace lib)
+        run: cargo test --workspace --lib
 
       - name: Cargo clippy (correctness gate)
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness
+        run: cargo clippy --workspace --lib -- -D clippy::correctness

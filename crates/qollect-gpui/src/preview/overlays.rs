@@ -28,6 +28,7 @@ impl QollectHudView {
     pub(crate) fn render_overlay_bar(
         &self,
         overlay: &QuickNoteOverlayEditor,
+        corner_r: f32,
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -42,6 +43,7 @@ impl QollectHudView {
             .absolute()
             .inset_0()
             .size_full()
+            .rounded(px(corner_r))
             .bg(rgba_alpha(0x000000, if palette.is_dark { 0.36 } else { 0.16 }))
             .flex()
             .items_center()
@@ -257,6 +259,7 @@ impl QollectHudView {
     pub(crate) fn render_quick_note_overlay(
         &self,
         modal: &QuickNoteModal,
+        corner_r: f32,
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -294,6 +297,7 @@ impl QollectHudView {
             .absolute()
             .inset_0()
             .size_full()
+            .rounded(px(corner_r))
             .bg(card_bg)
             .text_color(card_fg)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -550,4 +554,106 @@ pub(crate) fn render_swatch_chip(swatch: &ColorSwatch, cx: &App) -> impl IntoEle
         .border_1()
         .border_color(cx.theme().border)
         .bg(swatch_to_hsla(swatch))
+}
+
+/// Lightweight `?` / `F1` shortcut cheatsheet overlay (~45 LOC).
+pub(crate) fn render_shortcut_help_overlay(
+    corner_r: f32,
+    palette: &MacHudPalette,
+    cx: &mut Context<QollectHudView>,
+) -> impl IntoElement {
+    let rows = [
+        ("↑ / ↓ · Ctrl+J/K", "上下移动焦点"),
+        ("Enter / 双击", "自动粘贴到上一窗口"),
+        ("Shift+Enter", "纯文本粘贴（去格式）"),
+        ("Ctrl+C", "仅复制（不隐藏窗口）"),
+        ("单击卡片", "打开 / 切换预览抽屉"),
+        ("Tab", "切换「历史 / 收藏」"),
+        ("/ · Ctrl+F", "聚焦搜索框（支持 #标签）"),
+        ("F2 / T", "快速备注 / 管理标签"),
+        ("Alt+F / Del×2", "收藏 / 二次确认删除"),
+        ("Ctrl+M / Alt+D", "切换 320×450 ↔ 480×560"),
+        ("Ctrl+, / ? / F1", "打开设置 / 快捷键速查"),
+        ("Esc", "逐层关闭 → 清搜索 → 隐藏"),
+    ];
+    div()
+        .id("hud-shortcut-help-backdrop")
+        .key_context(HUD_QUICK_NOTE_CONTEXT)
+        .occlude()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .rounded(px(corner_r))
+        .bg(rgba_alpha(0x000000, if palette.is_dark { 0.44 } else { 0.20 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(14.))
+        .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| {
+            cx.stop_propagation();
+            t.shortcut_help_open = false;
+            t.focus_root(w, cx);
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| {
+            cx.stop_propagation();
+            t.shortcut_help_open = false;
+            t.focus_root(w, cx);
+            cx.notify();
+        }))
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(px(330.))
+                .p(px(12.))
+                .gap(px(5.))
+                .rounded(px(12.))
+                .bg(palette.drawer_bg)
+                .border_1()
+                .border_color(palette.input_border)
+                .shadow(palette.drawer_shadows())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .pb(px(3.))
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(lucide_icon("keyboard", 13.5, palette.accent))
+                                .child(div().text_size(px(12.5)).font_semibold().text_color(palette.text_primary).child("快捷键速查")),
+                        )
+                        .child(
+                            div()
+                                .id("btn-shortcut-help-close")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(99.))
+                                .bg(palette.chip_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|t, _, w, cx| {
+                                    t.shortcut_help_open = false;
+                                    t.focus_root(w, cx);
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon("x", 11.5, palette.text_secondary)),
+                        ),
+                )
+                .children(rows.into_iter().map(|(k, desc)| {
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .py(px(1.5))
+                        .gap(px(8.))
+                        .child(div().text_size(px(11.)).text_color(palette.text_secondary).child(desc))
+                        .child(div().flex_shrink_0().px(px(6.)).py(px(1.)).rounded(px(5.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_primary).child(k))
+                })),
+        )
 }

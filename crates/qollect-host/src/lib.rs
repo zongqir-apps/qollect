@@ -27,7 +27,8 @@ pub use window_ctl::{
     clamp_win32_hwnd_to_work_area, compute_clamped_physical_popup_size,
     ensure_win32_user_font_installed, hide_win32_hwnd, hud_window_corner_radius_px,
     is_win32_autostart_enabled, is_win32_hwnd_foreground, is_win32_hwnd_visible_or_unbound,
-    is_win32_vk_pressed, register_hud_hwnd_and_install_guard, registered_hud_hwnd,
+    is_win32_vk_pressed, launch_silent_windows_installer, register_hud_hwnd_and_install_guard,
+    registered_hud_hwnd,
     resolve_default_app_data_dir, set_win32_autostart, set_win32_hwnd_always_on_top,
     should_start_minimized_from_args, show_win32_hwnd_near_cursor, trim_win32_working_set,
     SingleInstanceGuard,
@@ -145,7 +146,6 @@ mod tests {
             is_hud_visible: false,
             is_paused: true,
             is_mini_density: false,
-            can_lock: true,
         };
         assert_eq!(
             build_tray_tooltip(&tray_snap),

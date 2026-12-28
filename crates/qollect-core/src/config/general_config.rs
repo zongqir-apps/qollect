@@ -56,18 +56,6 @@ pub struct GeneralConfig {
     /// Capture settled text from supported focused input controls on Windows.
     #[serde(default)]
     pub input_capture_enabled: bool,
-    /// Capture conversation context snapshots from chat windows (WeChat/WeCom) on Windows.
-    #[serde(default)]
-    pub chat_context_capture_enabled: bool,
-    /// Enable chat context capture specifically for WeChat (wechat.exe / weixin.exe).
-    #[serde(default = "default_chat_context_target_enabled")]
-    pub chat_context_wechat_enabled: bool,
-    /// Enable chat context capture specifically for WeCom / Enterprise WeChat (wxwork.exe / wecom.exe).
-    #[serde(default = "default_chat_context_target_enabled")]
-    pub chat_context_wecom_enabled: bool,
-    /// Context capture mode: "local_ocr" (default) or "cloud_llm".
-    #[serde(default = "default_chat_context_capture_mode")]
-    pub chat_context_capture_mode: String,
     /// Enable copy-on-select on Windows.
     #[serde(default)]
     pub copy_on_select_enabled: bool,
@@ -117,14 +105,6 @@ fn default_copy_on_select_double_click_enabled() -> bool {
 
 fn default_accent_color() -> String {
     "blue".to_string()
-}
-
-fn default_chat_context_capture_mode() -> String {
-    "local_ocr".to_string()
-}
-
-fn default_chat_context_target_enabled() -> bool {
-    true
 }
 
 fn default_language() -> String {
@@ -195,10 +175,6 @@ impl Default for GeneralConfig {
             auto_layout_switch_enabled: default_auto_layout_switch_enabled(),
             accent_color: default_accent_color(),
             input_capture_enabled: false,
-            chat_context_capture_enabled: false,
-            chat_context_wechat_enabled: default_chat_context_target_enabled(),
-            chat_context_wecom_enabled: default_chat_context_target_enabled(),
-            chat_context_capture_mode: default_chat_context_capture_mode(),
             copy_on_select_enabled: false,
             copy_on_select_double_click_enabled: default_copy_on_select_double_click_enabled(),
             copy_on_select_smart_replace_enabled: default_copy_on_select_smart_replace_enabled(),
@@ -232,19 +208,15 @@ impl GeneralConfig {
         {
             self.accent_color = default_accent_color();
         }
-        if self.chat_context_capture_mode != "local_ocr" && self.chat_context_capture_mode != "cloud_llm" {
-            self.chat_context_capture_mode = default_chat_context_capture_mode();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat_context_capture::ChatContextCaptureState;
 
     #[test]
-    fn legacy_general_config_json_defaults_wechat_and_wecom_targets_enabled() {
+    fn legacy_general_config_json_ignores_removed_chat_context_fields() {
         let legacy_json = r#"{
             "language": "zh-CN",
             "theme_mode": "light",
@@ -253,18 +225,8 @@ mod tests {
         }"#;
         let parsed: GeneralConfig =
             serde_json::from_str(legacy_json).expect("deserialize legacy GeneralConfig");
-        assert!(parsed.chat_context_capture_enabled);
-        assert!(parsed.chat_context_wechat_enabled);
-        assert!(parsed.chat_context_wecom_enabled);
-        assert_eq!(parsed.chat_context_capture_mode, "cloud_llm");
+        assert_eq!(parsed.language, "zh-CN");
+        assert_eq!(parsed.theme_mode, "light");
         assert!(!parsed.copy_qollect_source_items);
-
-        let state = ChatContextCaptureState::new_with_targets(true, true, false, "cloud_llm".into());
-        assert!(state.is_enabled());
-        assert!(state.is_wechat_enabled());
-        assert!(!state.is_wecom_enabled());
-        state.set_targets(false, true);
-        assert!(!state.is_wechat_enabled());
-        assert!(state.is_wecom_enabled());
     }
 }
