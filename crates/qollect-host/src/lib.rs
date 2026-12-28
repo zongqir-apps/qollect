@@ -63,6 +63,8 @@ mod tests {
             .expect("read qollect-host Cargo.toml");
 
         let forbidden = [
+            "qollect-core",
+            "qollect-presenter",
             "gpui",
             "gpui-kit",
             "gpui-component",

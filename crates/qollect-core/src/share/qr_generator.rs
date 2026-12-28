@@ -1,5 +1,4 @@
 use crate::share::ShareError;
-use base64::Engine;
 use image::{GrayImage, Luma};
 use qrcode::{EcLevel, QrCode};
 
@@ -10,7 +9,7 @@ fn build_qr_code(content: &str) -> Result<QrCode, ShareError> {
         .map_err(|e| ShareError::QrGeneration(e.to_string()))
 }
 
-/// Generate a crisp PNG-encoded QR code as raw bytes (for native GPUI rendering without base64 roundtrip).
+/// Generate a crisp PNG-encoded QR code as raw bytes for native GPUI rendering.
 pub fn generate_qr_png_bytes(content: &str) -> Result<Vec<u8>, ShareError> {
     let code = build_qr_code(content)?;
 
@@ -50,28 +49,17 @@ pub fn generate_qr_png_bytes(content: &str) -> Result<Vec<u8>, ShareError> {
     Ok(png_bytes)
 }
 
-/// Generate a QR code as a base64-encoded PNG data URL.
-pub fn generate_qr_base64(content: &str) -> Result<String, ShareError> {
-    let png_bytes = generate_qr_png_bytes(content)?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    Ok(format!("data:image/png;base64,{}", b64))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::generate_qr_base64;
+    use super::generate_qr_png_bytes;
 
     #[test]
-    fn generate_qr_data_url_for_ascii_text() {
-        let encoded =
-            generate_qr_base64("quick-share-text").expect("should generate qr for ascii text");
-        assert!(encoded.starts_with("data:image/png;base64,"));
-    }
+    fn generates_qr_png_for_ascii_and_utf8_text() {
+        let ascii = generate_qr_png_bytes("quick-share-text").expect("ascii qr");
+        assert!(ascii.starts_with(b"\x89PNG"));
 
-    #[test]
-    fn generate_qr_data_url_for_utf8_text() {
-        let encoded = generate_qr_base64("\u{4e2d}\u{6587}\u{6d4b}\u{8bd5}\u{1f680}")
-            .expect("should generate qr for utf8 text");
-        assert!(encoded.starts_with("data:image/png;base64,"));
+        let utf8 = generate_qr_png_bytes("\u{4e2d}\u{6587}\u{6d4b}\u{8bd5}\u{1f680}")
+            .expect("utf8 qr");
+        assert!(utf8.starts_with(b"\x89PNG"));
     }
 }

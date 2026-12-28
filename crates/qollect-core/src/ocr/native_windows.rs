@@ -91,24 +91,24 @@ impl WindowsNativeOcr {
         let path = HSTRING::from(effective_path);
         let file = StorageFile::GetFileFromPathAsync(&path)
             .map_err(|e| OcrError::EngineError(format!("Failed to open file: {}", e)))?
-            .get()
+            .join()
             .map_err(|e| OcrError::EngineError(format!("Failed to open file: {}", e)))?;
 
         let stream = file
             .OpenReadAsync()
             .map_err(|e| OcrError::EngineError(format!("Failed to open stream: {}", e)))?
-            .get()
+            .join()
             .map_err(|e| OcrError::EngineError(format!("Failed to open stream: {}", e)))?;
 
         let decoder = BitmapDecoder::CreateAsync(&stream)
             .map_err(|e| OcrError::EngineError(format!("Failed to create decoder: {}", e)))?
-            .get()
+            .join()
             .map_err(|e| OcrError::EngineError(format!("Failed to create decoder: {}", e)))?;
 
         let bitmap = decoder
             .GetSoftwareBitmapAsync()
             .map_err(|e| OcrError::EngineError(format!("Failed to get bitmap: {}", e)))?
-            .get()
+            .join()
             .map_err(|e| OcrError::EngineError(format!("Failed to get bitmap: {}", e)))?;
 
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
@@ -117,7 +117,7 @@ impl WindowsNativeOcr {
         let result = engine
             .RecognizeAsync(&bitmap)
             .map_err(|e| OcrError::EngineError(format!("OCR recognition failed: {}", e)))?
-            .get()
+            .join()
             .map_err(|e| OcrError::EngineError(format!("OCR recognition failed: {}", e)))?;
 
         // Reconstruct lines from `result.Lines()` / `line.Words()` instead of `result.Text()`

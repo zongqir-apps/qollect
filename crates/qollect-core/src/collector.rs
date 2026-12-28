@@ -88,56 +88,7 @@ pub fn event_url(config: &CollectorConfig) -> String {
 }
 
 pub fn is_allowed_collector_endpoint(endpoint: &str) -> bool {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return false;
-    }
-    match parsed.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            if http_client::is_blocked_ipv4(ip) {
-                return false;
-            }
-            match parsed.scheme() {
-                "https" => true,
-                "http" => ip.is_loopback(),
-                _ => false,
-            }
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            if http_client::is_blocked_ipv6(ip) {
-                return false;
-            }
-            let loopback = http_client::is_loopback_ip(std::net::IpAddr::V6(ip));
-            match parsed.scheme() {
-                "https" => true,
-                "http" => loopback,
-                _ => false,
-            }
-        }
-        Some(url::Host::Domain(domain)) => {
-            if http_client::is_blocked_metadata_domain(domain) {
-                return false;
-            }
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            let is_loopback_domain = lower == "localhost" || lower.ends_with(".localhost");
-            match parsed.scheme() {
-                "https" => true,
-                "http" => is_loopback_domain,
-                _ => false,
-            }
-        }
-        None => false,
-    }
+    http_client::validate_endpoint_url(endpoint, true).is_ok()
 }
 
 pub async fn test_connection(config: &CollectorConfig) -> Result<(), String> {
@@ -145,14 +96,9 @@ pub async fn test_connection(config: &CollectorConfig) -> Result<(), String> {
         return Err("远程 Collector 端点必须使用 HTTPS（仅本机 loopback 允许 HTTP，且禁止元数据/查询参数）".to_string());
     }
     let endpoint = format!("{}/healthz", config.endpoint.trim_end_matches('/'));
-    let client = http_client::build_pinned_client_for_url(
-        &endpoint,
-        Duration::from_secs(8),
-        Duration::from_secs(8),
-        true,
-    )
-    .await?;
-    let mut req = client.get(endpoint).timeout(Duration::from_secs(8));
+    let mut req = http_client::shared_client()
+        .get(endpoint)
+        .timeout(Duration::from_secs(8));
     if !config.token.trim().is_empty() {
         req = req.bearer_auth(config.token.trim());
     }
@@ -224,14 +170,7 @@ pub async fn upload_item(
     };
 
     let url = event_url(config);
-    let client = http_client::build_pinned_client_for_url(
-        &url,
-        Duration::from_secs(10),
-        Duration::from_secs(10),
-        true,
-    )
-    .await?;
-    let response = client
+    let response = http_client::shared_client()
         .post(url)
         .bearer_auth(&config.token)
         .json(&event)

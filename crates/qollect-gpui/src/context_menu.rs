@@ -1,6 +1,6 @@
 //! Standalone right-click context menu module for History & Collection cards.
-//! Matches legacy Qollect's 3-group context menu (`Copy/Plain/Multi/QuickPaste`,
-//! `Tag/Note/Edit/Email/Share/Reveal`, `Delete`) with `.occlude()` backdrop isolation.
+//! 3-group context menu (`Copy/Multi/QuickPaste`, `Tag/Note/Edit/QR Share/Reveal`, `Delete`)
+//! with `.occlude()` backdrop isolation.
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -43,7 +43,6 @@ impl CardContextMenuState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuCommand {
     Copy,
-    CopyPlainText,
     ToggleMultiSelect,
     QuickPaste,
     ApplyTransform(TransformRuleId),
@@ -53,7 +52,6 @@ pub enum ContextMenuCommand {
     EditTags,
     EditNote,
     EditContent,
-    SendEmail,
     Share,
     OpenTarget,
     RevealInFolder,
@@ -165,9 +163,6 @@ where
         ));
     } else {
         rows.push(make_row("ctx-copy".into(), "copy", "复制".into(), Some("Ctrl+C"), false, ContextMenuCommand::Copy, menu.clone(), &on_command, cx));
-        if is_text_like {
-            rows.push(make_row("ctx-plain".into(), "file-text", "复制纯文本".into(), None, false, ContextMenuCommand::CopyPlainText, menu.clone(), &on_command, cx));
-        }
         let multi_label = if menu.is_selected { "退出多选模式" } else { "进入多选模式" };
         rows.push(make_row("ctx-multi".into(), "square-check", multi_label.into(), Some("Ctrl+Click"), false, ContextMenuCommand::ToggleMultiSelect, menu.clone(), &on_command, cx));
         rows.push(make_row("ctx-paste".into(), "clipboard-paste", "复制并尝试快速粘贴".into(), Some("Enter"), false, ContextMenuCommand::QuickPaste, menu.clone(), &on_command, cx));
@@ -192,9 +187,8 @@ where
         rows.push(make_row("ctx-note".into(), "pencil", "编辑备注".into(), Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
         if is_text_like {
             rows.push(make_row("ctx-edit".into(), "file-pen-line", "编辑原文".into(), None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
+            rows.push(make_row("ctx-share".into(), "qr-code", "二维码分享".into(), None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
         }
-        rows.push(make_row("ctx-email".into(), "mail", "发到邮箱".into(), None, false, ContextMenuCommand::SendEmail, menu.clone(), &on_command, cx));
-        rows.push(make_row("ctx-share".into(), "share-2", "分享".into(), None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
         if can_open {
             let open_label = if menu.item_type == "link" { "打开链接" } else { "打开文件" };
             rows.push(make_row("ctx-open".into(), "external-link", open_label.into(), None, false, ContextMenuCommand::OpenTarget, menu.clone(), &on_command, cx));

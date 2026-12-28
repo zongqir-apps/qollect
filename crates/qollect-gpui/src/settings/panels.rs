@@ -8,7 +8,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px};
-use qollect_core::ai::AIProvider;
 
 use super::SettingsWindowView;
 use crate::theme::{MacHudPalette, rgba_alpha};
@@ -102,7 +101,7 @@ impl SettingsWindowView {
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("采集与感知", "剪贴板过滤规则与聚焦输入补录", p))
+            .child(section_heading("采集与感知", "剪贴板过滤规则与敏感隐私保护", p))
             .child(card_shell(
                 p,
                 v_flex()
@@ -144,19 +143,6 @@ impl SettingsWindowView {
                         |this, window, cx| {
                             this.general.ignore_sensitive_clipboard_enabled = !this.general.ignore_sensitive_clipboard_enabled;
                             this.save_general_now("隐私忽略设置已保存", window, cx);
-                        },
-                    ))
-                    .child(hairline(p))
-                    .child(toggle_row(
-                        "st-input-cap",
-                        "补录未进入剪贴板的输入",
-                        "通过 Windows UIA 补录直输文本至历史（密码框与 Qollect 自身严格跳过）",
-                        self.general.input_capture_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.input_capture_enabled = !this.general.input_capture_enabled;
-                            this.save_general_now("输入补录状态已更新并实时生效", window, cx);
                         },
                     )),
             ))
@@ -228,45 +214,14 @@ impl SettingsWindowView {
         p: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ai_provider_label = match &self.ai.current_provider {
-            AIProvider::SiliconFlow => "硅基流动 (SiliconFlow)",
-            AIProvider::Volcano => "火山引擎 (Volcano)",
-            AIProvider::Alibaba => "阿里云百炼 (Alibaba)",
-            AIProvider::OpenAI => "OpenAI",
-            AIProvider::Gemini => "Google Gemini",
-            AIProvider::Custom { .. } => "自定义 OpenAI 兼容",
-        };
-
-        let is_custom_ai = matches!(self.ai.current_provider, AIProvider::Custom { .. });
+        let ai_provider_label = self.ai.provider.label();
+        let is_custom_ai = self.ai.provider.is_custom();
 
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("集成与识别", "所有密钥均加密保存，输入栏留空即保持已存密钥不变，点击眼睛可切换显隐", p))
-            // 1. Email SMTP
-            .child(card_shell(
-                p,
-                v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-em-en", "发件邮箱（SMTP 中继）", "支持右键一键将文本/图片/文件发送到指定邮箱", self.email.enabled, p, cx, |t, _, cx| { t.email.enabled = !t.email.enabled; cx.notify(); }))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input("SMTP 服务器", &self.email_host, "st-em-host", p)))
-                        .child(div().w(px(76.)).child(labeled_input("端口", &self.email_port, "st-em-port", p))))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input("发件人邮箱", &self.email_from, "st-em-from", p)))
-                        .child(div().flex_1().child(labeled_input("登录账号", &self.email_user, "st-em-user", p))))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_secret_input("授权码 / 密码", &self.email_pass, "st-em-pass", p)))
-                        .child(div().flex_1().child(labeled_input("默认收件人", &self.email_recips, "st-em-recips", p))))
-                    .child(h_flex().w_full().justify_between().items_center().pt(px(2.))
-                        .child(action_pill("st-em-enc", if self.email.encryption == "starttls" { "加密: STARTTLS" } else if self.email.encryption == "none" { "加密: NONE" } else { "加密: TLS" }, false, p, cx, |t, _, cx| {
-                            t.email.encryption = match t.email.encryption.as_str() { "tls" => "starttls", "starttls" => "none", _ => "tls" }.to_string();
-                            cx.notify();
-                        }))
-                        .child(h_flex().gap(px(6.))
-                            .child(action_pill("st-em-test", "测试连接", false, p, cx, |t, w, cx| t.save_email(true, w, cx)))
-                            .child(action_pill("st-em-save", "保存邮箱配置", true, p, cx, |t, w, cx| t.save_email(false, w, cx))))),
-            ))
-            // 2. AI Config
+            .child(section_heading("集成与识别", "Windows 下凭据通过系统 DPAPI 加密保存，留空即保持已存密钥不变", p))
+            // 1. AI Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
@@ -284,23 +239,17 @@ impl SettingsWindowView {
                         .child(action_pill("st-ai-test", "测试连接", false, p, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
                         .child(action_pill("st-ai-save", "保存 AI 配置", true, p, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
             ))
-            // 3. OCR Config
+            // 2. Native Offline OCR Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-ocr-en", "文字识别（OCR）", "为截图与图片自动提取可搜索文本", self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
-                    .child(toggle_row("st-ocr-auto", "新图片自动 OCR", "截屏或复制图片进入历史时自动触发识别", self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
-                    .child(h_flex().w_full().justify_between().items_center()
-                        .child(div().text_size(px(12.)).text_color(p.text_secondary).child(format!("当前引擎: {}", self.ocr.current_provider.name())))
-                        .child(action_pill("st-ocr-prov", "切换 OCR 引擎", false, p, cx, |t, w, cx| t.cycle_ocr_provider(w, cx))))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_secret_input("API Key (云端引擎)", &self.ocr_key, "st-ocr-key", p)))
-                        .child(div().flex_1().child(labeled_input("模型名 (可选)", &self.ocr_model, "st-ocr-model", p))))
+                    .child(toggle_row("st-ocr-en", "本地系统文字识别（OCR）", "调用 OS 原生离线引擎（Windows.Media.Ocr / macOS Vision）", self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
+                    .child(toggle_row("st-ocr-auto", "新图片自动 OCR", "截屏或复制图片进入历史时自动提取可搜索文本", self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
                         .child(action_pill("st-ocr-test", "测试引擎", false, p, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
                         .child(action_pill("st-ocr-save", "保存 OCR 配置", true, p, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
             ))
-            // 4. Collector Config
+            // 3. Collector Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
@@ -312,16 +261,6 @@ impl SettingsWindowView {
                         .child(action_pill("st-col-sync", "立即同步", false, p, cx, |t, w, cx| t.sync_collector_now(w, cx)))
                         .child(action_pill("st-col-save", "保存配置", true, p, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
             ))
-            // 5. Share Config
-            .child(card_shell(
-                p,
-                v_flex().w_full().gap(px(8.))
-                    .child(div().text_size(px(13.)).font_semibold().text_color(p.text_primary).child("分享中继（Share Relay）"))
-                    .child(labeled_input("中继服务 URL (留空使用默认 https://qollect-share.zongqir.com)", &self.share_relay_url, "st-sh-url", p))
-                    .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-sh-test", "测试 /healthz", false, p, cx, |t, w, cx| t.save_or_test_share(true, w, cx)))
-                        .child(action_pill("st-sh-save", "保存分享配置", true, p, cx, |t, w, cx| t.save_or_test_share(false, w, cx)))),
-            ))
             .into_any_element()
     }
 
@@ -330,8 +269,8 @@ impl SettingsWindowView {
         p: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mb = self.storage_bytes as f64 / (1024.0 * 1024.0);
-        let dir_str = self.handles.manager.data_dir().to_string_lossy().to_string();
+        let mb = self.storage.db_bytes as f64 / (1024.0 * 1024.0);
+        let dir_str = self.storage.data_dir_display.as_str();
 
         v_flex()
             .w_full()
@@ -342,7 +281,7 @@ impl SettingsWindowView {
                 v_flex().w_full().gap(px(10.))
                     .child(
                         h_flex().w_full().gap(px(12.))
-                            .child(stat_tile("活跃记录数", format!("{} 条", self.storage_count), p))
+                            .child(stat_tile("活跃记录数", format!("{} 条", self.storage.active_count), p))
                             .child(stat_tile("数据库占用", format!("{mb:.1} MB"), p)),
                     )
                     .child(

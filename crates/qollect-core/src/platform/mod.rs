@@ -1,5 +1,4 @@
 pub mod clipboard_trait;
-pub mod cursor;
 
 #[cfg(target_os = "windows")]
 pub mod windows;

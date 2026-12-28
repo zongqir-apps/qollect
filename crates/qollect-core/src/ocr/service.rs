@@ -1,12 +1,8 @@
-use super::local::LocalOcr;
 use super::native::NativeOcr;
-use super::openai_compat::OpenAiCompatVisionOcr;
-use super::{provider::OcrProvider, OcrConfig, OcrError, OcrProviderType, OcrResult};
+use super::{provider::OcrProvider, OcrConfig, OcrError, OcrResult};
 use std::sync::Arc;
 
-/// OCR 服务统一入口
-///
-/// 根据配置自动选择合适的 OCR 提供者
+/// Offline native OS OCR service (`Windows.Media.Ocr` on Windows, `Vision` on macOS).
 #[derive(Clone)]
 pub struct OcrService {
     config: OcrConfig,
@@ -14,43 +10,13 @@ pub struct OcrService {
 }
 
 impl OcrService {
-    /// 创建 OCR 服务实例
     pub fn new(config: OcrConfig) -> Result<Self, OcrError> {
-        let provider = Self::create_provider(&config)?;
-        Ok(Self { config, provider })
+        Ok(Self {
+            config,
+            provider: Arc::new(NativeOcr::new()),
+        })
     }
 
-    /// 根据配置创建对应的 OCR 提供者
-    fn create_provider(config: &OcrConfig) -> Result<Arc<dyn OcrProvider>, OcrError> {
-        match &config.current_provider {
-            OcrProviderType::Native => Ok(Arc::new(NativeOcr::new())),
-            OcrProviderType::Local => Ok(Arc::new(LocalOcr::new(config.language.clone()))),
-            OcrProviderType::SiliconFlow => {
-                let api_key = config.get_current_api_key().ok_or_else(|| {
-                    OcrError::ConfigError("硅基流动 API key is required".to_string())
-                })?;
-
-                Ok(Arc::new(OpenAiCompatVisionOcr::siliconflow(
-                    api_key,
-                    config.current_provider.base_url().map(|s| s.to_string()),
-                    config.get_current_model(),
-                )?))
-            }
-            OcrProviderType::DeepSeek => {
-                let api_key = config.get_current_api_key().ok_or_else(|| {
-                    OcrError::ConfigError("DeepSeek API key is required".to_string())
-                })?;
-
-                Ok(Arc::new(OpenAiCompatVisionOcr::deepseek(
-                    api_key,
-                    config.current_provider.base_url().map(|s| s.to_string()),
-                    config.get_current_model(),
-                )?))
-            }
-        }
-    }
-
-    /// 识别图片中的文字
     pub async fn recognize(&self, image_path: &str) -> Result<OcrResult, OcrError> {
         if !self.config.enabled {
             return Err(OcrError::ConfigError("OCR is disabled".to_string()));
@@ -66,7 +32,6 @@ impl OcrService {
         self.provider.recognize(image_path).await
     }
 
-    /// 识别图片字节数据中的文字
     pub async fn recognize_bytes(&self, image_data: &[u8]) -> Result<OcrResult, OcrError> {
         if !self.config.enabled {
             return Err(OcrError::ConfigError("OCR is disabled".to_string()));
@@ -82,22 +47,18 @@ impl OcrService {
         self.provider.recognize_bytes(image_data).await
     }
 
-    /// 获取当前配置
     pub fn get_config(&self) -> &OcrConfig {
         &self.config
     }
 
-    /// 获取提供者名称
     pub fn provider_name(&self) -> &str {
         self.provider.provider_name()
     }
 
-    /// 检查服务是否可用
     pub async fn is_available(&self) -> bool {
         self.config.enabled && self.provider.is_available().await
     }
 
-    /// 探活测试（不修改持久化配置与运行态）
     pub async fn test_connection(&self) -> Result<(), OcrError> {
         self.provider.test_connection().await
     }

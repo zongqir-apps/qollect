@@ -1,12 +1,16 @@
 pub mod actions;
+pub mod app_runtime;
+pub mod facade;
 pub mod format;
 pub mod model;
 pub mod presenter;
+pub mod settings;
 pub mod transforms;
 
 pub use actions::{PresenterAction, ShellEffect};
+pub use app_runtime::{AppRuntime, StartupConfigSnapshot};
+pub use facade::wait_either;
 pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
-pub use qollect_core::email::EmailRelayConfig;
 pub use format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
     TimelineTone, file_icon_for_ext,
@@ -21,7 +25,12 @@ pub use model::{
 pub use presenter::{
     ClockFn, PreparedShareModal, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS,
 };
-pub use qollect_core::share::UploadedShareResult;
+pub use settings::{
+    AiProviderKind, AiProviderProfileDto, AiSaveRequest, AiSettingsDto, CollectorSaveRequest,
+    CollectorSettingsDto, CollectorSyncSummary, GeneralSettingsDto, OcrSettingsDto,
+    SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot, StorageSummaryDto,
+    UpdateCheckResult, UpdateDownloadProgress, UpdateManifestDto,
+};
 pub use transforms::{
     apply_transform, resolve_matching_transforms, TransformCategory, TransformContext,
     TransformOption, TransformRuleId, ALL_TRANSFORM_RULES, MAX_TRANSFORM_MATCH_LENGTH,
@@ -72,10 +81,7 @@ mod tests {
         }
 
         async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
-            Ok(ClipboardContent::Text {
-                plain: String::new(),
-                raw_formats: None,
-            })
+            Ok(ClipboardContent::Text(String::new()))
         }
 
         async fn set_content(&self, content: ClipboardContent) -> Result<(), ClipboardError> {
@@ -103,6 +109,7 @@ mod tests {
         clipboard: Arc<RecordingPlatformClipboard>,
         manager: Arc<ClipboardManager>,
         presenter: Arc<QollectPresenter>,
+        event_sink: Arc<dyn qollect_core::events::CoreEventSink>,
     }
 
     impl Drop for TestHarness {
@@ -127,6 +134,7 @@ mod tests {
 
         let clipboard = Arc::new(RecordingPlatformClipboard::default());
         let bridge = PresenterEventBridge::new();
+        let event_sink = bridge.as_event_sink();
 
         let manager = Arc::new(ClipboardManager::new(
             clipboard.clone(),
@@ -135,7 +143,7 @@ mod tests {
             temp_dir.clone(),
             Arc::new(Mutex::new(AIConfig::default())),
             Arc::new(Mutex::new(None)),
-            bridge.as_event_sink(),
+            event_sink.clone(),
         ));
 
         let presenter = QollectPresenter::with_clock(manager.clone(), Arc::new(move || fixed_now));
@@ -146,6 +154,7 @@ mod tests {
             clipboard,
             manager,
             presenter,
+            event_sink,
         }
     }
 
@@ -163,17 +172,12 @@ mod tests {
         text: &str,
         ts: i64,
         is_favorite: bool,
-        is_pinned: bool,
         tags: &[&str],
     ) -> String {
         let mut item = ClipboardItem::new_text(text.to_string(), test_meta("VSCode"));
         item.created_at = ts;
         item.updated_at = ts;
         item.is_favorite = is_favorite;
-        item.is_pinned = is_pinned;
-        if is_pinned {
-            item.pinned_at = Some(ts);
-        }
         if !tags.is_empty() {
             item.tags = Some(serde_json::to_string(tags).expect("serialize tags"));
         }
@@ -360,7 +364,6 @@ mod tests {
             "history alpha rust",
             fixed_now - 300,
             false,
-            false,
             &["dev"],
         )
         .await;
@@ -369,7 +372,6 @@ mod tests {
             "collection beta secret",
             fixed_now - 200,
             true,
-            false,
             &["ops"],
         )
         .await;
@@ -378,7 +380,6 @@ mod tests {
             "workbench gamma snippet",
             fixed_now - 100,
             false,
-            true,
             &["dev"],
         )
         .await;
@@ -469,7 +470,6 @@ mod tests {
             "older archive entry",
             fixed_now - 10 * 86_400,
             false,
-            false,
             &[],
         )
         .await;
@@ -477,7 +477,6 @@ mod tests {
             &harness.manager,
             "last week note",
             fixed_now - 3 * 86_400,
-            false,
             false,
             &[],
         )
@@ -487,7 +486,6 @@ mod tests {
             "yesterday commit sha",
             fixed_now - 86_400,
             false,
-            false,
             &[],
         )
         .await;
@@ -496,7 +494,6 @@ mod tests {
             "#34C759",
             fixed_now - 60,
             true,
-            false,
             &[],
         )
         .await;
@@ -626,7 +623,6 @@ mod tests {
             "tokio async runtime",
             fixed_now - 20,
             false,
-            false,
             &[],
         )
         .await;
@@ -634,7 +630,6 @@ mod tests {
             &harness.manager,
             "gpui render pipeline",
             fixed_now - 10,
-            false,
             false,
             &[],
         )
@@ -699,9 +694,9 @@ mod tests {
         let fixed_now = 1_775_060_000;
         let harness = setup_harness_at_clock(fixed_now).await;
 
-        let id1 = insert_timed_text(&harness.manager, "STEP_ONE", fixed_now - 30, false, false, &[]).await;
-        let id2 = insert_timed_text(&harness.manager, "STEP_TWO", fixed_now - 20, false, false, &[]).await;
-        let id3 = insert_timed_text(&harness.manager, "STEP_THREE", fixed_now - 10, false, false, &[]).await;
+        let id1 = insert_timed_text(&harness.manager, "STEP_ONE", fixed_now - 30, false, &[]).await;
+        let id2 = insert_timed_text(&harness.manager, "STEP_TWO", fixed_now - 20, false, &[]).await;
+        let id3 = insert_timed_text(&harness.manager, "STEP_THREE", fixed_now - 10, false, &[]).await;
 
         harness
             .presenter
@@ -876,16 +871,21 @@ mod tests {
             .unwrap();
         assert_eq!(harness.presenter.snapshot().cards.len(), 0);
 
-        // Record an input snapshot directly on `qollect-core` -> `PresenterEventBridge` must
+        // Insert an item and emit CoreEvent::ClipboardChanged -> `PresenterEventBridge` must
         // automatically push a refreshed `Arc<ViewSnapshot>` over the watch channel!
-        let live_id = harness
+        let live_item = ClipboardItem::new_text(
+            "fn main() {\n    println!(\"hello gpui\");\n}".to_string(),
+            test_meta("RustRover"),
+        );
+        let live_id = live_item.id.clone();
+        harness
             .manager
-            .record_input_snapshot(
-                "fn main() {\n    println!(\"hello gpui\");\n}".to_string(),
-                test_meta("RustRover"),
-            )
+            .insert_item(&live_item)
             .await
-            .expect("record_input_snapshot");
+            .expect("insert_item");
+        harness
+            .event_sink
+            .emit(qollect_core::events::CoreEvent::ClipboardChanged);
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -943,7 +943,6 @@ mod tests {
             "https://docs.rs/gpui",
             fixed_now,
             false,
-            false,
             &[],
         )
         .await;
@@ -991,7 +990,6 @@ mod tests {
                 &format!("paged-entry-{idx:03}"),
                 fixed_now - 200 + idx,
                 false,
-                false,
                 &[],
             )
             .await;
@@ -1002,7 +1000,6 @@ mod tests {
             &harness.manager,
             &full_20kb,
             fixed_now,
-            false,
             false,
             &[],
         )
@@ -1042,12 +1039,11 @@ mod tests {
         let harness = setup_harness_at_clock(fixed_now).await;
 
         let raw_json = r#"{"msg":"\u4f60\u597d","count":2}"#;
-        let json_id = insert_timed_text(&harness.manager, raw_json, fixed_now, false, false, &[]).await;
+        let json_id = insert_timed_text(&harness.manager, raw_json, fixed_now, false, &[]).await;
         let _plain_id = insert_timed_text(
             &harness.manager,
             "普通纯文本无须转换",
             fixed_now - 10,
-            false,
             false,
             &[],
         )
@@ -1067,10 +1063,6 @@ mod tests {
         let snap = harness.presenter.snapshot();
         let preview = snap.preview.as_ref().expect("preview hydrated");
         assert_eq!(preview.id, json_id);
-        assert!(preview
-            .available_transforms
-            .iter()
-            .any(|t| t.id == TransformRuleId::UnicodeDecode));
         assert!(preview
             .available_transforms
             .iter()
@@ -1100,17 +1092,14 @@ mod tests {
             .presenter
             .dispatch(PresenterAction::ApplyTransformAndPaste {
                 item_id: Some(json_id.clone()),
-                rule_id: TransformRuleId::UnicodeDecode,
+                rule_id: TransformRuleId::JsonPretty,
                 paste_immediately: false,
             })
             .await
             .unwrap();
         assert!(harness.presenter.snapshot().is_panel_visible);
         assert!(!copy_effects.contains(&ShellEffect::HideWindow));
-        assert_eq!(
-            harness.clipboard.take_written(),
-            vec![r#"{"msg":"你好","count":2}"#.to_string()]
-        );
+        assert!(harness.clipboard.take_written()[0].contains("\n  \"count\": 2"));
 
         // Moving focus to the second item clears transformed preview automatically
         harness
@@ -1151,7 +1140,6 @@ mod tests {
             "https://qollect.app/quick",
             fixed_now - 20,
             false,
-            false,
             &[],
         )
         .await;
@@ -1161,7 +1149,6 @@ mod tests {
             &harness.manager,
             &long_body,
             fixed_now - 10,
-            false,
             false,
             &[],
         )
@@ -1182,38 +1169,16 @@ mod tests {
         assert_eq!(hydrated, long_body);
 
         // Short text -> instant offline QR PNG
-        match harness
+        let prepared = harness
             .presenter
             .prepare_share_modal(&short_id)
             .await
-            .expect("prepare local qr")
-        {
-            crate::PreparedShareModal::LocalQr { qr_png_bytes, text } => {
-                assert_eq!(text, "https://qollect.app/quick");
-                assert!(qr_png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
-            }
-            other => panic!("expected LocalQr, got {other:?}"),
-        }
+            .expect("prepare local qr");
+        assert_eq!(prepared.text, "https://qollect.app/quick");
+        assert!(prepared.qr_png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
 
-        // Long text (>450B) -> requires E2EE privacy confirmation before cloud relay upload
-        match harness
-            .presenter
-            .prepare_share_modal(&long_id)
-            .await
-            .expect("prepare cloud share")
-        {
-            crate::PreparedShareModal::NeedsPrivacyConfirm {
-                content_type,
-                payload_bytes,
-                relay_base_url,
-                ..
-            } => {
-                assert_eq!(content_type, "text");
-                assert_eq!(payload_bytes, long_body.len());
-                assert!(relay_base_url.starts_with("https://"));
-            }
-            other => panic!("expected NeedsPrivacyConfirm, got {other:?}"),
-        }
+        // Long text (>450B) -> cleanly rejected offline without network upload
+        assert!(harness.presenter.prepare_share_modal(&long_id).await.is_err());
 
         // Disable auto_paste_on_double_click in general_config -> QuickPasteById copies & hides WITHOUT TriggerForegroundAutoPaste
         let mut cfg = qollect_core::config::GeneralConfig::default();
@@ -1268,9 +1233,9 @@ mod tests {
         let fixed_now = 1_775_100_000;
         let harness = setup_harness_at_clock(fixed_now).await;
 
-        insert_timed_text(&harness.manager, "Rust 架构评审方案", fixed_now - 30, false, false, &["工作", "AI:架构"]).await;
-        insert_timed_text(&harness.manager, "纯工作日报模板", fixed_now - 20, false, false, &["工作"]).await;
-        insert_timed_text(&harness.manager, "1775100000", fixed_now - 10, false, false, &[]).await;
+        insert_timed_text(&harness.manager, "Rust 架构评审方案", fixed_now - 30, false, &["工作", "AI:架构"]).await;
+        insert_timed_text(&harness.manager, "纯工作日报模板", fixed_now - 20, false, &["工作"]).await;
+        insert_timed_text(&harness.manager, "1775100000", fixed_now - 10, false, &[]).await;
 
         harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
         let snap = harness.presenter.snapshot();
@@ -1323,8 +1288,8 @@ mod tests {
         let fixed_now = 1_775_090_000;
         let harness = setup_harness_at_clock(fixed_now).await;
 
-        let id_a = insert_timed_text(&harness.manager, "条目 A", fixed_now - 20, true, false, &["工作"]).await;
-        let id_b = insert_timed_text(&harness.manager, "条目 B", fixed_now - 10, true, false, &["生活", "AI:账单"]).await;
+        let id_a = insert_timed_text(&harness.manager, "条目 A", fixed_now - 20, true, &["工作"]).await;
+        let id_b = insert_timed_text(&harness.manager, "条目 B", fixed_now - 10, true, &["生活", "AI:账单"]).await;
 
         harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
         harness.presenter.dispatch(PresenterAction::BatchAddItemTags {
@@ -1377,7 +1342,7 @@ mod tests {
         img_item.updated_at = fixed_now - 20;
         let img_id = img_item.id.clone();
         harness.manager.insert_item(&img_item).await.unwrap();
-        let txt_id = insert_timed_text(&harness.manager, "备注：已报销", fixed_now - 10, false, false, &[]).await;
+        let txt_id = insert_timed_text(&harness.manager, "备注：已报销", fixed_now - 10, false, &[]).await;
 
         harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
         harness.presenter.dispatch(PresenterAction::ToggleSelectItem(img_id)).await.unwrap();

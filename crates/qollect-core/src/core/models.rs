@@ -8,8 +8,6 @@ pub struct ClipboardItem {
     pub type_: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub original_content: Option<String>,
     pub content_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_paths: Option<String>,
@@ -18,34 +16,19 @@ pub struct ClipboardItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub embedding: Option<Vec<u8>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<String>,
-    pub is_pinned: bool,
     pub is_favorite: bool,
     pub is_deleted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pinned_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default)]
-    #[sqlx(default)]
-    pub pin_order: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     #[sqlx(default)]
     pub favorite_order: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default)]
-    #[sqlx(default)]
-    pub workbench_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
-    #[sqlx(default)]
-    pub has_raw_formats: bool,
     #[serde(default)]
     #[sqlx(default)]
     pub content_truncated: bool,
@@ -72,26 +55,19 @@ impl ClipboardItem {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             type_: item_type.to_string(),
-            content: Some(content.clone()),
-            original_content: Some(content),
+            content: Some(content),
             content_hash: hash,
             image_paths: None,
             ocr_text: None,
             code_language: None,
-            embedding: None,
             tags: None,
             user_note: None,
             metadata: serde_json::to_string(&metadata).ok(),
-            is_pinned: false,
             is_favorite: false,
             is_deleted: false,
-            pinned_at: None,
-            pin_order: None,
             favorite_order: None,
-            workbench_id: None,
             created_at: now,
             updated_at: now,
-            has_raw_formats: false,
             content_truncated: false,
             ocr_truncated: false,
             content_updated: false,
@@ -273,25 +249,18 @@ impl ClipboardItem {
             id: uuid::Uuid::new_v4().to_string(),
             type_: "image".to_string(),
             content: None,
-            original_content: None,
             content_hash: hash,
             image_paths: Some(image_paths.to_string()),
             ocr_text: None,
             code_language: None,
-            embedding: None,
             tags: None,
             user_note: None,
             metadata: serde_json::to_string(&metadata).ok(),
-            is_pinned: false,
             is_favorite: false,
             is_deleted: false,
-            pinned_at: None,
-            pin_order: None,
             favorite_order: None,
-            workbench_id: None,
             created_at: now,
             updated_at: now,
-            has_raw_formats: false,
             content_truncated: false,
             ocr_truncated: false,
             content_updated: false,
@@ -438,24 +407,6 @@ impl ClipboardItem {
     }
 }
 
-/// Remove secret-bearing or transient metadata keys (such as legacy `share_cache` entries
-/// containing E2EE share URLs and fragment keys) before exporting or returning items via MCP.
-pub fn scrub_sensitive_metadata(raw: Option<&str>) -> Option<String> {
-    let raw_str = raw?;
-    if !raw_str.contains("share_cache") {
-        return Some(raw_str.to_string());
-    }
-    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw_str) else {
-        return Some(raw_str.to_string());
-    };
-    if let Some(obj) = parsed.as_object_mut() {
-        if obj.remove("share_cache").is_some() {
-            return serde_json::to_string(&parsed).ok();
-        }
-    }
-    Some(raw_str.to_string())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImagePaths {
     pub raw: String,
@@ -472,10 +423,7 @@ pub struct WindowMetadata {
 
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
-    Text {
-        plain: String,
-        raw_formats: Option<Vec<(String, Vec<u8>)>>,
-    },
+    Text(String),
     Image(Vec<u8>),
     File(String),
 }
@@ -483,7 +431,7 @@ pub enum ClipboardContent {
 impl ClipboardContent {
     pub fn get_type(&self) -> &str {
         match self {
-            Self::Text { .. } => "text",
+            Self::Text(_) => "text",
             Self::Image(_) => "image",
             Self::File(_) => "file",
         }
@@ -491,7 +439,7 @@ impl ClipboardContent {
 
     pub fn to_string(&self) -> String {
         match self {
-            Self::Text { plain, .. } => plain.clone(),
+            Self::Text(plain) => plain.clone(),
             Self::Image(_) => "[Image]".to_string(),
             Self::File(path) => path.clone(),
         }
@@ -514,20 +462,8 @@ pub struct SearchFilters {
     pub source_filter: Option<Vec<String>>,
     pub type_tag_filter: Option<Vec<String>>,
     pub date_range: Option<DateRange>,
-    pub is_pinned: Option<bool>,
     pub is_favorite: Option<bool>,
-    pub workbench_id: Option<String>,
     pub require_code_language: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct Workbench {
-    pub id: String,
-    pub name: String,
-    pub is_default: bool,
-    pub sort_order: i64,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 #[cfg(test)]
@@ -650,23 +586,6 @@ mod tests {
             ClipboardItem::calculate_text_hash(untabbed)
         );
     }
-
-    #[test]
-    fn scrub_sensitive_metadata_removes_legacy_share_cache_only() {
-        assert_eq!(super::scrub_sensitive_metadata(None), None);
-
-        let clean = r#"{"source_app":"VSCode","window_title":"notes"}"#;
-        assert_eq!(
-            super::scrub_sensitive_metadata(Some(clean)).as_deref(),
-            Some(clean)
-        );
-
-        let with_cache = r#"{"source_app":"VSCode","share_cache":{"url":"https://relay.example.com/s#secret"}}"#;
-        let scrubbed = super::scrub_sensitive_metadata(Some(with_cache)).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&scrubbed).unwrap();
-        assert_eq!(parsed["source_app"], "VSCode");
-        assert!(parsed.get("share_cache").is_none());
-    }
 }
 
 impl Default for SearchFilters {
@@ -678,9 +597,7 @@ impl Default for SearchFilters {
             source_filter: None,
             type_tag_filter: None,
             date_range: None,
-            is_pinned: None,
             is_favorite: None,
-            workbench_id: None,
             require_code_language: None,
         }
     }

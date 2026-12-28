@@ -6,13 +6,8 @@ use parking_lot::RwLock;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::core::models::{ClipboardItem, TagFacet, WindowMetadata};
 use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
-use qollect_core::email::{EmailRelayConfig, EmailService};
-use qollect_core::share::qr_generator::generate_qr_png_bytes;
-use qollect_core::share::relay::{
-    lookup_cached_share, upload_encrypted_share, validate_share_relay_url, UploadedShareResult,
-};
-use qollect_core::share::service::{prepare_share_data_with_options, ShareMethod};
 use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
+use qollect_core::share::prepare_offline_qr;
 use tokio::sync::{watch, Mutex};
 
 use crate::actions::{PresenterAction, ShellEffect};
@@ -34,31 +29,11 @@ pub const SEARCH_DEBOUNCE_DELAY_MS: u64 = 120;
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// Structured preparation output for the native GPUI Share Modal (`LocalQr` offline vs E2EE Relay upload).
+/// Offline QR code payload prepared for the native GPUI Share Modal.
 #[derive(Debug, Clone)]
-pub enum PreparedShareModal {
-    /// Short text (`<= 450B`): rendered directly as an offline QR PNG without touching the network.
-    LocalQr {
-        qr_png_bytes: Vec<u8>,
-        text: String,
-    },
-    /// Unexpired in-memory cache hit from a previous E2EE upload.
-    CloudReady {
-        qr_png_bytes: Vec<u8>,
-        download_url: String,
-        ttl_seconds: u64,
-        filename: Option<String>,
-    },
-    /// Content exceeds offline QR budget or is media/file; requires explicit user privacy confirmation
-    /// before AES-256-GCM encryption + HTTPS relay upload.
-    NeedsPrivacyConfirm {
-        item_id: String,
-        content_type: String,
-        filename: Option<String>,
-        payload_bytes: usize,
-        relay_base_url: String,
-        can_fallback_local_qr: bool,
-    },
+pub struct PreparedShareModal {
+    pub qr_png_bytes: Vec<u8>,
+    pub text: String,
 }
 
 struct PresenterState {
@@ -175,11 +150,9 @@ impl PresenterState {
 }
 
 /// Late-bound `CoreEventSink` bridge so `ClipboardManager` (constructed first) can push
-/// `CoreEvent::ClipboardChanged` notifications directly into `QollectPresenter` (constructed second),
-/// while optionally teeing events to a secondary host sink (e.g., Tauri IPC or test recorder).
+/// `CoreEvent::ClipboardChanged` notifications directly into `QollectPresenter` (constructed second).
 pub struct PresenterEventBridge {
     presenter: RwLock<Option<Weak<QollectPresenter>>>,
-    chained_sink: Option<SharedEventSink>,
     refresh_scheduled: Arc<AtomicBool>,
 }
 
@@ -187,7 +160,6 @@ impl Default for PresenterEventBridge {
     fn default() -> Self {
         Self {
             presenter: RwLock::new(None),
-            chained_sink: None,
             refresh_scheduled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -196,14 +168,6 @@ impl Default for PresenterEventBridge {
 impl PresenterEventBridge {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
-    }
-
-    pub fn with_chained(chained_sink: SharedEventSink) -> Arc<Self> {
-        Arc::new(Self {
-            presenter: RwLock::new(None),
-            chained_sink: Some(chained_sink),
-            refresh_scheduled: Arc::new(AtomicBool::new(false)),
-        })
     }
 
     pub fn bind(&self, presenter: &Arc<QollectPresenter>) {
@@ -217,9 +181,6 @@ impl PresenterEventBridge {
 
 impl CoreEventSink for PresenterEventBridge {
     fn emit(&self, event: CoreEvent) {
-        if let Some(ref chained) = self.chained_sink {
-            chained.emit(event.clone());
-        }
         if !matches!(event, CoreEvent::ClipboardChanged) {
             return;
         }
@@ -279,24 +240,9 @@ impl QollectPresenter {
         })
     }
 
-    /// Build a direct `SharedEventSink` bound to an already-constructed `QollectPresenter`.
-    pub fn attach_core_event_sink(presenter: &Arc<Self>) -> SharedEventSink {
-        let bridge = PresenterEventBridge::new();
-        bridge.bind(presenter);
-        bridge.as_event_sink()
-    }
-
     /// Lock-free synchronous snapshot read for 120fps GPU render callbacks.
     pub fn snapshot(&self) -> Arc<ViewSnapshot> {
         self.snapshot_tx.borrow().clone()
-    }
-
-    pub async fn load_email_relay_config_masked(&self) -> EmailRelayConfig {
-        self.manager
-            .load_email_relay_config()
-            .await
-            .unwrap_or_default()
-            .masked_for_client()
     }
 
     /// Subscribe to reactive `Arc<ViewSnapshot>` updates.
@@ -304,7 +250,7 @@ impl QollectPresenter {
         self.snapshot_tx.subscribe()
     }
 
-    pub fn manager(&self) -> &Arc<ClipboardManager> {
+    pub(crate) fn manager(&self) -> &Arc<ClipboardManager> {
         &self.manager
     }
 
@@ -320,152 +266,17 @@ impl QollectPresenter {
         Ok(item.content.unwrap_or_default())
     }
 
-    async fn extract_share_payload(
-        &self,
-        item_id: &str,
-    ) -> Result<(ClipboardItem, Vec<u8>, String, Option<String>, bool), String> {
-        const MAX_SHARE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+    /// Prepare a purely offline QR PNG for short text, link, or code items (`<= 450B`).
+    pub async fn prepare_share_modal(&self, item_id: &str) -> Result<PreparedShareModal, String> {
         let full = self
             .manager
             .get_item_by_id(item_id)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在或已被删除".to_string())?;
-        let image_dir = self.manager.image_dir().to_path_buf();
-        let full_for_task = full.clone();
-        let (raw, relay_type, filename, is_local_qr) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String, Option<String>, bool), String> {
-                let (img_bytes, img_ext) = if full_for_task.type_ == "image" {
-                    let (orig, thumb) =
-                        extract_image_paths(full_for_task.image_paths.as_deref(), &image_dir);
-                    let raw_path = orig
-                        .or(thumb)
-                        .ok_or_else(|| "原图文件不存在或已被清理".to_string())?;
-                    let canonical =
-                        qollect_core::core::safe_open::canonicalize_non_unc_path(&raw_path)
-                            .map_err(|_| "原图文件不存在或已被清理".to_string())?;
-                    if !qollect_core::core::safe_open::is_path_within_dir(&canonical, &image_dir) {
-                        return Err("图片路径超出受管目录范围，拒绝分享".to_string());
-                    }
-                    let meta = std::fs::metadata(&canonical)
-                        .map_err(|_| "原图文件不存在或已被清理".to_string())?;
-                    if !meta.is_file() {
-                        return Err("原图路径不是有效文件".to_string());
-                    }
-                    if meta.len() > MAX_SHARE_IMAGE_BYTES {
-                        return Err("图片体积超过 20 MB 上限，无法分享".to_string());
-                    }
-                    let ext = canonical
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("png")
-                        .to_string();
-                    let bytes = std::fs::read(&canonical)
-                        .map_err(|e| format!("读取原图文件失败: {e}"))?;
-                    (Some(bytes), Some(ext))
-                } else {
-                    (None, None)
-                };
-
-                let prepared = prepare_share_data_with_options(
-                    &full_for_task.type_,
-                    full_for_task.content.as_deref(),
-                    img_bytes,
-                    img_ext.as_deref(),
-                    true,
-                )
-                .map_err(|e| e.to_string())?;
-                match prepared.method {
-                    ShareMethod::LocalQr => {
-                        let text = prepared.text.unwrap_or_default();
-                        Ok((text.into_bytes(), "text".to_string(), None, true))
-                    }
-                    ShareMethod::NeedUpload | ShareMethod::CloudUpload => {
-                        let b64 = prepared
-                            .data_base64
-                            .ok_or_else(|| "分享数据准备失败：缺少载荷".to_string())?;
-                        use base64::Engine as _;
-                        let raw = base64::engine::general_purpose::STANDARD
-                            .decode(b64)
-                            .map_err(|e| format!("解码分享数据失败: {e}"))?;
-                        let relay_type = match full_for_task.type_.as_str() {
-                            "image" => "image",
-                            "file" => "file",
-                            _ => "text",
-                        }
-                        .to_string();
-                        Ok((raw, relay_type, prepared.filename, false))
-                    }
-                }
-            })
-            .await
-            .map_err(|e| format!("准备分享数据失败: {e}"))??;
-        Ok((full, raw, relay_type, filename, is_local_qr))
-    }
-
-    /// Prepare share modal state: instant offline QR (`<= 450B`), RAM cache hit, or privacy confirm.
-    pub async fn prepare_share_modal(&self, item_id: &str) -> Result<PreparedShareModal, String> {
-        let (full, raw, relay_type, filename, is_local_qr) =
-            self.extract_share_payload(item_id).await?;
-        if is_local_qr {
-            let text = String::from_utf8_lossy(&raw).to_string();
-            let qr_png_bytes = generate_qr_png_bytes(&text).map_err(|e| e.to_string())?;
-            return Ok(PreparedShareModal::LocalQr { qr_png_bytes, text });
-        }
-
-        let share_cfg = self.manager.load_share_config().await.unwrap_or_default();
-        let relay_base_url = validate_share_relay_url(share_cfg.relay_url.as_deref())
-            .map_err(|e| e.to_string())?;
-        let cache_key = format!("{}|{}|{}", relay_base_url, full.id, full.content_hash);
-        if let Some(hit) = lookup_cached_share(&cache_key) {
-            return Ok(PreparedShareModal::CloudReady {
-                qr_png_bytes: hit.qr_png_bytes,
-                download_url: hit.download_url,
-                ttl_seconds: hit.ttl_seconds,
-                filename,
-            });
-        }
-
-        let can_fallback_local_qr =
-            qollect_core::share::service::can_fallback_to_local_qr(&relay_type, raw.len());
-        Ok(PreparedShareModal::NeedsPrivacyConfirm {
-            item_id: full.id,
-            content_type: relay_type,
-            filename,
-            payload_bytes: raw.len(),
-            relay_base_url,
-            can_fallback_local_qr,
-        })
-    }
-
-    /// Generate an offline local QR code on explicit user fallback (`<= 450B` text only).
-    pub async fn prepare_local_qr_fallback(&self, item_id: &str) -> Result<PreparedShareModal, String> {
-        let (full, raw, relay_type, _, _) = self.extract_share_payload(item_id).await?;
-        if !qollect_core::share::service::can_fallback_to_local_qr(&relay_type, raw.len()) {
-            return Err("当前内容超出离线二维码 450B 容量上限".to_string());
-        }
-        let text = full.content.unwrap_or_else(|| String::from_utf8_lossy(&raw).to_string());
-        let qr_png_bytes = generate_qr_png_bytes(&text).map_err(|e| e.to_string())?;
-        Ok(PreparedShareModal::LocalQr { qr_png_bytes, text })
-    }
-
-    /// Execute AES-256-GCM local encryption + HTTPS E2EE relay upload after user privacy consent.
-    pub async fn execute_cloud_share_upload(
-        &self,
-        item_id: &str,
-    ) -> Result<UploadedShareResult, String> {
-        let (full, raw, relay_type, filename, _) = self.extract_share_payload(item_id).await?;
-        let share_cfg = self.manager.load_share_config().await.unwrap_or_default();
-        let item_cache_key = format!("{}|{}", full.id, full.content_hash);
-        upload_encrypted_share(
-            share_cfg.relay_url.as_deref(),
-            Some(&item_cache_key),
-            &raw,
-            &relay_type,
-            filename,
-        )
-        .await
-        .map_err(|e| e.to_string())
+        let (qr_png_bytes, text) =
+            prepare_offline_qr(&full.type_, full.content.as_deref()).map_err(|e| e.to_string())?;
+        Ok(PreparedShareModal { qr_png_bytes, text })
     }
 
     /// Dispatch a user or system intent, mutate presenter/core state atomically, broadcast a new
@@ -1328,83 +1139,12 @@ impl QollectPresenter {
                 }
             }
 
-            PresenterAction::SendItemEmail {
-                item_id,
-                recipients,
-                custom_subject,
-                body_note,
-            } => {
-                let cfg = self
-                    .manager
-                    .load_email_relay_config()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !cfg.enabled {
-                    return Err("邮件中继尚未启用，请先在弹窗中配置 SMTP 并开启".to_string());
-                }
-                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
-                let sent_to = EmailService::send_item(
-                    &cfg,
-                    &full,
-                    self.manager.image_dir(),
-                    recipients,
-                    custom_subject,
-                    body_note,
-                )
-                .await?;
-                effects.push(ShellEffect::ToastFeedback {
-                    message: format!("已发送邮件至 {sent_to}"),
-                });
-            }
-
-            PresenterAction::SaveEmailRelayConfig { mut config } => {
-                let stored = self
-                    .manager
-                    .load_email_relay_config()
-                    .await
-                    .unwrap_or_default();
-                config.resolve_password_with_stored(&stored.password);
-                config.validate()?;
-                self.manager
-                    .save_email_relay_config(&config)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                effects.push(ShellEffect::ToastFeedback {
-                    message: "SMTP 发件配置已保存".to_string(),
-                });
-            }
-
-            PresenterAction::TestEmailRelayConnection {
-                mut config,
-                test_recipient,
-            } => {
-                let stored = self
-                    .manager
-                    .load_email_relay_config()
-                    .await
-                    .unwrap_or_default();
-                config.resolve_password_with_stored(&stored.password);
-                let msg = EmailService::test_connection(&config, test_recipient).await?;
-                effects.push(ShellEffect::ToastFeedback { message: msg });
-            }
-
             PresenterAction::ShareItem { item_id } => {
-                let (_full, raw, _relay_type, _filename, is_local_qr) =
-                    self.extract_share_payload(&item_id).await?;
-                if is_local_qr {
-                    let txt = String::from_utf8_lossy(&raw).to_string();
-                    if !txt.is_empty() {
-                        let _ = self.manager.copy_plain_text(&txt).await;
-                    }
-                    effects.push(ShellEffect::ToastFeedback {
-                        message: "已生成本地分享内容并复制文本".to_string(),
-                    });
-                } else {
-                    effects.push(ShellEffect::ToastFeedback {
-                        message: "内容较长或为媒体文件，请使用分享弹窗加密上传或发到邮箱"
-                            .to_string(),
-                    });
-                }
+                let prepared = self.prepare_share_modal(&item_id).await?;
+                let _ = self.manager.copy_plain_text(&prepared.text).await;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: "已生成离线二维码并复制文本".to_string(),
+                });
             }
 
             PresenterAction::DeleteFocusedOrSelected => {
@@ -1833,7 +1573,7 @@ impl QollectPresenter {
 
         let tag_facets = self
             .manager
-            .get_tag_facets(120, surface == SurfaceMode::Collection, false)
+            .get_tag_facets(120, surface == SurfaceMode::Collection)
             .await
             .unwrap_or_default();
         let available_tags: Vec<String> = tag_facets.iter().map(|f| f.tag.clone()).collect();
@@ -2425,7 +2165,6 @@ fn project_preview_model(
         item_type: item.type_.clone(),
         body_text,
         is_render_truncated,
-        has_raw_formats: item.has_raw_formats,
         file_entries,
         ocr_text: item.ocr_text.clone(),
         code_language: item.code_language.clone(),

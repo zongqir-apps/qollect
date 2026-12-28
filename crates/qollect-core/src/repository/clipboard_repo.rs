@@ -1,4 +1,4 @@
-use crate::core::models::{ClipboardItem, SearchFilters, Workbench};
+use crate::core::models::{ClipboardItem, SearchFilters};
 use crate::core::tokenizer;
 use crate::repository::filter_sql;
 use sqlx::{
@@ -17,19 +17,6 @@ pub struct CleanupTarget {
     pub image_paths: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DatabaseHealthStats {
-    pub db_size_bytes: u64,
-    pub wal_size_bytes: u64,
-    pub shm_size_bytes: u64,
-    pub schema_version: i64,
-    pub total_items: i64,
-    pub pinned_items: i64,
-    pub favorite_items: i64,
-    pub quick_check_ok: bool,
-    pub quick_check_message: String,
-}
-
 pub struct ClipboardRepository {
     pool: SqlitePool,
     db_path: PathBuf,
@@ -39,7 +26,6 @@ const LIGHT_CONTENT_PREVIEW_CHARS: i32 = 4000;
 const LIGHT_OCR_PREVIEW_CHARS: i32 = 3000;
 const SEARCH_CONTENT_PREVIEW_CHARS: i32 = 2000;
 const SEARCH_OCR_PREVIEW_CHARS: i32 = 1200;
-const DEFAULT_WORKBENCH_NAME: &str = "default";
 
 fn is_search_cancelled(cancel_token: Option<(&AtomicU64, u64)>) -> bool {
     cancel_token.is_some_and(|(counter, expected)| counter.load(Ordering::Relaxed) != expected)
@@ -53,17 +39,16 @@ fn light_projection_columns() -> String {
                  THEN SUBSTR(content, 1, {content_limit})
              ELSE content
          END as content,
-         '' as original_content, content_hash,
+         content_hash,
          image_paths,
          CASE
              WHEN ocr_text IS NOT NULL AND LENGTH(ocr_text) > {ocr_limit}
                  THEN SUBSTR(ocr_text, 1, {ocr_limit})
              ELSE ocr_text
          END as ocr_text,
-         code_language, NULL as embedding, tags, user_note,
-         metadata, is_pinned, is_favorite, is_deleted,
-         pinned_at, pin_order, favorite_order, workbench_id, created_at, updated_at,
-         EXISTS(SELECT 1 FROM clipboard_raw_formats WHERE item_id = clipboard_items.id) as has_raw_formats,
+         code_language, tags, user_note,
+         metadata, is_favorite, is_deleted,
+         favorite_order, created_at, updated_at,
          CASE
              WHEN content IS NOT NULL AND LENGTH(content) > {content_limit}
                  THEN 1 ELSE 0
@@ -85,17 +70,16 @@ fn search_projection_columns(alias: &str) -> String {
                  THEN SUBSTR({a}.content, 1, {content_limit})
              ELSE {a}.content
          END as content,
-         '' as original_content, {a}.content_hash,
+         {a}.content_hash,
          {a}.image_paths,
          CASE
              WHEN {a}.ocr_text IS NOT NULL AND LENGTH({a}.ocr_text) > {ocr_limit}
                  THEN SUBSTR({a}.ocr_text, 1, {ocr_limit})
              ELSE {a}.ocr_text
          END as ocr_text,
-         {a}.code_language, NULL as embedding, {a}.tags, {a}.user_note,
-         {a}.metadata, {a}.is_pinned, {a}.is_favorite, {a}.is_deleted,
-         {a}.pinned_at, {a}.pin_order, {a}.favorite_order, {a}.workbench_id, {a}.created_at, {a}.updated_at,
-         EXISTS(SELECT 1 FROM clipboard_raw_formats WHERE item_id = {a}.id) as has_raw_formats,
+         {a}.code_language, {a}.tags, {a}.user_note,
+         {a}.metadata, {a}.is_favorite, {a}.is_deleted,
+         {a}.favorite_order, {a}.created_at, {a}.updated_at,
          CASE
              WHEN {a}.content IS NOT NULL AND LENGTH({a}.content) > {content_limit}
                  THEN 1 ELSE 0
@@ -249,64 +233,6 @@ impl ClipboardRepository {
                 },
             ))
         }
-    }
-
-    /// Collect database storage, row counts, schema version, and optional integrity check stats.
-    pub async fn get_health_stats(
-        &self,
-        run_quick_check: bool,
-    ) -> Result<DatabaseHealthStats, sqlx::Error> {
-        let db_size_bytes = std::fs::metadata(&self.db_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        let mut wal_os = self.db_path.as_os_str().to_os_string();
-        wal_os.push("-wal");
-        let wal_size_bytes = std::fs::metadata(PathBuf::from(wal_os))
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        let mut shm_os = self.db_path.as_os_str().to_os_string();
-        shm_os.push("-shm");
-        let shm_size_bytes = std::fs::metadata(PathBuf::from(shm_os))
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        let schema_version = self.get_schema_version().await.unwrap_or(0);
-
-        let (total_items, pinned_items, favorite_items): (i64, i64, i64) = sqlx::query_as(
-            r#"
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN is_pinned = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0)
-            FROM clipboard_items
-            WHERE is_deleted = 0
-            "#,
-        )
-        .fetch_one(&self.pool)
-        .await?;
-
-        let (quick_check_ok, quick_check_message) = if run_quick_check {
-            match self.run_quick_check().await {
-                Ok(res) => res,
-                Err(err) => (false, format!("quick_check error: {}", err)),
-            }
-        } else {
-            (true, "skipped".to_string())
-        };
-
-        Ok(DatabaseHealthStats {
-            db_size_bytes,
-            wal_size_bytes,
-            shm_size_bytes,
-            schema_version,
-            total_items,
-            pinned_items,
-            favorite_items,
-            quick_check_ok,
-            quick_check_message,
-        })
     }
 
     /// Release unused SQLite page-cache & WAL buffer memory when the UI enters background sleep.
@@ -489,7 +415,7 @@ impl ClipboardRepository {
     /// plus O(log N) item_id -> fts_rowid map to eliminate FTS5 UNINDEXED full-table scans on deletes.
     async fn migrate_v12_to_v13(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_items_cleanup_v2 ON clipboard_items(is_deleted, is_pinned, is_favorite, updated_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_items_cleanup_v2 ON clipboard_items(is_deleted, is_favorite, updated_at, id)",
         )
         .execute(&self.pool)
         .await?;
@@ -530,7 +456,7 @@ impl ClipboardRepository {
     /// V10 -> V11: Add composite indexes for auto-cleanup retention scans and type-filtered streams.
     async fn migrate_v10_to_v11(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_items_cleanup ON clipboard_items(is_deleted, is_pinned, is_favorite, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_items_cleanup ON clipboard_items(is_deleted, is_favorite, created_at)",
         )
         .execute(&self.pool)
         .await?;
@@ -606,15 +532,15 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// V8 -> V9: Promote all workbench pinned items to favorite to prevent data loss.
+    /// V8 -> V9: Promote legacy workbench pinned items to favorite on old databases (no-op on fresh DBs).
     async fn migrate_v8_to_v9(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        let _ = sqlx::query(
             "UPDATE clipboard_items
              SET is_favorite = 1
              WHERE is_pinned = 1 AND is_deleted = 0",
         )
         .execute(&self.pool)
-        .await?;
+        .await;
         Ok(())
     }
 
@@ -636,7 +562,7 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// V0 -> V1: Initial tables, indexes, raw formats, sync tables
+    /// V0 -> V1: Initial core tables and indexes (legacy `clipboard_raw_formats` / `workbenches` omitted for fresh DBs).
     async fn migrate_v0_to_v1(&self) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
@@ -644,18 +570,14 @@ impl ClipboardRepository {
                 id TEXT PRIMARY KEY,
                 type TEXT NOT NULL,
                 content TEXT,
-                original_content TEXT,
                 content_hash TEXT NOT NULL,
                 image_paths TEXT,
                 ocr_text TEXT,
-                embedding BLOB,
                 tags TEXT,
                 user_note TEXT,
                 metadata TEXT,
-                is_pinned INTEGER NOT NULL DEFAULT 0,
                 is_favorite INTEGER NOT NULL DEFAULT 0,
                 is_deleted INTEGER NOT NULL DEFAULT 0,
-                pinned_at INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -673,28 +595,6 @@ impl ClipboardRepository {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_type ON clipboard_items(type)")
             .execute(&self.pool)
             .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_is_pinned ON clipboard_items(is_pinned)")
-            .execute(&self.pool)
-            .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS clipboard_raw_formats (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_id TEXT NOT NULL,
-                mime_type TEXT NOT NULL,
-                data BLOB NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_raw_formats_item_id ON clipboard_raw_formats(item_id)",
-        )
-        .execute(&self.pool)
-        .await?;
 
         sqlx::query(
             r#"
@@ -737,11 +637,8 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// V1 -> V2: Add pinned_at and code_language columns
+    /// V1 -> V2: Add code_language column
     async fn migrate_v1_to_v2(&self) -> Result<(), sqlx::Error> {
-        let _ = sqlx::query("ALTER TABLE clipboard_items ADD COLUMN pinned_at INTEGER")
-            .execute(&self.pool)
-            .await;
         let _ = sqlx::query("ALTER TABLE clipboard_items ADD COLUMN code_language TEXT")
             .execute(&self.pool)
             .await;
@@ -775,34 +672,8 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// V3 -> V4: Add dedicated workbench pin order column.
+    /// V3 -> V4: Legacy workbench pin order migration (retired; schema version preserved for old DBs).
     async fn migrate_v3_to_v4(&self) -> Result<(), sqlx::Error> {
-        let _ = sqlx::query("ALTER TABLE clipboard_items ADD COLUMN pin_order INTEGER")
-            .execute(&self.pool)
-            .await;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_pinned_order ON clipboard_items(is_deleted, is_pinned, pin_order)",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        // Backfill existing pinned rows so old users keep a stable order after upgrade.
-        let pinned_ids = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM clipboard_items
-             WHERE is_deleted = 0 AND is_pinned = 1
-             ORDER BY pinned_at ASC, created_at ASC, id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (idx, id) in pinned_ids.iter().enumerate() {
-            sqlx::query("UPDATE clipboard_items SET pin_order = ? WHERE id = ?")
-                .bind((idx as i64) + 1)
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
-        }
-
         Ok(())
     }
 
@@ -886,82 +757,8 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// V6 -> V7: Add multi-workbench support.
+    /// V6 -> V7: Legacy multi-workbench migration (table retired; schema version preserved for old DBs).
     async fn migrate_v6_to_v7(&self) -> Result<(), sqlx::Error> {
-        let _ = sqlx::query("ALTER TABLE clipboard_items ADD COLUMN workbench_id TEXT")
-            .execute(&self.pool)
-            .await;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS workbenches (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                is_default INTEGER NOT NULL DEFAULT 0,
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_clipboard_items_workbench_id ON clipboard_items(workbench_id)",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_workbenches_sort_order ON workbenches(sort_order)",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        let default_workbench_id = self.ensure_default_workbench().await?;
-
-        // Heal any duplicate `is_default = 1` workbenches left by older cross-machine imports
-        // before enforcing the single-default partial unique index.
-        let extra_defaults: Vec<(String,)> = sqlx::query_as(
-            "SELECT id FROM workbenches WHERE is_default = 1 AND id != ?",
-        )
-        .bind(&default_workbench_id)
-        .fetch_all(&self.pool)
-        .await?;
-        if !extra_defaults.is_empty() {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            for (dup_id,) in &extra_defaults {
-                sqlx::query(
-                    "UPDATE clipboard_items SET workbench_id = ? WHERE workbench_id = ?",
-                )
-                .bind(&default_workbench_id)
-                .bind(dup_id)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query("DELETE FROM workbenches WHERE id = ?")
-                    .bind(dup_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-        }
-
-        sqlx::query(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_workbenches_single_default ON workbenches(is_default) WHERE is_default = 1",
-        )
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query(
-            "UPDATE clipboard_items
-             SET workbench_id = ?
-             WHERE is_deleted = 0 AND is_pinned = 1 AND (workbench_id IS NULL OR TRIM(workbench_id) = '')",
-        )
-        .bind(&default_workbench_id)
-        .execute(&self.pool)
-        .await?;
-
         Ok(())
     }
 
@@ -1045,32 +842,26 @@ impl ClipboardRepository {
         sqlx::query(
             r#"
             INSERT INTO clipboard_items (
-                id, type, content, original_content, content_hash,
-                image_paths, ocr_text, code_language, embedding, tags, user_note,
-                metadata, is_pinned, is_favorite, is_deleted,
-                pinned_at, pin_order, favorite_order, workbench_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, type, content, content_hash,
+                image_paths, ocr_text, code_language, tags, user_note,
+                metadata, is_favorite, is_deleted,
+                favorite_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&item.id)
         .bind(&item.type_)
         .bind(&item.content)
-        .bind(&item.original_content)
         .bind(&item.content_hash)
         .bind(&item.image_paths)
         .bind(&item.ocr_text)
         .bind(&item.code_language)
-        .bind(&item.embedding)
         .bind(&item.tags)
         .bind(&item.user_note)
         .bind(&item.metadata)
-        .bind(item.is_pinned)
         .bind(item.is_favorite)
         .bind(item.is_deleted)
-        .bind(item.pinned_at)
-        .bind(item.pin_order)
         .bind(item.favorite_order)
-        .bind(&item.workbench_id)
         .bind(item.created_at)
         .bind(item.updated_at)
         .execute(&self.pool)
@@ -1081,38 +872,6 @@ impl ClipboardRepository {
         self.record_user_tags_present(&affected_user_tags).await?;
 
         Ok(())
-    }
-
-    pub async fn backfill_image_paths_if_missing(
-        &self,
-        id: &str,
-        image_paths: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let res = sqlx::query(
-            "UPDATE clipboard_items SET image_paths = ? WHERE id = ? AND type = 'image' AND (image_paths IS NULL OR TRIM(image_paths) = '')",
-        )
-        .bind(image_paths)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
-    }
-
-    pub async fn upsert_imported_workbench(&self, wb: &Workbench) -> Result<String, sqlx::Error> {
-        if wb.is_default {
-            return self.ensure_default_workbench().await;
-        }
-        sqlx::query(
-            "INSERT OR IGNORE INTO workbenches (id, name, is_default, sort_order, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?)",
-        )
-        .bind(&wb.id)
-        .bind(&wb.name)
-        .bind(wb.sort_order)
-        .bind(wb.created_at)
-        .bind(wb.updated_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(wb.id.clone())
     }
 
     pub async fn find_by_hash(&self, hash: &str) -> Result<Option<ClipboardItem>, sqlx::Error> {
@@ -1214,7 +973,7 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// 轻量查询：排除 embedding 和 original_content 大字段
+    /// 轻量查询：截断超长正文，按需回填完整内容
     pub async fn get_recent_light(&self, limit: i32) -> Result<Vec<ClipboardItem>, sqlx::Error> {
         let safe_limit = limit.clamp(1, 5000);
         let sql = format!(
@@ -1259,12 +1018,11 @@ impl ClipboardRepository {
         query: Option<&str>,
         limit: i32,
         only_favorite: bool,
-        only_pinned: bool,
     ) -> Result<Vec<String>, sqlx::Error> {
         let normalized_limit = limit.clamp(1, 200);
         let normalized_query = query.unwrap_or("").trim().to_ascii_lowercase();
 
-        if !only_favorite && !only_pinned {
+        if !only_favorite {
             if normalized_query.is_empty() {
                 let tags = sqlx::query_scalar::<_, String>(
                     "SELECT tag FROM user_tag_index
@@ -1307,8 +1065,7 @@ impl ClipboardRepository {
                   AND json_valid(ci.tags) = 1
                   AND TRIM(CAST(j.value AS TEXT)) != ''
                   AND SUBSTR(UPPER(TRIM(CAST(j.value AS TEXT))), 1, 3) != 'AI:'
-                  AND (? = 0 OR ci.is_favorite = 1)
-                  AND (? = 0 OR ci.is_pinned = 1)
+                  AND ci.is_favorite = 1
                   AND (? = 1 OR LOWER(CAST(j.value AS TEXT)) LIKE ? ESCAPE '\')
                 GROUP BY TRIM(CAST(j.value AS TEXT))
             ) AS t
@@ -1316,8 +1073,6 @@ impl ClipboardRepository {
             LIMIT ?
             "#,
         )
-        .bind(only_favorite)
-        .bind(only_pinned)
         .bind(empty_query)
         .bind(&like_pattern)
         .bind(normalized_limit)
@@ -1331,7 +1086,6 @@ impl ClipboardRepository {
         &self,
         limit: i32,
         only_favorite: bool,
-        only_pinned: bool,
     ) -> Result<Vec<crate::core::models::TagFacet>, sqlx::Error> {
         let normalized_limit = limit.clamp(1, 200);
         let rows: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -1361,7 +1115,6 @@ impl ClipboardRepository {
                   AND ci.tags IS NOT NULL
                   AND json_valid(ci.tags) = 1
                   AND (? = 0 OR ci.is_favorite = 1)
-                  AND (? = 0 OR ci.is_pinned = 1)
             )
             WHERE norm_tag != ''
               AND SUBSTR(UPPER(norm_tag), 1, 7) != 'SOURCE:'
@@ -1372,7 +1125,6 @@ impl ClipboardRepository {
             "#,
         )
         .bind(only_favorite)
-        .bind(only_pinned)
         .bind(normalized_limit)
         .fetch_all(&self.pool)
         .await?;
@@ -1718,15 +1470,12 @@ impl ClipboardRepository {
             r#"
             UPDATE clipboard_items SET
                 content = CASE WHEN ? THEN ? ELSE content END,
-                original_content = CASE WHEN ? THEN ? ELSE original_content END,
                 content_hash = COALESCE(?, content_hash),
                 tags = ?, user_note = ?, code_language = ?, metadata = ?,
-                is_pinned = ?, is_favorite = ?, pinned_at = ?, workbench_id = ?, updated_at = ?
+                is_favorite = ?, updated_at = ?
             WHERE id = ? AND is_deleted = 0
             "#,
         )
-        .bind(should_update_content)
-        .bind(&item.content)
         .bind(should_update_content)
         .bind(&item.content)
         .bind(&recomputed_hash)
@@ -1734,23 +1483,11 @@ impl ClipboardRepository {
         .bind(&item.user_note)
         .bind(&item.code_language)
         .bind(&item.metadata)
-        .bind(item.is_pinned)
         .bind(item.is_favorite)
-        .bind(item.pinned_at)
-        .bind(&item.workbench_id)
         .bind(item.updated_at)
         .bind(&item.id)
         .execute(&mut *tx)
         .await?;
-
-        // When the user edits a rich-text item's body, purge stale HTML/RTF raw formats
-        // atomically so future copy/paste uses the edited text instead of pre-edit HTML/RTF.
-        if should_update_content {
-            sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
-                .bind(&item.id)
-                .execute(&mut *tx)
-                .await?;
-        }
 
         tx.commit().await?;
 
@@ -1766,47 +1503,6 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    pub async fn update_input_snapshot(
-        &self,
-        item_id: &str,
-        content: &str,
-        content_hash: &str,
-        metadata: &str,
-        updated_at: i64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            UPDATE clipboard_items SET
-                content = ?, original_content = ?, content_hash = ?, metadata = ?,
-                updated_at = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(content)
-        .bind(content)
-        .bind(content_hash)
-        .bind(metadata)
-        .bind(updated_at)
-        .bind(item_id)
-        .execute(&self.pool)
-        .await?;
-
-        // The same item id may have been uploaded while an IME was still composing.
-        // Mark it pending again so the collector can send the final text.
-        sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
-            .bind(item_id)
-            .execute(&self.pool)
-            .await?;
-
-        if let Ok(Some(item)) = self.find_by_id(item_id).await {
-            self.update_fts(&item).await;
-        }
-        // Keep usage-driven favorite_order auto-promotion consistent with `touch()`.
-        self.touch(item_id).await?;
-
-        Ok(())
-    }
-
     pub async fn update_duplicate_text_content(
         &self,
         item_id: &str,
@@ -1817,11 +1513,10 @@ impl ClipboardRepository {
         sqlx::query(
             r#"
             UPDATE clipboard_items SET
-                content = ?, original_content = ?, content_hash = ?, updated_at = ?
+                content = ?, content_hash = ?, updated_at = ?
             WHERE id = ?
             "#,
         )
-        .bind(clean_content)
         .bind(clean_content)
         .bind(&clean_hash)
         .bind(now)
@@ -1848,10 +1543,10 @@ impl ClipboardRepository {
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::delete_fts_entry_in_tx(&mut tx, id).await?;
-        sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
+        let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
             .bind(id)
             .execute(&mut *tx)
-            .await?;
+            .await;
         sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -1880,7 +1575,6 @@ impl ClipboardRepository {
             r#"
             SELECT * FROM clipboard_items 
             WHERE is_deleted = 0 
-              AND is_pinned = 0 
               AND is_favorite = 0 
               AND type = 'text'
               AND created_at >= ?
@@ -2058,9 +1752,7 @@ impl ClipboardRepository {
 
     pub async fn find_by_id(&self, id: &str) -> Result<Option<ClipboardItem>, sqlx::Error> {
         let item = sqlx::query_as::<_, ClipboardItem>(
-            "SELECT clipboard_items.*, \
-             EXISTS(SELECT 1 FROM clipboard_raw_formats WHERE item_id = clipboard_items.id) AS has_raw_formats \
-             FROM clipboard_items WHERE id = ? AND is_deleted = 0 LIMIT 1",
+            "SELECT * FROM clipboard_items WHERE id = ? AND is_deleted = 0 LIMIT 1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -2069,52 +1761,8 @@ impl ClipboardRepository {
         Ok(item)
     }
 
-    pub async fn ensure_default_workbench(&self) -> Result<String, sqlx::Error> {
-        if let Some(existing_id) = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM workbenches WHERE is_default = 1 ORDER BY sort_order ASC, created_at ASC LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        {
-            return Ok(existing_id);
-        }
-
-        let now = chrono::Utc::now().timestamp();
-        let workbench_id = uuid::Uuid::new_v4().to_string();
-        // Use INSERT OR IGNORE so concurrent initializers racing on `idx_workbenches_single_default`
-        // safely resolve to the single authoritative default workbench row.
-        sqlx::query(
-            "INSERT OR IGNORE INTO workbenches (id, name, is_default, sort_order, created_at, updated_at)
-             VALUES (?, ?, 1, 1, ?, ?)",
-        )
-        .bind(&workbench_id)
-        .bind(DEFAULT_WORKBENCH_NAME)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        sqlx::query_scalar::<_, String>(
-            "SELECT id FROM workbenches WHERE is_default = 1 ORDER BY sort_order ASC, created_at ASC LIMIT 1",
-        )
-        .fetch_one(&self.pool)
-        .await
-    }
-
-    pub async fn list_workbenches(&self) -> Result<Vec<Workbench>, sqlx::Error> {
-        self.ensure_default_workbench().await?;
-        let workbenches = sqlx::query_as::<_, Workbench>(
-            "SELECT * FROM workbenches
-             ORDER BY is_default DESC, sort_order ASC, created_at ASC, id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(workbenches)
-    }
-
     /// Return favorite items in persisted collection order using bounded light projection.
-    /// Full payloads (`content` / `original_content` / `ocr_text`) are hydrated on demand via `get_item_by_id`.
+    /// Full payloads (`content` / `ocr_text`) are hydrated on demand via `get_item_by_id`.
     pub async fn get_collection_favorite_items(&self) -> Result<Vec<ClipboardItem>, sqlx::Error> {
         let sql = format!(
             "SELECT {columns}
@@ -2220,127 +1868,6 @@ impl ClipboardRepository {
         }
         tx.commit().await?;
 
-        Ok(())
-    }
-
-    // ========== Raw Formats CRUD ==========
-
-    /// Insert raw clipboard format data (zstd-compressed off the async worker) atomically for an item.
-    pub async fn insert_raw_formats(
-        &self,
-        item_id: &str,
-        formats: &[(String, Vec<u8>)],
-    ) -> Result<(), sqlx::Error> {
-        if formats.is_empty() {
-            return Ok(());
-        }
-        let owned_formats = formats.to_vec();
-        let compressed_formats = tokio::task::spawn_blocking(move || {
-            owned_formats
-                .into_iter()
-                .map(|(mime_type, data)| {
-                    let compressed =
-                        zstd::encode_all(data.as_slice(), 3).unwrap_or(data);
-                    (mime_type, compressed)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|e| {
-            sqlx::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("zstd compress task failed: {}", e),
-            ))
-        })?;
-
-        let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for (mime_type, compressed) in compressed_formats {
-            sqlx::query(
-                "INSERT INTO clipboard_raw_formats (item_id, mime_type, data, created_at) VALUES (?, ?, ?, ?)",
-            )
-            .bind(item_id)
-            .bind(&mime_type)
-            .bind(&compressed)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Get raw clipboard format data for an item (zstd-decompressed off the async worker).
-    pub async fn get_raw_formats(
-        &self,
-        item_id: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>, sqlx::Error> {
-        let rows: Vec<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT mime_type, data FROM clipboard_raw_formats WHERE item_id = ?")
-                .bind(item_id)
-                .fetch_all(&self.pool)
-                .await?;
-
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        tokio::task::spawn_blocking(move || {
-            let mut results = Vec::with_capacity(rows.len());
-            for (mime_type, compressed) in rows {
-                match zstd::decode_all(compressed.as_slice()) {
-                    Ok(decompressed) => results.push((mime_type, decompressed)),
-                    Err(_) => {
-                        // Fallback: treat as uncompressed (migration safety)
-                        results.push((mime_type, compressed));
-                    }
-                }
-            }
-            results
-        })
-        .await
-        .map_err(|e| {
-            sqlx::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("zstd decompress task failed: {}", e),
-            ))
-        })
-    }
-
-    /// Batch-fetch all raw clipboard formats in a single query (decompressed off the async worker).
-    pub async fn get_all_raw_formats_map(
-        &self,
-    ) -> Result<std::collections::HashMap<String, Vec<(String, Vec<u8>)>>, sqlx::Error> {
-        let rows: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
-            "SELECT item_id, mime_type, data FROM clipboard_raw_formats",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        tokio::task::spawn_blocking(move || {
-            let mut map: std::collections::HashMap<String, Vec<(String, Vec<u8>)>> =
-                std::collections::HashMap::new();
-            for (item_id, mime_type, compressed) in rows {
-                let data = zstd::decode_all(compressed.as_slice()).unwrap_or(compressed);
-                map.entry(item_id).or_default().push((mime_type, data));
-            }
-            map
-        })
-        .await
-        .map_err(|e| {
-            sqlx::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("zstd batch decompress task failed: {}", e),
-            ))
-        })
-    }
-
-    /// Delete all raw format data for an item.
-    pub async fn delete_raw_formats(&self, item_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
-            .bind(item_id)
-            .execute(&self.pool)
-            .await?;
         Ok(())
     }
 
@@ -2809,9 +2336,9 @@ impl ClipboardRepository {
 
         for (id, type_, image_paths, tags) in rows {
             // Re-verify protection predicates inside the IMMEDIATE write transaction so a
-            // concurrent pin/favorite cannot be hard-deleted by a stale candidate snapshot.
+            // concurrent favorite cannot be hard-deleted by a stale candidate snapshot.
             let res = sqlx::query(
-                "DELETE FROM clipboard_items WHERE id = ? AND is_deleted = 0 AND is_pinned = 0 AND is_favorite = 0",
+                "DELETE FROM clipboard_items WHERE id = ? AND is_deleted = 0 AND is_favorite = 0",
             )
             .bind(&id)
             .execute(&mut **tx)
@@ -2820,10 +2347,10 @@ impl ClipboardRepository {
                 continue;
             }
             Self::delete_fts_entry_in_tx(tx, &id).await?;
-            sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
+            let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
                 .bind(&id)
                 .execute(&mut **tx)
-                .await?;
+                .await;
             sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
                 .bind(&id)
                 .execute(&mut **tx)
@@ -2851,7 +2378,7 @@ impl ClipboardRepository {
 
         // Count non-protected items inside the write transaction to prevent TOCTOU races
         let (total_unprotected,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0 AND is_pinned = 0 AND is_favorite = 0",
+            "SELECT COUNT(*) FROM clipboard_items WHERE is_deleted = 0 AND is_favorite = 0",
         )
         .fetch_one(&mut *tx)
         .await?;
@@ -2865,10 +2392,10 @@ impl ClipboardRepository {
         // Select candidates: aged out OR excess (oldest updated_at first so actively reused items stay safe)
         let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
             r#"SELECT id, type, image_paths, tags FROM clipboard_items
-               WHERE is_deleted = 0 AND is_pinned = 0 AND is_favorite = 0
+               WHERE is_deleted = 0 AND is_favorite = 0
                AND (updated_at < ? OR id IN (
                    SELECT id FROM clipboard_items
-                   WHERE is_deleted = 0 AND is_pinned = 0 AND is_favorite = 0
+                   WHERE is_deleted = 0 AND is_favorite = 0
                    ORDER BY updated_at ASC, id ASC
                    LIMIT ?
                ))
@@ -2900,7 +2427,7 @@ impl ClipboardRepository {
 
         let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
             r#"SELECT id, type, image_paths, tags FROM clipboard_items
-               WHERE is_deleted = 0 AND is_pinned = 0 AND is_favorite = 0
+               WHERE is_deleted = 0 AND is_favorite = 0
                AND updated_at >= ?
                ORDER BY updated_at ASC, id ASC"#,
         )
@@ -2961,32 +2488,14 @@ mod tests {
         old_favorite.updated_at = old_favorite.created_at;
         old_favorite.is_favorite = true;
 
-        let mut old_pinned = ClipboardItem::new_text(
-            "工作区置顶任务 剪贴板检索".to_string(),
-            test_metadata("Code.exe"),
-        );
-        old_pinned.created_at = chrono::Utc::now().timestamp() - 30 * 86400;
-        old_pinned.updated_at = old_pinned.created_at;
-        old_pinned.is_pinned = true;
-        old_pinned.workbench_id = Some("default".to_string());
-
         repo.insert(&old_plain).await.unwrap();
         repo.insert(&old_favorite).await.unwrap();
-        repo.insert(&old_pinned).await.unwrap();
 
-        // Health stats & integrity check
-        let stats = repo.get_health_stats(true).await.unwrap();
-        assert!(
-            stats.quick_check_ok,
-            "quick_check failed: {}",
-            stats.quick_check_message
-        );
-        assert_eq!(stats.schema_version, ClipboardRepository::CURRENT_SCHEMA_VERSION);
-        assert_eq!(stats.total_items, 3);
-        assert_eq!(stats.favorite_items, 1);
-        assert_eq!(stats.pinned_items, 1);
+        // Integrity check
+        let (ok, msg) = repo.run_quick_check().await.unwrap();
+        assert!(ok, "quick_check failed: {msg}");
 
-        // Favorite vs Pinned semantic isolation during search
+        // Favorite filter during search
         let fav_results = repo
             .search(
                 "剪贴板检索",
@@ -3001,28 +2510,13 @@ mod tests {
         assert_eq!(fav_results.len(), 1);
         assert_eq!(fav_results[0].id, old_favorite.id);
 
-        let pin_results = repo
-            .search(
-                "剪贴板检索",
-                &SearchFilters {
-                    is_pinned: Some(true),
-                    ..Default::default()
-                },
-                20,
-            )
-            .await
-            .unwrap();
-        assert_eq!(pin_results.len(), 1);
-        assert_eq!(pin_results[0].id, old_pinned.id);
-
-        // Cleanup deletes aged unprotected item but preserves favorite & pinned items
+        // Cleanup deletes aged unprotected item but preserves favorite item
         let deleted = repo.cleanup_expired_items(100, 7).await.unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].id, old_plain.id);
 
         assert!(repo.find_by_id(&old_plain.id).await.unwrap().is_none());
         assert!(repo.find_by_id(&old_favorite.id).await.unwrap().is_some());
-        assert!(repo.find_by_id(&old_pinned.id).await.unwrap().is_some());
 
         // Wildcard & quote safety test: searching literal "100%" or "O'Brien" must not over-match or error
         let mut wildcard_item = ClipboardItem::new_text(
@@ -3051,28 +2545,15 @@ mod tests {
         assert_eq!(tag_hits.len(), 1);
         assert_eq!(tag_hits[0].id, wildcard_item.id);
 
-        // Regression test: update_input_snapshot & update_duplicate_text_content must execute cleanly
-        // (previously failed with SQLite "no such column: content_updated").
+        // Regression test: update_duplicate_text_content must execute cleanly
         repo.update_duplicate_text_content(&wildcard_item.id, "cleaned duplicate content")
             .await
             .expect("update_duplicate_text_content should succeed");
         let after_dup = repo.find_by_id(&wildcard_item.id).await.unwrap().unwrap();
         assert_eq!(after_dup.content.as_deref(), Some("cleaned duplicate content"));
 
-        repo.update_input_snapshot(
-            &wildcard_item.id,
-            "final IME text",
-            &ClipboardItem::calculate_text_hash("final IME text"),
-            &serde_json::to_string(&test_metadata("WeChat.exe")).unwrap(),
-            chrono::Utc::now().timestamp(),
-        )
-        .await
-        .expect("update_input_snapshot should succeed");
-        let after_ime = repo.find_by_id(&wildcard_item.id).await.unwrap().unwrap();
-        assert_eq!(after_ime.content.as_deref(), Some("final IME text"));
-
         // Regression test: update() with content_updated=true recomputes content_hash
-        let mut edited = after_ime.clone();
+        let mut edited = after_dup.clone();
         edited.content = Some("edited unique body".to_string());
         edited.content_updated = true;
         repo.update(&edited).await.unwrap();
@@ -3107,25 +2588,6 @@ mod tests {
         assert_eq!(link_hits.len(), 1);
         assert_eq!(link_hits[0].id, wildcard_item.id);
 
-        // Regression test: editing rich-text item must delete stale clipboard_raw_formats
-        let rich_item = ClipboardItem::new_text("before edit rich".to_string(), test_metadata("Word.exe"));
-        repo.insert(&rich_item).await.unwrap();
-        repo.insert_raw_formats(
-            &rich_item.id,
-            &[(
-                "HTML Format".to_string(),
-                b"<b>before edit rich</b>".to_vec(),
-            )],
-        )
-        .await
-        .unwrap();
-        assert!(!repo.get_raw_formats(&rich_item.id).await.unwrap().is_empty());
-        let mut rich_edited = rich_item.clone();
-        rich_edited.content = Some("after edit plain".to_string());
-        rich_edited.content_updated = true;
-        repo.update(&rich_edited).await.unwrap();
-        assert!(repo.get_raw_formats(&rich_item.id).await.unwrap().is_empty());
-
         // Regression test: punctuation-bearing FTS queries (foo-bar, v0.7.15, C++) match cleanly
         let punct_item = ClipboardItem::new_text(
             "Release foo-bar v0.7.15 built with C++".to_string(),
@@ -3145,46 +2607,7 @@ mod tests {
             .iter()
             .any(|i| i.id == punct_item.id));
 
-        // Regression test: default workbench filter matches both "default" and resolved UUID
-        let wb_id = repo.ensure_default_workbench().await.unwrap();
-        let mut pinned_distractor = distractor_item.clone();
-        pinned_distractor.is_pinned = true;
-        pinned_distractor.workbench_id = Some(wb_id.clone());
-        repo.update(&pinned_distractor).await.unwrap();
-        assert!(!repo.find_by_id(&wildcard_item.id).await.unwrap().unwrap().is_pinned);
-        assert!(repo.find_by_id(&distractor_item.id).await.unwrap().unwrap().is_pinned);
-        let default_wb_hits_by_alias = repo
-            .search(
-                "",
-                &SearchFilters {
-                    is_pinned: Some(true),
-                    workbench_id: Some("default".to_string()),
-                    ..Default::default()
-                },
-                20,
-            )
-            .await
-            .unwrap();
-        assert!(default_wb_hits_by_alias
-            .iter()
-            .any(|i| i.id == distractor_item.id));
-        let default_wb_hits_by_uuid = repo
-            .search(
-                "",
-                &SearchFilters {
-                    is_pinned: Some(true),
-                    workbench_id: Some(wb_id.clone()),
-                    ..Default::default()
-                },
-                20,
-            )
-            .await
-            .unwrap();
-        assert!(default_wb_hits_by_uuid
-            .iter()
-            .any(|i| i.id == distractor_item.id));
-
-        // Regression test: FTS v4 indexes tags (including stripped AI: tags), search_ids returns
+        // Regression test: FTS v8 indexes tags (including stripped AI: tags), search_ids returns
         // lightweight IDs only, and superseded search_generation cancels cleanly.
         let mut tagged_item = ClipboardItem::new_text(
             "plain body without tag word".to_string(),

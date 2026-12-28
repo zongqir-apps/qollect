@@ -1,6 +1,5 @@
 //! Independent on-demand `720×560` GPUI Settings Window (0 MB idle memory when closed).
-//! Covers all 5 user-approved domains: General, Capture (WeChat/WeCom split + Input Capture),
-//! Shortcuts (live Win32 hotkey rebind), Integrations (Email, AI, OCR, Collector, Share), and Data.
+//! Covers General, Capture, Shortcuts (live Win32 hotkey rebind), Integrations (AI, Native OCR, Collector), and Data.
 
 mod panels;
 
@@ -21,27 +20,21 @@ use gpui_kit::{
     WindowOptions, div, px, size,
 };
 use parking_lot::Mutex;
-use qollect_core::ai::{AIConfig, AIProvider, AIService};
-use qollect_core::config::{CollectorConfig, GeneralConfig};
-use qollect_core::core::clipboard_manager::ClipboardManager;
-use qollect_core::email::config::MASKED_EMAIL_PASSWORD;
-use qollect_core::email::{EmailRelayConfig, EmailService};
-use qollect_core::input_capture::InputCaptureState;
-use qollect_core::ocr::{OcrConfig, OcrProviderType};
-use qollect_core::share::ShareConfig;
-use qollect_core::updater::{DownloadProgress, UpdateCheckOutcome, UpdateManifest};
 use qollect_host::{
     DEFAULT_TOGGLE_SHORTCUT, TrayDaemonHandle, is_win32_autostart_enabled, parse_global_hotkey,
     resolve_startup_hotkey, set_win32_autostart,
 };
-use qollect_presenter::{PresenterAction, QollectPresenter};
+use qollect_presenter::{
+    AiSaveRequest, AiSettingsDto, CollectorSaveRequest, CollectorSettingsDto, GeneralSettingsDto,
+    OcrSettingsDto, QollectPresenter, SettingsPresenter, StorageSummaryDto, UpdateCheckResult,
+    UpdateDownloadProgress, UpdateManifestDto,
+};
 
 use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, lucide_icon, rgba_alpha};
 
 pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
 const AUTOSTART_REG_NAME: &str = "Qollect";
-const MASK_SENTINEL: &str = MASKED_EMAIL_PASSWORD;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -67,11 +60,10 @@ impl SettingsTab {
 
 #[derive(Clone)]
 pub struct SettingsRuntimeHandles {
-    pub manager: Arc<ClipboardManager>,
     pub presenter: Arc<QollectPresenter>,
-    pub input_capture: Arc<InputCaptureState>,
+    settings: SettingsPresenter,
     pub tray_daemon: Option<TrayDaemonHandle>,
-    available_update: Arc<Mutex<Option<UpdateManifest>>>,
+    available_update: Arc<Mutex<Option<UpdateManifestDto>>>,
     active_window: Arc<Mutex<Option<AnyWindowHandle>>>,
     opening: Arc<AtomicBool>,
     hud_window: Arc<Mutex<Option<AnyWindowHandle>>>,
@@ -79,15 +71,13 @@ pub struct SettingsRuntimeHandles {
 
 impl SettingsRuntimeHandles {
     pub fn new(
-        manager: Arc<ClipboardManager>,
         presenter: Arc<QollectPresenter>,
-        input_capture: Arc<InputCaptureState>,
         tray_daemon: Option<TrayDaemonHandle>,
     ) -> Self {
+        let settings = presenter.settings();
         Self {
-            manager,
             presenter,
-            input_capture,
+            settings,
             tray_daemon,
             available_update: Arc::new(Mutex::new(None)),
             active_window: Arc::new(Mutex::new(None)),
@@ -96,11 +86,15 @@ impl SettingsRuntimeHandles {
         }
     }
 
-    pub fn available_update(&self) -> Option<UpdateManifest> {
+    pub fn settings(&self) -> &SettingsPresenter {
+        &self.settings
+    }
+
+    pub fn available_update(&self) -> Option<UpdateManifestDto> {
         self.available_update.lock().clone()
     }
 
-    pub fn set_available_update(&self, manifest: Option<UpdateManifest>) {
+    pub fn set_available_update(&self, manifest: Option<UpdateManifestDto>) {
         *self.available_update.lock() = manifest;
     }
 
@@ -199,15 +193,12 @@ pub(super) struct SettingsWindowView {
     focus_handle: FocusHandle,
     _activation_sub: Subscription,
     pub(super) active_tab: SettingsTab,
-    pub(super) general: GeneralConfig,
+    pub(super) general: GeneralSettingsDto,
     pub(super) autostart_actual: bool,
-    pub(super) email: EmailRelayConfig,
-    pub(super) ai: AIConfig,
-    pub(super) ocr: OcrConfig,
-    pub(super) collector: CollectorConfig,
-    pub(super) share: ShareConfig,
-    pub(super) storage_count: i64,
-    pub(super) storage_bytes: u64,
+    pub(super) ai: AiSettingsDto,
+    pub(super) ocr: OcrSettingsDto,
+    pub(super) collector: CollectorSettingsDto,
+    pub(super) storage: StorageSummaryDto,
     pub(super) recording_shortcut: bool,
     pub(super) clear_all_armed: bool,
     clear_all_seq: u64,
@@ -223,25 +214,13 @@ pub(super) struct SettingsWindowView {
     _shortcut_sub: Subscription,
     pub(super) cleanup_max_items_input: Entity<InputState>,
     pub(super) cleanup_max_days_input: Entity<InputState>,
-    // Email inputs
-    pub(super) email_host: Entity<InputState>,
-    pub(super) email_port: Entity<InputState>,
-    pub(super) email_from: Entity<InputState>,
-    pub(super) email_user: Entity<InputState>,
-    pub(super) email_pass: Entity<InputState>,
-    pub(super) email_recips: Entity<InputState>,
     // AI inputs
     pub(super) ai_key: Entity<InputState>,
     pub(super) ai_model: Entity<InputState>,
     pub(super) ai_custom_url: Entity<InputState>,
-    // OCR inputs
-    pub(super) ocr_key: Entity<InputState>,
-    pub(super) ocr_model: Entity<InputState>,
     // Collector inputs
     pub(super) collector_endpoint: Entity<InputState>,
     pub(super) collector_token: Entity<InputState>,
-    // Share inputs
-    pub(super) share_relay_url: Entity<InputState>,
 }
 
 const STORED_SECRET_PH: &str = "已保存密钥（留空保持不变，输入即覆盖）";
@@ -266,22 +245,12 @@ impl SettingsWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (general, email, ai, ocr, collector, share, (storage_count, storage_bytes)) =
-            qollect_core::async_rt::block_on(async {
-                let m = &handles.manager;
-                let g = m.load_general_config().await.unwrap_or_default();
-                let em = m
-                    .load_email_relay_config()
-                    .await
-                    .unwrap_or_default()
-                    .masked_for_client();
-                let a = m.load_ai_config().await.unwrap_or_default();
-                let o = m.load_ocr_config().await.unwrap_or_default();
-                let c = m.load_collector_config().await.unwrap_or_default();
-                let s = m.load_share_config().await.unwrap_or_default();
-                let st = m.get_storage_summary().await;
-                (g, em, a, o, c, s, st)
-            });
+        let snap = handles.settings.load_snapshot_sync();
+        let general = snap.general;
+        let ai = snap.ai;
+        let ocr = snap.ocr;
+        let collector = snap.collector;
+        let storage = snap.storage;
 
         let autostart_actual = if cfg!(target_os = "windows") {
             is_win32_autostart_enabled(AUTOSTART_REG_NAME)
@@ -300,10 +269,7 @@ impl SettingsWindowView {
             })
         };
 
-        let custom_url_init = match &ai.current_provider {
-            AIProvider::Custom { base_url, .. } => base_url.clone(),
-            _ => String::new(),
-        };
+        let custom_url_init = ai.custom_base_url.clone();
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -337,29 +303,17 @@ impl SettingsWindowView {
             _shortcut_sub: shortcut_sub,
             cleanup_max_items_input: mk("50000", general.cleanup_max_items.to_string(), window, cx),
             cleanup_max_days_input: mk("90", general.cleanup_max_age_days.to_string(), window, cx),
-            email_host: mk("smtp.exmail.qq.com", email.smtp_host.clone(), window, cx),
-            email_port: mk("465", email.smtp_port.to_string(), window, cx),
-            email_from: mk("发件人邮箱", email.from_address.clone(), window, cx),
-            email_user: mk("SMTP 账号", email.username.clone(), window, cx),
-            email_pass: mk_secret(!email.password.is_empty(), "授权码 / 密码", window, cx),
-            email_recips: mk("默认收件人 (逗号分隔)", email.default_recipients.join(", "), window, cx),
-            ai_key: mk_secret(!ai.get_current_api_key().is_empty(), "API Key", window, cx),
-            ai_model: mk("模型名称", ai.get_current_model(), window, cx),
+            ai_key: mk_secret(ai.has_api_key, "API Key", window, cx),
+            ai_model: mk("模型名称", ai.model.clone(), window, cx),
             ai_custom_url: mk("https://api.example.com/v1", custom_url_init, window, cx),
-            ocr_key: mk_secret(!ocr.get_current_api_key().unwrap_or_default().is_empty(), "OCR API Key (云端引擎需要)", window, cx),
-            ocr_model: mk("OCR 模型 (可选)", ocr.get_current_model().unwrap_or_default(), window, cx),
             collector_endpoint: mk("https://collector.example.com/ingest", collector.endpoint.clone(), window, cx),
-            collector_token: mk_secret(!collector.token.trim().is_empty(), "Bearer Token", window, cx),
-            share_relay_url: mk("https://qollect-share.zongqir.com", share.relay_url.clone().unwrap_or_default(), window, cx),
+            collector_token: mk_secret(collector.has_token, "Bearer Token", window, cx),
             general,
             autostart_actual,
-            email,
             ai,
             ocr,
             collector,
-            share,
-            storage_count,
-            storage_bytes,
+            storage,
             recording_shortcut: false,
             clear_all_armed: false,
             clear_all_seq: 0,
@@ -431,28 +385,18 @@ impl SettingsWindowView {
     }
 
     pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.general.validate();
         let cfg = self.general.clone();
-        qollect_core::platform::clipboard_trait::set_ignore_sensitive_clipboard(
-            cfg.ignore_sensitive_clipboard_enabled,
-        );
-        self.handles.input_capture.set_enabled(cfg.input_capture_enabled);
-
-        let manager = Arc::clone(&self.handles.manager);
-        let presenter = Arc::clone(&self.handles.presenter);
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    qollect_core::async_rt::block_on(async move {
-                        manager.save_general_config(&cfg).await.map_err(|e| e.to_string())?;
-                        let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
-                        Ok::<_, String>(())
-                    })
-                })
+                .spawn(async move { settings.save_general_sync(&cfg) })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(()) => view.show_toast(toast_msg, window, cx),
+                Ok(saved) => {
+                    view.general = saved;
+                    view.show_toast(toast_msg, window, cx);
+                }
                 Err(e) => view.show_toast(format!("保存失败: {e}"), window, cx),
             });
         })
@@ -537,83 +481,29 @@ impl SettingsWindowView {
         self.save_general_now("全局快捷键已保存并实时生效", window, cx);
     }
 
-    pub(super) fn save_email(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let port = self.email_port.read(cx).value().trim().parse::<u16>().unwrap_or(465);
-        let mut cfg = self.email.clone();
-        cfg.smtp_host = self.email_host.read(cx).value().trim().to_string();
-        cfg.smtp_port = port;
-        cfg.from_address = self.email_from.read(cx).value().trim().to_string();
-        cfg.username = self.email_user.read(cx).value().trim().to_string();
-        let raw_pass = self.email_pass.read(cx).value().to_string();
-        cfg.password = if raw_pass.trim().is_empty() { MASK_SENTINEL.to_string() } else { raw_pass };
-        cfg.default_recipients = split_csv(&self.email_recips.read(cx).value());
-        self.email = cfg.clone();
-
-        let manager = Arc::clone(&self.handles.manager);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    let stored = manager.load_email_relay_config().await.unwrap_or_default();
-                    cfg.resolve_password_with_stored(&stored.password);
-                    if test_only {
-                        let target = (!cfg.from_address.is_empty()).then(|| cfg.from_address.clone());
-                        let msg = EmailService::test_connection(&cfg, target).await?;
-                        Ok::<_, String>((!cfg.password.trim().is_empty(), msg))
-                    } else {
-                        cfg.validate()?;
-                        manager.save_email_relay_config(&cfg).await.map_err(|e| e.to_string())?;
-                        Ok((!cfg.password.trim().is_empty(), "SMTP 发件配置已保存".to_string()))
-                    }
-                })
-            }).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((has_pass, msg)) => {
-                    if !test_only {
-                        let ph = if has_pass { STORED_SECRET_PH } else { "授权码 / 密码" };
-                        view.email_pass.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
-                    }
-                    view.show_toast(msg, window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("失败: {e}"), window, cx),
-            });
-        }).detach();
-    }
-
     pub(super) fn save_or_test_ai(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let key_raw = self.ai_key.read(cx).value().trim().to_string();
-        let model = self.ai_model.read(cx).value().trim().to_string();
-        let custom_url = self.ai_custom_url.read(cx).value().trim().to_string();
-        let mut cfg = self.ai.clone();
-        if let AIProvider::Custom { ref mut base_url, .. } = cfg.current_provider {
-            *base_url = custom_url;
-        }
-        let manager = Arc::clone(&self.handles.manager);
+        let req = AiSaveRequest {
+            enabled: self.ai.enabled,
+            provider: self.ai.provider,
+            custom_base_url: self.ai_custom_url.read(cx).value().trim().to_string(),
+            api_key_input: self.ai_key.read(cx).value().to_string(),
+            model_input: self.ai_model.read(cx).value().to_string(),
+        };
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    let mut stored = manager.load_ai_config().await.unwrap_or_default();
-                    // Look up the stored key for the TARGET provider (never the previous provider).
-                    stored.current_provider = cfg.current_provider.clone();
-                    let final_key = if key_raw.is_empty() || key_raw == MASK_SENTINEL { stored.get_current_api_key() } else { key_raw };
-                    let final_model = if model.is_empty() { cfg.current_provider.default_model() } else { model };
-                    cfg.set_current_credentials(final_key, final_model);
-                    if test_only {
-                        let svc = AIService::new(cfg.clone());
-                        svc.test_connection().await.map_err(|e| e.to_string())?;
-                        Ok::<_, String>((cfg, "AI 连通性测试通过".to_string()))
-                    } else {
-                        manager.save_ai_config(&cfg).await.map_err(|e| e.to_string())?;
-                        Ok((cfg, "AI 配置已保存并实时生效".to_string()))
-                    }
-                })
-            }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.save_or_test_ai_sync(req, test_only) })
+                .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
-                        let has_key = !saved.get_current_api_key().trim().is_empty();
+                        let ph = if saved.has_api_key { STORED_SECRET_PH } else { "API Key" };
                         view.ai = saved;
-                        let ph = if has_key { STORED_SECRET_PH } else { "API Key" };
-                        view.ai_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
+                        view.ai_key.update(cx, |i, cx| {
+                            i.set_value(String::new(), window, cx);
+                            i.set_placeholder(ph, window, cx);
+                        });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -623,35 +513,17 @@ impl SettingsWindowView {
     }
 
     pub(super) fn save_or_test_ocr(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let key_raw = self.ocr_key.read(cx).value().trim().to_string();
-        let model_raw = self.ocr_model.read(cx).value().trim().to_string();
-        let mut cfg = self.ocr.clone();
-        let manager = Arc::clone(&self.handles.manager);
+        let cfg = self.ocr.clone();
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    let mut stored = manager.load_ocr_config().await.unwrap_or_default();
-                    // Look up the stored key for the TARGET OCR provider (never the previous provider).
-                    stored.current_provider = cfg.current_provider.clone();
-                    let final_key = if key_raw.is_empty() || key_raw == MASK_SENTINEL { stored.get_current_api_key() } else { Some(key_raw) };
-                    let final_model = (!model_raw.is_empty()).then_some(model_raw);
-                    cfg.set_current_credentials(final_key, None, final_model);
-                    if test_only {
-                        let msg = ClipboardManager::test_ocr_config(&cfg)?;
-                        Ok::<_, String>((cfg, msg))
-                    } else {
-                        manager.save_ocr_config(&cfg).await.map_err(|e| e.to_string())?;
-                        Ok((cfg, "文字识别 OCR 配置已保存并热加载".to_string()))
-                    }
-                })
-            }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.save_or_test_ocr_sync(cfg, test_only) })
+                .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
-                        let has_key = !saved.get_current_api_key().unwrap_or_default().trim().is_empty();
                         view.ocr = saved;
-                        let ph = if has_key { STORED_SECRET_PH } else { "OCR API Key (云端引擎需要)" };
-                        view.ocr_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -661,36 +533,26 @@ impl SettingsWindowView {
     }
 
     pub(super) fn save_or_test_collector(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let endpoint = self.collector_endpoint.read(cx).value().trim().to_string();
-        let token_raw = self.collector_token.read(cx).value().trim().to_string();
-        let mut cfg = self.collector.clone();
-        cfg.endpoint = endpoint;
-        let manager = Arc::clone(&self.handles.manager);
+        let req = CollectorSaveRequest {
+            enabled: self.collector.enabled,
+            endpoint_input: self.collector_endpoint.read(cx).value().to_string(),
+            token_input: self.collector_token.read(cx).value().to_string(),
+        };
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    let stored = manager.load_collector_config().await.unwrap_or_default();
-                    cfg.token = if token_raw.is_empty() || token_raw == MASK_SENTINEL { stored.token } else { token_raw };
-                    cfg.validate();
-                    if cfg.enabled && !cfg.endpoint.is_empty() && !qollect_core::collector::is_allowed_collector_endpoint(&cfg.endpoint) {
-                        return Err("远程 Collector 端点必须使用 HTTPS（仅本机允许 HTTP）".to_string());
-                    }
-                    if test_only {
-                        qollect_core::collector::test_connection(&cfg).await?;
-                        Ok::<_, String>((cfg, "Collector 端点连通性测试通过".to_string()))
-                    } else {
-                        manager.save_collector_config(&cfg).await.map_err(|e| e.to_string())?;
-                        Ok((cfg, "自托管分析收集配置已保存".to_string()))
-                    }
-                })
-            }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.save_or_test_collector_sync(req, test_only) })
+                .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
-                        let has_tok = !saved.token.trim().is_empty();
+                        let ph = if saved.has_token { STORED_SECRET_PH } else { "Bearer Token" };
                         view.collector = saved;
-                        let ph = if has_tok { STORED_SECRET_PH } else { "Bearer Token" };
-                        view.collector_token.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
+                        view.collector_token.update(cx, |i, cx| {
+                            i.set_value(String::new(), window, cx);
+                            i.set_placeholder(ph, window, cx);
+                        });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -700,12 +562,13 @@ impl SettingsWindowView {
     }
 
     pub(super) fn sync_collector_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let manager = Arc::clone(&self.handles.manager);
+        let settings = self.handles.settings.clone();
         self.show_toast("正在触发 Collector 同步...", window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move { manager.sync_collector_items().await })
-            }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.sync_collector_now_sync() })
+                .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(r) => view.show_toast(
                     format!("同步完成：本次上传 {} 条，今日共 {} 条，待传 {} 条", r.uploaded, r.today_uploaded, r.pending),
@@ -717,73 +580,39 @@ impl SettingsWindowView {
         }).detach();
     }
 
-    pub(super) fn save_or_test_share(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let url_raw = self.share_relay_url.read(cx).value().trim().to_string();
-        self.share.relay_url = (!url_raw.is_empty()).then_some(url_raw);
-        let cfg = self.share.clone();
-        let manager = Arc::clone(&self.handles.manager);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    if test_only {
-                        qollect_core::share::test_share_relay_health(cfg.relay_url.as_deref()).await.map_err(|e| e.to_string())
-                    } else {
-                        if let Some(ref url) = cfg.relay_url {
-                            qollect_core::share::validate_share_relay_url(Some(url.as_str())).map_err(|e| e.to_string())?;
-                        }
-                        manager.save_share_config(&cfg).await.map_err(|e| e.to_string())?;
-                        Ok("分享中继配置已保存".to_string())
-                    }
-                })
-            }).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(msg) => view.show_toast(msg, window, cx),
-                Err(e) => view.show_error_toast(format!("分享中继失败: {e}"), window, cx),
-            });
-        }).detach();
-    }
-
     pub(super) fn save_cleanup_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items_raw = self.cleanup_max_items_input.read(cx).value().trim().to_string();
-        let days_raw = self.cleanup_max_days_input.read(cx).value().trim().to_string();
-        let Ok(items) = items_raw.parse::<u32>() else {
-            self.show_error_toast("最大保留条数必须为整数（范围 100 ~ 999999）", window, cx);
-            return;
-        };
-        if !(100..=999_999).contains(&items) {
-            self.show_error_toast("最大保留条数须在 100 ~ 999999 之间（禁止填 0 防误删）", window, cx);
-            return;
-        }
-        let Ok(days) = days_raw.parse::<u32>() else {
-            self.show_error_toast("最长保留天数必须为整数（范围 1 ~ 3650）", window, cx);
-            return;
-        };
-        if !(1..=3650).contains(&days) {
-            self.show_error_toast("最长保留天数须在 1 ~ 3650 天之间（禁止填 0 防误删）", window, cx);
-            return;
-        }
-        self.general.cleanup_max_items = items;
-        self.general.cleanup_max_age_days = days;
-        self.general.validate();
-        self.save_general_now("自动清理策略已保存", window, cx);
-    }
-
-    pub(super) fn compact_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let manager = Arc::clone(&self.handles.manager);
+        let items_raw = self.cleanup_max_items_input.read(cx).value().to_string();
+        let days_raw = self.cleanup_max_days_input.read(cx).value().to_string();
+        let base = self.general.clone();
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    qollect_core::async_rt::block_on(async move {
-                        manager.compact_database().await?;
-                        Ok::<_, String>(manager.get_storage_summary().await)
-                    })
+                    settings.validate_and_save_cleanup_policy_sync(&base, &items_raw, &days_raw)
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((count, bytes)) => {
-                    view.storage_count = count;
-                    view.storage_bytes = bytes;
+                Ok(saved) => {
+                    view.general = saved;
+                    view.show_toast("自动清理策略已保存", window, cx);
+                }
+                Err(e) => view.show_error_toast(e, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn compact_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.handles.settings.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.compact_database_sync() })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(storage) => {
+                    view.storage = storage;
                     view.show_toast("数据库已完成 WAL 刷盘与 VACUUM 压缩", window, cx);
                 }
                 Err(e) => view.show_error_toast(format!("压缩失败: {e}"), window, cx),
@@ -793,11 +622,11 @@ impl SettingsWindowView {
     }
 
     pub(super) fn open_data_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.handles.manager.data_dir().to_path_buf();
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { qollect_core::core::safe_open::open_directory_safely(&dir) })
+                .spawn(async move { settings.open_data_folder_sync() })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(()) => view.show_toast("已打开数据目录", window, cx),
@@ -817,20 +646,20 @@ impl SettingsWindowView {
         cx.notify();
         let current_ver = env!("QOLLECT_APP_VERSION").to_string();
         let handles = self.handles.clone();
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    qollect_core::updater::check_for_update(&current_ver).await
-                })
-            }).await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.check_for_update_sync(&current_ver) })
+                .await;
             let _ = this.update_in(cx, |v, _, cx| {
                 v.update_checking = false;
                 match res {
-                    Ok(UpdateCheckOutcome::Available(manifest)) => {
+                    Ok(UpdateCheckResult::Available(manifest)) => {
                         v.update_status = Some(format!("发现新版本 v{}", manifest.version));
                         handles.set_available_update(Some(manifest));
                     }
-                    Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                    Ok(UpdateCheckResult::UpToDate { current }) => {
                         v.update_status = Some(format!("当前已是最新版本 v{current}"));
                         handles.set_available_update(None);
                     }
@@ -856,7 +685,6 @@ impl SettingsWindowView {
         self.update_progress = Some((0, None));
         self.update_status = Some("正在下载安装包...".into());
         cx.notify();
-        let dest_dir = self.handles.manager.data_dir().join("updates");
         let shared_prog = Arc::new(Mutex::new((0u64, None::<u64>)));
         let prog_reader = Arc::clone(&shared_prog);
         let prog_writer = Arc::clone(&shared_prog);
@@ -872,15 +700,20 @@ impl SettingsWindowView {
                 }).is_err() { break; }
             }
         }).detach();
+        let settings = self.handles.settings.clone();
         let tray = self.handles.tray_daemon.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_executor().spawn(async move {
-                qollect_core::async_rt::block_on(async move {
-                    qollect_core::updater::download_and_verify_installer(&manifest, &dest_dir, |p: DownloadProgress| {
-                        *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
-                    }).await
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    settings.download_and_verify_update_sync(
+                        &manifest,
+                        |p: UpdateDownloadProgress| {
+                            *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
+                        },
+                    )
                 })
-            }).await;
+                .await;
             done_flag.store(true, Ordering::Relaxed);
             let _ = this.update_in(cx, |v, w, cx| {
                 v.update_downloading = false;
@@ -925,23 +758,15 @@ impl SettingsWindowView {
             return;
         }
         self.clear_all_armed = false;
-        let manager = Arc::clone(&self.handles.manager);
-        let presenter = Arc::clone(&self.handles.presenter);
+        let settings = self.handles.settings.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    qollect_core::async_rt::block_on(async move {
-                        manager.clear_all_data().await?;
-                        let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
-                        Ok::<_, String>(manager.get_storage_summary().await)
-                    })
-                })
+                .spawn(async move { settings.clear_all_data_sync() })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((count, bytes)) => {
-                    view.storage_count = count;
-                    view.storage_bytes = bytes;
+                Ok(storage) => {
+                    view.storage = storage;
                     view.show_toast("已清空全部本地剪贴板历史与收藏", window, cx);
                 }
                 Err(e) => view.show_error_toast(format!("清空失败: {e}"), window, cx),
@@ -951,41 +776,19 @@ impl SettingsWindowView {
     }
 
     pub(super) fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cur_custom_url = self.ai_custom_url.read(cx).value().trim().to_string();
-        self.ai.current_provider = match &self.ai.current_provider {
-            AIProvider::SiliconFlow => AIProvider::Volcano,
-            AIProvider::Volcano => AIProvider::Alibaba,
-            AIProvider::Alibaba => AIProvider::OpenAI,
-            AIProvider::OpenAI => AIProvider::Gemini,
-            AIProvider::Gemini => AIProvider::Custom {
-                name: "Custom".to_string(),
-                base_url: cur_custom_url,
-            },
-            AIProvider::Custom { .. } => AIProvider::SiliconFlow,
-        };
-        let next_model = self.ai.get_current_model();
-        let has_key = !self.ai.get_current_api_key().is_empty();
+        let next_provider = self.ai.provider.next();
+        self.ai.provider = next_provider;
+        let (next_model, has_key) = self
+            .ai
+            .profile_for(next_provider)
+            .map(|p| (p.model.clone(), p.has_api_key))
+            .unwrap_or_else(|| (next_provider.default_model(), false));
+        self.ai.model = next_model.clone();
+        self.ai.has_api_key = has_key;
         self.ai_model.update(cx, |i, cx| i.set_value(next_model, window, cx));
         self.ai_key.update(cx, |i, cx| {
             i.set_value(String::new(), window, cx);
             i.set_placeholder(if has_key { STORED_SECRET_PH } else { "API Key" }, window, cx);
-        });
-        cx.notify();
-    }
-
-    pub(super) fn cycle_ocr_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ocr.current_provider = match self.ocr.current_provider {
-            OcrProviderType::Native => OcrProviderType::Local,
-            OcrProviderType::Local => OcrProviderType::SiliconFlow,
-            OcrProviderType::SiliconFlow => OcrProviderType::DeepSeek,
-            OcrProviderType::DeepSeek => OcrProviderType::Native,
-        };
-        let next_model = self.ocr.get_current_model().unwrap_or_default();
-        let has_key = !self.ocr.get_current_api_key().unwrap_or_default().is_empty();
-        self.ocr_model.update(cx, |i, cx| i.set_value(next_model, window, cx));
-        self.ocr_key.update(cx, |i, cx| {
-            i.set_value(String::new(), window, cx);
-            i.set_placeholder(if has_key { STORED_SECRET_PH } else { "OCR API Key (云端引擎需要)" }, window, cx);
         });
         cx.notify();
     }
@@ -1167,12 +970,4 @@ impl Render for SettingsWindowView {
                 )
             })
     }
-}
-
-fn split_csv(raw: &str) -> Vec<String> {
-    raw.split([',', '，', ';', '；', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
 }

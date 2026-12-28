@@ -1,6 +1,6 @@
-//! Standalone E2EE QR & Relay Share Modal (`分享`).
-//! Strictly decoupled from `hud_view.rs`: zero HTTP/crypto logic in UI — consumes
-//! `PreparedShareModal` / `UploadedShareResult` from `qollect-presenter` & `qollect-core::share`.
+//! Standalone offline QR Share Modal (`二维码分享`).
+//! Zero HTTP/crypto logic in UI: consumes `PreparedShareModal` (`qr_png_bytes`, `text`)
+//! generated offline by `qollect-core::share::prepare_offline_qr`.
 
 use std::sync::Arc;
 
@@ -20,23 +20,6 @@ pub enum ShareModalPhase {
     LocalQr {
         qr_image: Arc<Image>,
         text: String,
-    },
-    NeedsPrivacyConfirm {
-        content_type: String,
-        filename: Option<String>,
-        payload_bytes: usize,
-        relay_base_url: String,
-        can_fallback_local_qr: bool,
-    },
-    Uploading {
-        filename: Option<String>,
-        payload_bytes: usize,
-    },
-    CloudReady {
-        qr_image: Arc<Image>,
-        download_url: String,
-        ttl_seconds: u64,
-        filename: Option<String>,
     },
     Error {
         message: String,
@@ -69,21 +52,7 @@ impl ShareModalState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareModalEvent {
     Close,
-    ConfirmUpload,
-    UseLocalQr,
-    RetryPrepare,
     CopyPayload,
-    SwitchToEmail,
-}
-
-fn format_bytes_human(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
 }
 
 pub fn render_share_modal<V: 'static, F>(
@@ -110,47 +79,34 @@ where
                 div()
                     .text_size(px(12.5))
                     .text_color(palette.text_secondary)
-                    .child("正在准备分享数据与二维码..."),
+                    .child("正在生成离线二维码..."),
             )
             .into_any_element(),
 
         ShareModalPhase::LocalQr { qr_image, text } => {
             let on_copy = on_event.clone();
-            let on_email = on_event.clone();
             let preview_snippet: String = text.chars().take(72).collect();
             v_flex()
                 .w_full()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
                     div()
-                        .id("share-qr-box")
+                        .w(px(176.))
+                        .h(px(176.))
                         .p(px(10.))
                         .rounded(px(12.))
                         .bg(rgba_alpha(0xFFFFFF, 1.0))
                         .border_1()
                         .border_color(palette.hairline)
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .child(
                             img(Arc::clone(qr_image))
-                                .w(px(184.))
-                                .h(px(184.))
+                                .w(px(156.))
+                                .h(px(156.))
                                 .object_fit(ObjectFit::Contain),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .gap(px(5.))
-                        .items_center()
-                        .rounded(px(99.))
-                        .bg(palette.accent_soft_bg)
-                        .child(lucide_icon("shield-check", 12.5, palette.accent))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.accent)
-                                .child("纯离线本地二维码 · 未上传任何服务器"),
                         ),
                 )
                 .child(
@@ -160,324 +116,63 @@ where
                         .py(px(6.))
                         .rounded(px(7.))
                         .bg(palette.input_bg)
-                        .text_size(px(11.))
-                        .text_color(palette.text_secondary)
-                        .truncate()
-                        .child(preview_snippet),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .pt(px(2.))
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(modal_btn(
-                            "btn-share-to-email",
-                            "发到邮箱",
-                            false,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_email(v, ShareModalEvent::SwitchToEmail, w, cx),
-                        ))
-                        .child(modal_btn(
-                            "btn-share-copy",
-                            "复制文本",
-                            true,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_copy(v, ShareModalEvent::CopyPayload, w, cx),
-                        )),
-                )
-                .into_any_element()
-        }
-
-        ShareModalPhase::NeedsPrivacyConfirm {
-            content_type,
-            filename,
-            payload_bytes,
-            relay_base_url,
-            can_fallback_local_qr,
-        } => {
-            let on_confirm = on_event.clone();
-            let on_local_qr = on_event.clone();
-            let on_email = on_event.clone();
-            let on_cancel = on_event.clone();
-            let type_label = match content_type.as_str() {
-                "image" => "图片",
-                "file" => "文件",
-                _ => "长文本",
-            };
-            let target_desc = match filename {
-                Some(name) => format!("{type_label} · {name} ({})", format_bytes_human(*payload_bytes)),
-                None => format!("{type_label} ({})", format_bytes_human(*payload_bytes)),
-            };
-            v_flex()
-                .w_full()
-                .gap(px(10.))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .p(px(11.))
-                        .gap(px(6.))
-                        .rounded(px(9.))
-                        .bg(palette.accent_soft_bg)
-                        .border_1()
-                        .border_color(palette.hairline)
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(lucide_icon("lock", 13.5, palette.accent))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_semibold()
-                                        .text_color(palette.accent)
-                                        .child("AES-256-GCM 本地端到端加密 · 10 分钟阅后即焚"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_secondary)
-                                .child(if *can_fallback_local_qr {
-                                    "非 ASCII 长文本默认先在本地用随机 256 位密钥加密，再上传密文至中继生成精简短链二维码（避免中文二维码过密难扫）。服务器无法解密，如希望纯离线也可改用离线二维码。"
-                                } else {
-                                    "内容超过本地二维码容量（450B）或属于图片/文件。点击确认后，先在本地用随机 256 位密钥加密，再上传密文至中继，解密密钥仅保存在链接 # 后，服务器无法解密。"
-                                }),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .p(px(9.))
-                        .gap(px(4.))
-                        .rounded(px(8.))
-                        .bg(palette.input_bg)
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .text_size(px(11.))
-                                .child(div().text_color(palette.text_tertiary).child("待分享内容"))
-                                .child(div().text_color(palette.text_primary).child(target_desc)),
-                        )
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .text_size(px(11.))
-                                .child(div().text_color(palette.text_tertiary).child("加密中继"))
-                                .child(
-                                    div()
-                                        .text_color(palette.text_secondary)
-                                        .truncate()
-                                        .child(relay_base_url.clone()),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .pt(px(2.))
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .when(*can_fallback_local_qr, |row| {
-                                    row.child(modal_btn(
-                                        "btn-share-local-qr",
-                                        "改用离线二维码",
-                                        false,
-                                        palette,
-                                        cx,
-                                        move |v, w, cx| on_local_qr(v, ShareModalEvent::UseLocalQr, w, cx),
-                                    ))
-                                })
-                                .child(modal_btn(
-                                    "btn-share-fallback-email",
-                                    "改用发到邮箱",
-                                    false,
-                                    palette,
-                                    cx,
-                                    move |v, w, cx| on_email(v, ShareModalEvent::SwitchToEmail, w, cx),
-                                )),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .child(modal_btn(
-                                    "btn-share-cancel",
-                                    "取消",
-                                    false,
-                                    palette,
-                                    cx,
-                                    move |v, w, cx| on_cancel(v, ShareModalEvent::Close, w, cx),
-                                ))
-                                .child(modal_btn(
-                                    "btn-share-confirm-upload",
-                                    "加密上传并生成二维码",
-                                    true,
-                                    palette,
-                                    cx,
-                                    move |v, w, cx| {
-                                        on_confirm(v, ShareModalEvent::ConfirmUpload, w, cx)
-                                    },
-                                )),
-                        ),
-                )
-                .into_any_element()
-        }
-
-        ShareModalPhase::Uploading {
-            filename,
-            payload_bytes,
-        } => {
-            let on_cancel = on_event.clone();
-            let detail = match filename {
-                Some(name) => format!("正在加密并上传 {name} ({})...", format_bytes_human(*payload_bytes)),
-                None => format!("正在本地加密并上传 ({})...", format_bytes_human(*payload_bytes)),
-            };
-            v_flex()
-                .w_full()
-                .py(px(22.))
-                .items_center()
-                .gap(px(10.))
-                .child(lucide_icon("cloud-upload", 24.0, palette.accent))
-                .child(div().text_size(px(12.)).text_color(palette.text_secondary).child(detail))
-                .child(modal_btn(
-                    "btn-share-abort",
-                    "取消",
-                    false,
-                    palette,
-                    cx,
-                    move |v, w, cx| on_cancel(v, ShareModalEvent::Close, w, cx),
-                ))
-                .into_any_element()
-        }
-
-        ShareModalPhase::CloudReady {
-            qr_image,
-            download_url,
-            ttl_seconds,
-            filename,
-        } => {
-            let on_copy = on_event.clone();
-            let on_email = on_event.clone();
-            let mins = ((*ttl_seconds).max(60) + 59) / 60;
-            let ttl_note = match filename {
-                Some(name) => format!("{name} · 约 {mins} 分钟后自动销毁"),
-                None => format!("端到端加密链接 · 约 {mins} 分钟后自动销毁"),
-            };
-            v_flex()
-                .w_full()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .id("share-cloud-qr-box")
-                        .p(px(10.))
-                        .rounded(px(12.))
-                        .bg(rgba_alpha(0xFFFFFF, 1.0))
-                        .border_1()
-                        .border_color(palette.hairline)
-                        .child(
-                            img(Arc::clone(qr_image))
-                                .w(px(184.))
-                                .h(px(184.))
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .gap(px(5.))
-                        .items_center()
-                        .rounded(px(99.))
-                        .bg(palette.accent_soft_bg)
-                        .child(lucide_icon("lock", 12.0, palette.accent))
-                        .child(div().text_size(px(11.)).text_color(palette.accent).child(ttl_note)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(7.))
-                        .bg(palette.input_bg)
-                        .text_size(px(10.5))
-                        .text_color(palette.text_secondary)
-                        .truncate()
-                        .child(SharedString::from(download_url.clone())),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .pt(px(2.))
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(modal_btn(
-                            "btn-share-cloud-email",
-                            "发到邮箱",
-                            false,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_email(v, ShareModalEvent::SwitchToEmail, w, cx),
-                        ))
-                        .child(modal_btn(
-                            "btn-share-copy-url",
-                            "复制加密链接",
-                            true,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_copy(v, ShareModalEvent::CopyPayload, w, cx),
-                        )),
-                )
-                .into_any_element()
-        }
-
-        ShareModalPhase::Error { message } => {
-            let on_retry = on_event.clone();
-            let on_email = on_event.clone();
-            v_flex()
-                .w_full()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(palette.danger_hover_bg)
                         .text_size(px(11.5))
-                        .text_color(palette.danger_fg)
-                        .child(message.clone()),
+                        .text_color(palette.text_secondary)
+                        .line_height(px(16.))
+                        .max_h(px(56.))
+                        .overflow_hidden()
+                        .child(SharedString::from(preview_snippet)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.text_tertiary)
+                        .child("纯本地离线生成，内容不经过任何服务器"),
                 )
                 .child(
                     h_flex()
                         .w_full()
                         .justify_end()
                         .gap(px(8.))
-                        .child(modal_btn(
-                            "btn-share-err-email",
-                            "改用发到邮箱",
-                            false,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_email(v, ShareModalEvent::SwitchToEmail, w, cx),
-                        ))
-                        .child(modal_btn(
-                            "btn-share-retry",
-                            "重试",
-                            true,
-                            palette,
-                            cx,
-                            move |v, w, cx| on_retry(v, ShareModalEvent::RetryPrepare, w, cx),
-                        )),
+                        .child(
+                            div()
+                                .id("btn-share-copy-text")
+                                .h(px(28.))
+                                .px(px(14.))
+                                .rounded(px(99.))
+                                .bg(palette.accent)
+                                .text_color(palette.text_on_accent)
+                                .text_size(px(12.))
+                                .font_semibold()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    cx.stop_propagation();
+                                    on_copy(v, ShareModalEvent::CopyPayload, w, cx);
+                                }))
+                                .child("复制文本"),
+                        ),
                 )
                 .into_any_element()
         }
+
+        ShareModalPhase::Error { message } => v_flex()
+            .w_full()
+            .py(px(16.))
+            .gap(px(10.))
+            .items_center()
+            .child(lucide_icon("alert-circle", 22.0, palette.danger_fg))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(12.))
+                    .text_color(palette.danger_fg)
+                    .child(SharedString::from(message.clone())),
+            )
+            .into_any_element(),
     };
 
     div()
@@ -491,7 +186,7 @@ where
         .flex()
         .items_center()
         .justify_center()
-        .px(px(16.))
+        .px(px(14.))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| {
             cx.stop_propagation();
             on_bg_close(v, ShareModalEvent::Close, w, cx);
@@ -502,7 +197,9 @@ where
                 .id("hud-share-modal-card")
                 .occlude()
                 .w_full()
-                .max_w(px(360.))
+                .max_w(px(300.))
+                .max_h(px(410.))
+                .overflow_y_scroll()
                 .p(px(14.))
                 .gap(px(12.))
                 .rounded(px(12.))
@@ -520,14 +217,13 @@ where
                             h_flex()
                                 .items_center()
                                 .gap(px(7.))
-                                .min_w_0()
-                                .child(lucide_icon("qr-code", 14.5, palette.accent))
+                                .child(lucide_icon("qr-code", 15.0, palette.accent))
                                 .child(
                                     div()
                                         .text_size(px(13.))
                                         .font_semibold()
                                         .text_color(palette.text_primary)
-                                        .child("二维码分享"),
+                                        .child("离线二维码分享"),
                                 ),
                         )
                         .child(
@@ -553,48 +249,4 @@ where
                 .child(body),
         )
         .into_any_element()
-}
-
-fn modal_btn<V: 'static, F>(
-    id: &'static str,
-    label: &'static str,
-    primary: bool,
-    palette: &MacHudPalette,
-    cx: &mut Context<V>,
-    on_click: F,
-) -> impl IntoElement
-where
-    F: Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-{
-    let bg = if primary { palette.accent } else { palette.chip_bg };
-    let fg = if primary {
-        palette.text_on_accent
-    } else {
-        palette.text_primary
-    };
-    let hover_bg = if primary {
-        palette.accent
-    } else {
-        palette.hover_pill_bg
-    };
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(12.))
-        .rounded(px(99.))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(11.5))
-        .font_semibold()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            on_click(this, window, cx);
-        }))
-        .child(label)
 }

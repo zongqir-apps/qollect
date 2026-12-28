@@ -1,4 +1,3 @@
-use qollect_core::email::EmailRelayConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::format::TimelineBucket;
@@ -122,22 +121,7 @@ pub enum PresenterAction {
     DeleteFocusedOrSelected,
     /// Edit the original text body of an existing item in place.
     UpdateItemContent { item_id: String, content: String },
-    /// Send a specific clipboard item via the independent `qollect-core::email` service.
-    SendItemEmail {
-        item_id: String,
-        #[serde(default)]
-        recipients: Vec<String>,
-        custom_subject: Option<String>,
-        body_note: Option<String>,
-    },
-    /// Save Email Relay SMTP settings (resolving masked password against stored secret).
-    SaveEmailRelayConfig { config: EmailRelayConfig },
-    /// Test Email Relay SMTP connectivity (optionally sending a test email).
-    TestEmailRelayConnection {
-        config: EmailRelayConfig,
-        test_recipient: Option<String>,
-    },
-    /// Prepare share payload via `qollect-core::share` and copy shareable text/link to clipboard.
+    /// Prepare an offline QR code payload for a text/link/code item.
     ShareItem { item_id: String },
     /// Create a standalone quick text note directly inside clipboard history (defaults to auto-favorite).
     CreateQuickNote {

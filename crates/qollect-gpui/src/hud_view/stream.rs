@@ -1,0 +1,637 @@
+use super::*;
+
+impl QollectHudView {
+    pub(super) fn render_virtual_stream(
+        &self,
+        is_compact: bool,
+        corner_r: f32,
+        palette: &MacHudPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let card_count = self.snapshot.cards.len();
+        if card_count == 0 {
+            let has_filters = self.snapshot.active_filter.has_user_applied_filters();
+            let err_opt = self.snapshot.last_error.clone();
+            let empty_msg = if err_opt.is_some() {
+                "加载记录失败"
+            } else if has_filters {
+                "无匹配记录"
+            } else if self.snapshot.surface_mode == SurfaceMode::Collection {
+                "收藏夹暂无条目"
+            } else {
+                "暂无剪贴板记录"
+            };
+            return v_flex()
+                .id("hud-empty-state")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(empty_msg)
+                .size_full()
+                .rounded_b(px(corner_r))
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(lucide_icon(if has_filters { "search-x" } else { "inbox" }, 22.0, palette.text_tertiary))
+                .child(div().text_size(px(13.)).text_color(palette.text_tertiary).child(empty_msg))
+                .when_some(err_opt, |col, err| col.child(div().px(px(20.)).text_size(px(12.)).text_color(palette.danger_fg).child(err)))
+                .when(has_filters, |col| {
+                    col.child(
+                        div().id("btn-empty-clear-filters").px(px(12.)).py(px(5.)).rounded(px(99.))
+                            .bg(palette.accent_soft_bg).text_size(px(12.)).text_color(palette.accent).cursor_pointer()
+                            .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::ClearActiveFilters, w, cx)))
+                            .child("清除全部筛选"),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let is_collection = self.snapshot.surface_mode == SurfaceMode::Collection;
+        let picker_id = self.color_picker_item_id.as_deref();
+        let item_sizes: Rc<Vec<_>> = Rc::new(
+            self.snapshot
+                .cards
+                .iter()
+                .map(|c| {
+                    let h = estimate_row_height_px(c, is_collection, picker_id == Some(c.id.as_str()));
+                    size(px(340.), px(h))
+                })
+                .collect(),
+        );
+        let entity = cx.entity();
+
+        div()
+            .size_full()
+            .pb(px(3.))
+            .rounded_b(px(corner_r))
+            .overflow_hidden()
+            .child(
+                v_virtual_list(
+                    entity,
+                    "hud-card-virtual-list",
+                    item_sizes,
+                    move |view, visible_range: Range<usize>, window, cx| {
+                        // Infinite scroll: automatically fetch next page near bottom with zero button clutter
+                        view.maybe_trigger_auto_load_more(visible_range.end, window, cx);
+                        // Track scroll depth to reveal floating Back-to-Top (`↑`) button
+                        let past_top = visible_range.start >= 4;
+                        if past_top != view.scrolled_past_top {
+                            view.scrolled_past_top = past_top;
+                            cx.notify();
+                        }
+                        let pal = MacHudPalette::resolve(cx.theme().is_dark(), view.glass_opacity);
+                        let is_coll = view.snapshot.surface_mode == SurfaceMode::Collection;
+                        let mut rows = Vec::with_capacity(visible_range.len());
+                        for ix in visible_range {
+                            if let Some(card) = view.snapshot.cards.get(ix).cloned() {
+                                if is_coll {
+                                    rows.push(view.render_collection_card(ix, &card, &pal, cx));
+                                } else {
+                                    rows.push(view.render_history_row(ix, &card, is_compact, &pal, cx));
+                                }
+                            }
+                        }
+                        rows
+                    },
+                )
+                .track_scroll(&self.scroll_handle),
+            )
+            .into_any_element()
+    }
+
+    /// 1:1 gapless history stream row matching screenshots #1, #3, #4, #5 (hover pill, full-width image banner, card tint).
+    pub(super) fn render_history_row(
+        &self, ix: usize, card: &CardViewModel, is_compact: bool, palette: &MacHudPalette, cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let (id_fav, id_sel, id_chk, id_paste, id_col, id_rev, id_open) = (
+            card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(),
+        );
+        let color_picker_open = self.color_picker_item_id.as_deref() == Some(card.id.as_str());
+        let row_height = estimate_row_height_px(card, false, color_picker_open);
+        let type_icon = MacHudPalette::type_icon_name(&card.item_type, card.code_language.as_deref());
+        let group_name = SharedString::from(format!("hud-row-group-{ix}"));
+        let is_image_row = card.item_type == "image" && card.thumbnail_path.is_some();
+        let can_reveal = card.item_type == "image" || card.item_type == "file";
+        let can_open = card.item_type == "link" || card.item_type == "file";
+        let snippet_line = collapse_whitespace_snippet(&card.snippet, 76);
+        let has_extra = card.user_note.is_some() || !card.tags.is_empty() || (!is_image_row && !card.quick_entities.is_empty());
+        let custom_tint = palette.card_bg_tint(card.card_background.as_deref());
+        let card_for_ctx = card.clone();
+        let bg = if card.is_selected { palette.row_selected_bg } else if let Some(t) = custom_tint { t } else if card.is_collection_favorite { palette.favorite_row_bg } else if card.is_focused { palette.row_focused_bg } else { rgba_alpha(0x000000, 0.0) };
+        let row_border = if card.is_collection_favorite && custom_tint.is_none() { palette.favorite_row_border } else { palette.hairline };
+        let headline = card.ai_title.as_deref()
+            .or_else(|| card.link_summary.as_ref().map(|l| l.domain.as_str()))
+            .or_else(|| card.file_summary.as_ref().map(|f| f.primary_name.as_str()))
+            .unwrap_or(if is_image_row { "[图片]" } else { card.snippet.as_str() });
+
+        let mut pill = h_flex().flex_shrink_0().h(px(23.)).px(px(2.5)).items_center().gap(px(1.5)).rounded(px(9.)).bg(palette.drawer_bg).border_1().border_color(palette.input_border);
+        pill = pill.child(self.render_hover_pill_btn(("btn-card-paste", ix), "clipboard-paste", "快速粘贴", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+            cx.stop_propagation();
+            t.dispatch_intent(PresenterAction::QuickPasteById { item_id: id_paste.clone(), plain_text_only: false }, w, cx);
+        })));
+        if can_open {
+            pill = pill.child(self.render_hover_pill_btn(("btn-card-open", ix), "external-link", if card.item_type == "link" { "打开链接" } else { "打开文件" }, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                cx.stop_propagation();
+                t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: id_open.clone() }, w, cx);
+            })));
+        }
+        if can_reveal {
+            pill = pill.child(self.render_hover_pill_btn(("btn-card-reveal", ix), "folder-open", "在文件夹中显示", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                cx.stop_propagation();
+                t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: id_rev.clone() }, w, cx);
+            })));
+        }
+        pill = pill
+            .child(self.render_hover_pill_btn(("btn-card-color", ix), "palette", "设置卡片颜色", color_picker_open || custom_tint.is_some(), if color_picker_open { palette.accent } else { palette.icon_muted }, palette, cx.listener(move |t, _, _, cx| {
+                cx.stop_propagation();
+                t.color_picker_item_id = if t.color_picker_item_id.as_deref() == Some(id_col.as_str()) { None } else { Some(id_col.clone()) };
+                cx.notify();
+            })))
+            .child(self.render_hover_pill_btn(("btn-card-fav", ix), "star", if card.is_collection_favorite { "取消收藏" } else { "加入收藏" }, card.is_collection_favorite, if card.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted }, palette, cx.listener(move |t, _, w, cx| {
+                cx.stop_propagation();
+                t.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_fav.clone()) }, w, cx);
+            })));
+
+        let card_id_for_select = id_sel;
+        v_flex()
+            .id(("hud-card", ix))
+            .group(group_name.clone())
+            .test_support()
+            .aria_label(SharedString::from(headline.to_string()))
+            .w_full()
+            .h(px(row_height))
+            .px(px(14.))
+            .py(px(7.))
+            .gap(px(5.))
+            .bg(bg)
+            .border_b_1()
+            .border_color(row_border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(custom_tint.unwrap_or(if card.is_collection_favorite { palette.favorite_row_bg } else { palette.row_hover_bg })))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.color_picker_item_id = None;
+                this.type_filter_open = false;
+                this.tag_filter_open = false;
+                this.focus_root(window, cx);
+                if this.snapshot.focused_index != Some(ix) {
+                    this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
+                }
+                let is_sel = this.snapshot.selected_ids.contains(&card_for_ctx.id);
+                let tfs = quick_transforms_for_card(&card_for_ctx, &this.snapshot.language);
+                this.context_menu = Some(CardContextMenuState::from_card(ix, &card_for_ctx, is_sel, tfs, ev.position));
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus_root(window, cx);
+                if event.modifiers().shift {
+                    this.dispatch_intent(PresenterAction::SelectRangeTo { item_id: card_id_for_select.clone() }, window, cx);
+                } else if event.modifiers().control || event.modifiers().alt {
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_select.clone()), window, cx);
+                } else if event.click_count() >= 2 {
+                    this.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_select.clone(), plain_text_only: false }, window, cx);
+                } else if !this.snapshot.selected_ids.is_empty() {
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_select.clone()), window, cx);
+                } else {
+                    this.preview_drawer_open = true;
+                    this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
+                }
+            }))
+            .child(
+                // Header row: Left [select/queue badge + icon + time + fav star], Right (hover): [· sourceApp + bordered icon pill]
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(22.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .overflow_hidden()
+                            .when(!self.snapshot.selected_ids.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .id(("card-select-chk", ix))
+                                        .flex_shrink_0().w(px(16.)).h(px(16.)).rounded(px(4.))
+                                        .border_1().border_color(if card.is_selected { palette.accent } else { palette.input_border })
+                                        .bg(if card.is_selected { palette.accent } else { rgba_alpha(0x000000, 0.0) })
+                                        .flex().items_center().justify_center().cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |t, _, w, cx| {
+                                            cx.stop_propagation();
+                                            t.dispatch_intent(PresenterAction::ToggleSelectItem(id_chk.clone()), w, cx);
+                                        }))
+                                        .child(if let Some(q) = card.queue_badge {
+                                            div().text_size(px(10.5)).font_semibold().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
+                                        } else if card.is_selected {
+                                            lucide_icon("check", 10.0, palette.text_on_accent).into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .rounded(px(99.))
+                                    .bg(palette.icon_circle_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(lucide_icon(type_icon, 10.0, palette.text_tertiary)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_tertiary)
+                                    .child(card.time_label.clone()),
+                            )
+                            .when(card.is_collection_favorite, |row| {
+                                row.child(lucide_icon("star", 10.0, palette.favorite_gold))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .opacity(if color_picker_open { 1.0 } else { 0.0 })
+                            .group_hover(group_name, |s| s.opacity(1.0))
+                            .when(
+                                !card.source_app.is_empty()
+                                    && !(is_compact && (can_open || can_reveal)),
+                                |row| {
+                                    row.child(
+                                        div()
+                                            .max_w(px(if is_compact { 58. } else { 96. }))
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_tertiary)
+                                            .child(format!("· {}", card.source_app)),
+                                    )
+                                },
+                            )
+                            .child(pill),
+                    ),
+            )
+            .when(color_picker_open, |col| {
+                col.child(self.render_card_color_strip(
+                    ix,
+                    &card.id,
+                    card.card_background.as_deref(),
+                    palette,
+                    cx,
+                ))
+            })
+            .child(if let Some(thumb_path) = card.thumbnail_path.as_deref().filter(|_| is_image_row) {
+                self.render_card_thumbnail(ix, thumb_path, palette)
+            } else {
+                let body_px = if is_compact { 12.0 } else { 13.0 };
+                render_rich_card_body(card, &snippet_line, body_px, palette, cx)
+            })
+            .when(has_extra, |col| {
+                let mut quick_btns = Vec::new();
+                for (e_ix, entity) in card.quick_entities.iter().take(1).enumerate() {
+                    quick_btns.push(self.render_quick_entity_button(
+                        ("card-entity", ix * 10 + e_ix),
+                        entity,
+                        true,
+                        palette,
+                        cx,
+                    ));
+                }
+                let card_id_for_note = card.id.clone();
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(19.))
+                        .items_center()
+                        .gap(px(4.))
+                        .overflow_hidden()
+                        .when_some(card.user_note.clone(), |row, note| {
+                            row.child(
+                                div()
+                                    .id(("card-note-pill", ix))
+                                    .px(px(6.)).py(px(1.)).rounded(px(99.))
+                                    .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent)
+                                    .cursor_pointer().flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        cx.stop_propagation();
+                                        t.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id: card_id_for_note.clone() }, w, cx);
+                                    }))
+                                    .child(note),
+                            )
+                        })
+                        .children(card.tags.iter().take(2).enumerate().map(|(t_ix, raw_tag)| {
+                            let (label, is_ai) = parse_display_tag(raw_tag);
+                            let tag_val = label.to_string();
+                            h_flex()
+                                .id(("card-tag-pill", ix * 10 + t_ix))
+                                .px(px(5.)).py(px(1.)).gap(px(2.5)).items_center().rounded(px(99.))
+                                .bg(if is_ai { palette.input_bg } else { palette.chip_bg })
+                                .border_1().border_color(if is_ai { palette.hairline } else { palette.chip_bg })
+                                .text_size(px(10.5)).text_color(palette.text_secondary)
+                                .cursor_pointer().flex_shrink_0().hover(|s| s.bg(palette.accent_soft_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |t, _, w, cx| {
+                                    cx.stop_propagation();
+                                    t.dispatch_intent(PresenterAction::ToggleTagFilter(tag_val.clone()), w, cx);
+                                }))
+                                .when(is_ai, |r| r.child(lucide_icon("sparkles", 8.5, palette.text_tertiary)))
+                                .child(label.to_string())
+                        }))
+                        .when(card.tags.len() > 2, |row| {
+                            row.child(div().px(px(4.)).py(px(1.)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(format!("+{}", card.tags.len() - 2)))
+                        })
+                        .children(quick_btns),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_hover_pill_btn(
+        &self, id: impl Into<ElementId>, icon: &'static str, tip: &'static str, active: bool, color: Hsla, palette: &MacHudPalette,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui_kit::AnyElement {
+        div().id(id).test_support().w(px(19.)).h(px(19.)).rounded(px(7.)).border_1()
+            .border_color(if active { palette.accent } else { palette.hairline })
+            .bg(if active { palette.accent_soft_bg } else { palette.drawer_bg })
+            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(tip)).hover(|s| s.bg(palette.hover_pill_bg))
+            .on_click(on_click).child(lucide_icon(icon, 10.5, color)).into_any_element()
+    }
+
+    /// Distinct Collection card layout (soft bordered rounded cards with tags, tint & true 2-line preview).
+    pub(super) fn render_collection_card(
+        &self,
+        ix: usize,
+        card: &CardViewModel,
+        palette: &MacHudPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let (card_id_for_fav, card_id_for_coll_paste, card_id_for_chk, card_id_for_color, card_id_for_note, card_id_for_quick, card_id_for_open, card_id_for_rev) = (
+            card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(),
+            card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(),
+        );
+        let type_icon =
+            MacHudPalette::type_icon_name(&card.item_type, card.code_language.as_deref());
+        let is_image = card.item_type == "image" && card.thumbnail_path.is_some();
+        let can_open = card.item_type == "link" || card.item_type == "file";
+        let can_reveal = card.item_type == "image" || card.item_type == "file";
+        let text_body = if is_image {
+            card.image_ocr_preview.as_deref().unwrap_or("")
+        } else {
+            card.snippet.as_str()
+        };
+        let two_line = collapse_whitespace_snippet(text_body, 96);
+        let card_bg = palette
+            .card_bg_tint(card.card_background.as_deref())
+            .unwrap_or(if card.is_focused { palette.row_focused_bg } else { palette.collection_card_bg });
+        let card_for_ctx = card.clone();
+        let color_picker_open = self.color_picker_item_id.as_deref() == Some(card.id.as_str());
+        let group_name = SharedString::from(format!("coll-card-group-{ix}"));
+        let fav_color = if card.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted };
+        div()
+            .id(("hud-card", ix)).group(group_name.clone()).test_support()
+            .aria_label(SharedString::from(if two_line.is_empty() { "[图片]".to_string() } else { two_line.clone() }))
+            .w_full().h(px(COLLECTION_CARD_HEIGHT_PX + if color_picker_open { COLOR_PICKER_STRIP_PX } else { 0.0 })).px(px(10.)).py(px(4.))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.type_filter_open = false;
+                this.tag_filter_open = false;
+                this.focus_root(window, cx);
+                if this.snapshot.focused_index != Some(ix) {
+                    this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
+                }
+                let is_sel = this.snapshot.selected_ids.contains(&card_for_ctx.id);
+                let tfs = quick_transforms_for_card(&card_for_ctx, &this.snapshot.language);
+                this.context_menu = Some(CardContextMenuState::from_card(ix, &card_for_ctx, is_sel, tfs, ev.position));
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus_root(window, cx);
+                if event.modifiers().shift {
+                    this.dispatch_intent(PresenterAction::SelectRangeTo { item_id: card_id_for_coll_paste.clone() }, window, cx);
+                } else if event.modifiers().control || event.modifiers().alt {
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_coll_paste.clone()), window, cx);
+                } else if event.click_count() >= 2 {
+                    this.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_coll_paste.clone(), plain_text_only: false }, window, cx);
+                } else if !this.snapshot.selected_ids.is_empty() {
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_coll_paste.clone()), window, cx);
+                } else {
+                    this.preview_drawer_open = true;
+                    this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
+                }
+            }))
+            .child(
+                v_flex().size_full().px(px(10.)).py(px(8.)).gap(px(5.)).rounded(px(10.))
+                    .bg(if card.is_selected { palette.row_selected_bg } else { card_bg }).border_1()
+                    .border_color(if card.is_selected || card.is_focused { palette.accent } else { palette.collection_card_border })
+                    .shadow(palette.collection_card_shadows()).cursor_pointer().overflow_hidden()
+                    .child(
+                        h_flex().w_full().items_center().justify_between().gap(px(4.))
+                            .child(
+                                h_flex().min_w_0().items_center().gap(px(5.)).overflow_hidden()
+                                    .when(!self.snapshot.selected_ids.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .id(("coll-select-chk", ix))
+                                                .flex_shrink_0().w(px(16.)).h(px(16.)).rounded(px(4.))
+                                                .border_1().border_color(if card.is_selected { palette.accent } else { palette.input_border })
+                                                .bg(if card.is_selected { palette.accent } else { rgba_alpha(0x000000, 0.0) })
+                                                .flex().items_center().justify_center().cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_chk.clone()), w, cx);
+                                                }))
+                                                .child(if let Some(q) = card.queue_badge {
+                                                    div().text_size(px(10.5)).font_semibold().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
+                                                } else if card.is_selected {
+                                                    lucide_icon("check", 10.0, palette.text_on_accent).into_any_element()
+                                                } else {
+                                                    div().into_any_element()
+                                                }),
+                                        )
+                                    })
+                                    .child(lucide_icon(type_icon, 11.0, fav_color))
+                                    .child(div().flex_shrink_0().text_size(px(12.)).text_color(palette.text_tertiary).child(card.time_label.clone()))
+                                    .when_some(card.user_note.clone(), |r, note| {
+                                        r.child(
+                                            div().id(("coll-note-pill", ix)).max_w(px(90.)).truncate().px(px(5.)).py(px(1.)).rounded(px(99.))
+                                                .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id: card_id_for_note.clone() }, w, cx);
+                                                }))
+                                                .child(note),
+                                        )
+                                    })
+                                    .children(card.tags.iter().take(2).enumerate().map(|(t_ix, raw_t)| {
+                                        let (lbl, is_ai) = parse_display_tag(raw_t);
+                                        let tv = lbl.to_string();
+                                        h_flex().id(("coll-tag", ix * 10 + t_ix)).px(px(5.)).py(px(1.)).gap(px(2.)).items_center().rounded(px(99.)).bg(palette.chip_bg)
+                                            .text_size(px(10.5)).text_color(palette.text_secondary).cursor_pointer().flex_shrink_0()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |t, _, w, cx| { cx.stop_propagation(); t.dispatch_intent(PresenterAction::ToggleTagFilter(tv.clone()), w, cx); }))
+                                            .when(is_ai, |r| r.child(lucide_icon("sparkles", 8.5, palette.text_tertiary)))
+                                            .child(lbl.to_string())
+                                    }))
+                                    .when(card.tags.len() > 2, |r| r.child(div().px(px(4.)).py(px(1.)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(format!("+{}", card.tags.len() - 2)))),
+                            )
+                            .child(
+                                h_flex().flex_shrink_0().items_center().gap(px(3.))
+                                    .when(!card.source_app.is_empty(), |r| {
+                                        r.child(div().max_w(px(58.)).truncate().opacity(0.0).group_hover(group_name.clone(), |s| s.opacity(1.0)).text_size(px(10.5)).text_color(palette.text_tertiary).child(format!("· {}", card.source_app)))
+                                    })
+                                    .child(
+                                        h_flex().items_center().gap(px(2.)).opacity(if color_picker_open { 1.0 } else { 0.0 }).group_hover(group_name, |s| s.opacity(1.0))
+                                            .child(self.render_hover_pill_btn(("btn-coll-paste", ix), "clipboard-paste", "快速粘贴", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                                                cx.stop_propagation();
+                                                t.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_quick.clone(), plain_text_only: false }, w, cx);
+                                            })))
+                                            .when(can_open, |r| {
+                                                r.child(self.render_hover_pill_btn(("btn-coll-open", ix), "external-link", if card.item_type == "link" { "打开链接" } else { "打开文件" }, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: card_id_for_open.clone() }, w, cx);
+                                                })))
+                                            })
+                                            .when(can_reveal, |r| {
+                                                r.child(self.render_hover_pill_btn(("btn-coll-rev", ix), "folder-open", "在文件夹中显示", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: card_id_for_rev.clone() }, w, cx);
+                                                })))
+                                            })
+                                            .child(self.render_hover_pill_btn(("btn-coll-color", ix), "palette", "设置卡片颜色", color_picker_open, if color_picker_open { palette.accent } else { palette.icon_muted }, palette, cx.listener(move |t, _, _, cx| {
+                                                cx.stop_propagation();
+                                                t.color_picker_item_id = if t.color_picker_item_id.as_deref() == Some(card_id_for_color.as_str()) { None } else { Some(card_id_for_color.clone()) };
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .child(
+                                        div().id(("btn-card-fav", ix)).test_support().cursor_pointer().tooltip(text_tooltip(if card.is_collection_favorite { "取消收藏" } else { "恢复收藏" }))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(card_id_for_fav.clone()) }, window, cx);
+                                            }))
+                                            .child(lucide_icon("star", 11.5, fav_color)),
+                                    ),
+                            ),
+                    )
+                    .when(color_picker_open, |col| col.child(self.render_card_color_strip(ix, &card.id, card.card_background.as_deref(), palette, cx)))
+                    .child(if let Some(thumb) = card.thumbnail_path.as_deref().filter(|_| card.item_type == "image") {
+                        h_flex().flex_1().w_full().min_w_0().gap(px(8.)).items_center().overflow_hidden()
+                            .child(
+                                div().w(px(56.)).h(px(46.)).rounded(px(6.)).bg(palette.input_bg).overflow_hidden().flex_shrink_0()
+                                    .when(self.snapshot.is_panel_visible, |el| {
+                                        el.child(img(PathBuf::from(thumb)).image_cache(&self.image_cache).id(("coll-thumb", ix)).size_full().object_fit(ObjectFit::Cover))
+                                    }),
+                            )
+                            .when(!two_line.is_empty(), |r| r.child(div().flex_1().min_w_0().max_h(px(36.)).overflow_hidden().text_size(px(12.)).line_height(px(18.)).text_color(palette.text_secondary).child(two_line)))
+                            .into_any_element()
+                    } else if card.link_summary.is_some() || card.file_summary.is_some() {
+                        render_rich_card_body(card, &two_line, 12.5, palette, cx)
+                    } else {
+                        let is_code = card.code_language.is_some();
+                        h_flex().flex_1().w_full().min_w_0().items_start().gap(px(6.)).overflow_hidden()
+                            .when_some(card.color_swatch.as_ref(), |row, swatch| row.child(render_swatch_chip(swatch, cx)))
+                            .child(
+                                div().flex_1().min_w_0().max_h(px(36.)).overflow_hidden().text_size(px(12.5)).line_height(px(18.))
+                                    .when(is_code, |d| d.font_family("Consolas"))
+                                    .text_color(if two_line.is_empty() { palette.text_tertiary } else { palette.text_primary })
+                                    .child(if two_line.is_empty() { "（空白记录）".to_string() } else { two_line }),
+                            )
+                            .when_some(card.code_language.clone(), |r, lang| {
+                                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
+                            })
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_quick_entity_button(
+        &self,
+        id: (&'static str, usize),
+        entity: &QuickEntity,
+        compact: bool,
+        palette: &MacHudPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let icon = match entity.kind {
+            QuickEntityKind::VerificationCode => "key-round",
+            QuickEntityKind::MeetingId => "video",
+            QuickEntityKind::Url => "link",
+            QuickEntityKind::Email => "mail",
+        };
+        let is_otp = entity.kind == QuickEntityKind::VerificationCode;
+        let display_text = if !compact && entity.kind == QuickEntityKind::Url {
+            entity
+                .value
+                .strip_prefix("https://")
+                .or_else(|| entity.value.strip_prefix("http://"))
+                .unwrap_or(&entity.label)
+                .to_string()
+        } else {
+            entity.label.clone()
+        };
+        let value_to_paste = entity.value.clone();
+        let pill_bg = if is_otp { palette.accent_soft_bg } else { palette.chip_bg };
+        let pill_fg = if is_otp { palette.accent } else { palette.text_secondary };
+        let icon_fg = if is_otp { palette.accent } else { palette.icon_muted };
+        let hover_bg = if is_otp { palette.hover_pill_bg } else { palette.accent_soft_bg };
+        h_flex()
+            .id(id)
+            .test_support()
+            .max_w(px(if compact { 184. } else { 280. }))
+            .px(px(7.))
+            .py(px(1.))
+            .gap(px(3.5))
+            .items_center()
+            .rounded(px(99.))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(if is_otp { palette.accent_soft_bg } else { palette.hairline })
+            .text_size(px(10.5))
+            .text_color(pill_fg)
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.dispatch_intent(
+                    PresenterAction::PasteQuickEntity {
+                        value: value_to_paste.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }))
+            .child(lucide_icon(icon, 9.5, icon_fg))
+            .child(div().min_w_0().truncate().child(display_text))
+            .into_any_element()
+    }
+
+    // 3. Indented Preview Drawer lives in `crate::preview` (`src/preview/mod.rs`).
+
+}
+
+
+fn estimate_row_height_px(card: &CardViewModel, is_collection: bool, color_picker_open: bool) -> f32 {
+    let extra = if color_picker_open { COLOR_PICKER_STRIP_PX } else { 0.0 };
+    if is_collection { return COLLECTION_CARD_HEIGHT_PX + extra; }
+    let img_extra = if card.user_note.is_some() || !card.tags.is_empty() { 24.0 } else { 0.0 };
+    if card.item_type == "image" && card.thumbnail_path.is_some() { return HISTORY_ROW_IMAGE_PX + img_extra + extra; }
+    if card.user_note.is_some() || !card.tags.is_empty() || !card.quick_entities.is_empty() { return HISTORY_ROW_EXTRA_PX + extra; }
+    HISTORY_ROW_COMPACT_PX + extra
+}

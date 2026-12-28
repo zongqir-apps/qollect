@@ -19,8 +19,6 @@ use std::time::{Duration, Instant};
 const CLIPBOARD_POLL_INTERVAL_MS: u64 = 50;
 const ERROR_LOG_INTERVAL_SECS: u64 = 5;
 const NO_SUPPRESSED_CHANGE_COUNT: i64 = -1;
-const MAX_RICH_FORMAT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RICH_FORMATS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 static MACOS_LISTENER_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -29,10 +27,7 @@ pub fn stop_macos_clipboard_listener() {
 }
 
 enum PreparedMacosClipboardWrite {
-    Text {
-        plain: String,
-        raw_formats: Option<Vec<(String, Vec<u8>)>>,
-    },
+    Text(String),
     Image {
         width: usize,
         height: usize,
@@ -123,16 +118,7 @@ impl MacosClipboard {
         }
 
         if let Ok(text) = clipboard.get_text() {
-            let raw_formats = Self::read_rich_formats();
-            let raw_formats = if raw_formats.is_empty() {
-                None
-            } else {
-                Some(raw_formats)
-            };
-            return Ok(ClipboardContent::Text {
-                plain: text,
-                raw_formats,
-            });
+            return Ok(ClipboardContent::Text(text));
         }
 
         Err(ClipboardError::UnsupportedType)
@@ -239,121 +225,6 @@ impl MacosClipboard {
         }
     }
 
-    fn set_multi_format_text(
-        plain: &str,
-        formats: &[(String, Vec<u8>)],
-    ) -> Result<(), ClipboardError> {
-        unsafe {
-            let autorelease_pool = NSAutoreleasePool::new(nil);
-            let pasteboard = NSPasteboard::generalPasteboard(nil);
-            if pasteboard == nil {
-                autorelease_pool.drain();
-                return Err(ClipboardError::AccessError(
-                    "Failed to access general pasteboard".to_string(),
-                ));
-            }
-
-            let pb_item: id = msg_send![class!(NSPasteboardItem), new];
-            if pb_item == nil {
-                autorelease_pool.drain();
-                return Err(ClipboardError::AccessError(
-                    "Failed to allocate NSPasteboardItem".to_string(),
-                ));
-            }
-            let _: id = msg_send![pb_item, autorelease];
-
-            // Attach plain text to NSPasteboardItem
-            let ns_plain_type = Self::autoreleased_nsstring("public.utf8-plain-text");
-            let ns_plain_data: id = msg_send![
-                class!(NSData),
-                dataWithBytes: plain.as_ptr()
-                length: plain.len()
-            ];
-            let plain_ok: BOOL = msg_send![pb_item, setData: ns_plain_data forType: ns_plain_type];
-            if plain_ok == NO {
-                autorelease_pool.drain();
-                return Err(ClipboardError::AccessError(
-                    "Failed to set plain text on NSPasteboardItem".to_string(),
-                ));
-            }
-
-            // Attach rich formats onto the same NSPasteboardItem
-            let format_map = [
-                ("HTML Format", "public.html"),
-                ("Rich Text Format", "public.rtf"),
-            ];
-            for (label, data) in formats {
-                if let Some((_, uti)) = format_map.iter().find(|(l, _)| *l == label.as_str()) {
-                    let ns_type = Self::autoreleased_nsstring(uti);
-                    let ns_data: id = msg_send![
-                        class!(NSData),
-                        dataWithBytes: data.as_ptr()
-                        length: data.len()
-                    ];
-                    let ok: BOOL = msg_send![pb_item, setData: ns_data forType: ns_type];
-                    if ok == YES {
-                        println!("[RichFormat:macOS] Wrote '{}': {} bytes", label, data.len());
-                    }
-                }
-            }
-
-            pasteboard.clearContents();
-            let items_array = NSArray::arrayWithObjects(nil, &[pb_item]);
-            let write_result: BOOL = pasteboard.writeObjects(items_array);
-            autorelease_pool.drain();
-
-            if write_result == NO {
-                return Err(ClipboardError::AccessError(
-                    "Failed to write multi-format item to pasteboard".to_string(),
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    fn read_rich_formats() -> Vec<(String, Vec<u8>)> {
-        let format_types = [
-            ("public.html", "HTML Format"),
-            ("public.rtf", "Rich Text Format"),
-        ];
-        let mut results = Vec::new();
-
-        unsafe {
-            let autorelease_pool = NSAutoreleasePool::new(nil);
-            let pasteboard = NSPasteboard::generalPasteboard(nil);
-            if pasteboard == nil {
-                autorelease_pool.drain();
-                return results;
-            }
-
-            let mut total_bytes: usize = 0;
-            for (uti, label) in &format_types {
-                let ns_type = Self::autoreleased_nsstring(uti);
-                let data: id = msg_send![pasteboard, dataForType: ns_type];
-                if data != nil {
-                    let length: usize = msg_send![data, length];
-                    if length > 0
-                        && length <= MAX_RICH_FORMAT_BYTES
-                        && total_bytes.saturating_add(length) <= MAX_RICH_FORMATS_TOTAL_BYTES
-                    {
-                        let bytes_ptr: *const u8 = msg_send![data, bytes];
-                        if !bytes_ptr.is_null() {
-                            let slice = std::slice::from_raw_parts(bytes_ptr, length);
-                            println!("[RichFormat:macOS] Read '{}': {} bytes", label, length);
-                            total_bytes = total_bytes.saturating_add(length);
-                            results.push((label.to_string(), slice.to_vec()));
-                        }
-                    }
-                }
-            }
-
-            autorelease_pool.drain();
-        }
-
-        results
-    }
-
     fn nsstring_to_string(value: id) -> Option<String> {
         if value == nil {
             return None;
@@ -393,9 +264,7 @@ impl MacosClipboard {
         content: ClipboardContent,
     ) -> Result<PreparedMacosClipboardWrite, ClipboardError> {
         match content {
-            ClipboardContent::Text { plain, raw_formats } => {
-                Ok(PreparedMacosClipboardWrite::Text { plain, raw_formats })
-            }
+            ClipboardContent::Text(plain) => Ok(PreparedMacosClipboardWrite::Text(plain)),
             ClipboardContent::Image(data) => {
                 // Decode PNG/JPEG off the clipboard write_lock so polling is never stalled.
                 let decoded = image::load_from_memory(&data).map_err(|e| {
@@ -417,13 +286,7 @@ impl MacosClipboard {
         content: PreparedMacosClipboardWrite,
     ) -> Result<(), ClipboardError> {
         match content {
-            PreparedMacosClipboardWrite::Text { plain, raw_formats } => {
-                if let Some(ref formats) = raw_formats {
-                    if !formats.is_empty() {
-                        Self::set_multi_format_text(&plain, formats)?;
-                        return Ok(());
-                    }
-                }
+            PreparedMacosClipboardWrite::Text(plain) => {
                 let mut clipboard = arboard::Clipboard::new().map_err(|e| {
                     ClipboardError::AccessError(format!("Failed to open clipboard: {}", e))
                 })?;

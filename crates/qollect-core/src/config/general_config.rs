@@ -8,24 +8,12 @@ pub struct GeneralConfig {
     /// 主题模式（light / dark / system）
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
-    /// 锁屏密码哈希（None 表示未设置密码）
-    #[serde(default)]
-    pub lock_password_hash: Option<String>,
     /// Enable global show/hide main window shortcut.
     #[serde(default = "default_toggle_window_shortcut_enabled")]
     pub toggle_window_shortcut_enabled: bool,
     /// Global shortcut for show/hide main window.
     #[serde(default = "default_toggle_window_shortcut")]
     pub toggle_window_shortcut: String,
-    /// Enable Ctrl/Cmd+T quick-tag shortcut in history/preview UI.
-    #[serde(default = "default_history_tag_shortcut_enabled")]
-    pub history_tag_shortcut_enabled: bool,
-    /// Whether the workbench panel is visible.
-    #[serde(
-        default = "default_workbench_panel_enabled",
-        alias = "collection_panel_enabled"
-    )]
-    pub workbench_panel_enabled: bool,
     /// Double-click auto-paste: copy and paste to foreground app.
     #[serde(default)]
     pub auto_paste_on_double_click: bool,
@@ -47,34 +35,9 @@ pub struct GeneralConfig {
     /// Enable autostart on system boot.
     #[serde(default = "default_autostart_enabled")]
     pub autostart_enabled: bool,
-    /// Enable automatic layout switch by window width.
-    #[serde(default = "default_auto_layout_switch_enabled")]
-    pub auto_layout_switch_enabled: bool,
-    /// Accent color preset name (blue/purple/pink/red/orange/yellow/green/graphite).
-    #[serde(default = "default_accent_color")]
-    pub accent_color: String,
-    /// Capture settled text from supported focused input controls on Windows.
-    #[serde(default)]
-    pub input_capture_enabled: bool,
-    /// Enable copy-on-select on Windows.
-    #[serde(default)]
-    pub copy_on_select_enabled: bool,
-    /// Enable copy on double click word selection on Windows.
-    #[serde(default = "default_copy_on_select_double_click_enabled")]
-    pub copy_on_select_double_click_enabled: bool,
-    /// Enable smart in-place replace protection on Windows.
-    #[serde(default = "default_copy_on_select_smart_replace_enabled")]
-    pub copy_on_select_smart_replace_enabled: bool,
-    /// Allow guarded synthetic Ctrl+C fallback for legacy/custom read-only apps without UIA.
-    /// Defaults to false (strict zero-keystroke mode) so stray 'c' can never be injected into inputs.
-    #[serde(default)]
-    pub copy_on_select_key_fallback_enabled: bool,
     /// Filter out meaningless micro text (<= 2 routine chars) and noisy isolated verification digits (3-6 digits).
     #[serde(default = "default_filter_noise_digits_enabled")]
     pub filter_noise_digits_enabled: bool,
-    /// Enable text chunk splitter for bastion/VDI environments with clipboard limits.
-    #[serde(default)]
-    pub text_chunk_splitter_enabled: bool,
     /// Ignore sensitive clipboard entries from password managers (1Password, Bitwarden, KeePassXC).
     #[serde(default = "default_ignore_sensitive_clipboard_enabled")]
     pub ignore_sensitive_clipboard_enabled: bool,
@@ -91,20 +54,8 @@ fn default_ignore_sensitive_clipboard_enabled() -> bool {
     true
 }
 
-fn default_copy_on_select_smart_replace_enabled() -> bool {
-    true
-}
-
 fn default_filter_noise_digits_enabled() -> bool {
     true
-}
-
-fn default_copy_on_select_double_click_enabled() -> bool {
-    true
-}
-
-fn default_accent_color() -> String {
-    "blue".to_string()
 }
 
 fn default_language() -> String {
@@ -123,14 +74,6 @@ fn default_toggle_window_shortcut() -> String {
     "alt+x".to_string()
 }
 
-fn default_history_tag_shortcut_enabled() -> bool {
-    true
-}
-
-fn default_workbench_panel_enabled() -> bool {
-    true
-}
-
 fn default_auto_cleanup_enabled() -> bool {
     true
 }
@@ -147,10 +90,6 @@ fn default_cleanup_max_age_days() -> u32 {
     90
 }
 
-fn default_auto_layout_switch_enabled() -> bool {
-    true
-}
-
 fn default_autostart_enabled() -> bool {
     true
 }
@@ -160,11 +99,8 @@ impl Default for GeneralConfig {
         Self {
             language: crate::locale::get_system_language(),
             theme_mode: "system".to_string(),
-            lock_password_hash: None,
             toggle_window_shortcut_enabled: true,
             toggle_window_shortcut: default_toggle_window_shortcut(),
-            history_tag_shortcut_enabled: default_history_tag_shortcut_enabled(),
-            workbench_panel_enabled: true,
             auto_paste_on_double_click: true,
             copy_qollect_source_items: default_copy_qollect_source_items(),
             auto_cleanup_enabled: true,
@@ -172,15 +108,7 @@ impl Default for GeneralConfig {
             cleanup_max_age_days: 90,
             startup_favorites_view_enabled: false,
             autostart_enabled: default_autostart_enabled(),
-            auto_layout_switch_enabled: default_auto_layout_switch_enabled(),
-            accent_color: default_accent_color(),
-            input_capture_enabled: false,
-            copy_on_select_enabled: false,
-            copy_on_select_double_click_enabled: default_copy_on_select_double_click_enabled(),
-            copy_on_select_smart_replace_enabled: default_copy_on_select_smart_replace_enabled(),
-            copy_on_select_key_fallback_enabled: false,
             filter_noise_digits_enabled: default_filter_noise_digits_enabled(),
-            text_chunk_splitter_enabled: false,
             ignore_sensitive_clipboard_enabled: default_ignore_sensitive_clipboard_enabled(),
             collapse_duplicate_items_enabled: default_collapse_duplicate_items_enabled(),
         }
@@ -190,7 +118,6 @@ impl Default for GeneralConfig {
 impl GeneralConfig {
     /// 验证并修正配置值
     pub fn validate(&mut self) {
-        // 验证主题模式
         if !["light", "dark", "system"].contains(&self.theme_mode.as_str()) {
             self.theme_mode = "system".to_string();
         }
@@ -200,14 +127,6 @@ impl GeneralConfig {
         }
         self.cleanup_max_items = self.cleanup_max_items.clamp(100, 999999);
         self.cleanup_max_age_days = self.cleanup_max_age_days.clamp(1, 3650);
-        // validate accent color
-        if ![
-            "blue", "purple", "pink", "red", "orange", "yellow", "green", "graphite",
-        ]
-        .contains(&self.accent_color.as_str())
-        {
-            self.accent_color = default_accent_color();
-        }
     }
 }
 
@@ -216,17 +135,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_general_config_json_ignores_removed_chat_context_fields() {
+    fn legacy_general_config_json_ignores_removed_fields() {
         let legacy_json = r#"{
             "language": "zh-CN",
-            "theme_mode": "light",
+            "theme_mode": "dark",
             "chat_context_capture_enabled": true,
-            "chat_context_capture_mode": "cloud_llm"
+            "chat_context_capture_mode": "cloud_llm",
+            "lock_password_hash": "legacy-hash",
+            "workbench_panel_enabled": true,
+            "copy_on_select_enabled": true,
+            "copy_on_select_double_click_enabled": false,
+            "copy_on_select_smart_replace_enabled": false,
+            "copy_on_select_key_fallback_enabled": true,
+            "text_chunk_splitter_enabled": true,
+            "history_tag_shortcut_enabled": true,
+            "auto_layout_switch_enabled": false,
+            "accent_color": "purple",
+            "input_capture_enabled": true
         }"#;
         let parsed: GeneralConfig =
             serde_json::from_str(legacy_json).expect("deserialize legacy GeneralConfig");
         assert_eq!(parsed.language, "zh-CN");
-        assert_eq!(parsed.theme_mode, "light");
+        assert_eq!(parsed.theme_mode, "dark");
         assert!(!parsed.copy_qollect_source_items);
     }
 }

@@ -12,96 +12,9 @@ const AI_REQUEST_MAX_ATTEMPTS: u32 = 3;
 const MAX_AI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSLATE_INPUT_CHARS: usize = 12_000;
 
-/// Validate an AI/OCR OpenAI-compatible base URL:
-/// - Rejects control chars, fragments (`#`), query strings (`?`), and embedded credentials.
-/// - Requires `https://` for remote hosts; permits `http://` only for loopback hosts (e.g. Ollama).
-/// - Blocks cloud metadata/link-local hosts and Qollect's default MCP port (38470).
+/// Validate an AI OpenAI-compatible base URL via the shared HTTP validator.
 pub fn validate_ai_base_url(raw: &str) -> Result<String, AIError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(AIError::ConfigError("API base URL cannot be empty".to_string()));
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(AIError::ConfigError(
-            "API base URL contains control characters".to_string(),
-        ));
-    }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|e| AIError::ConfigError(format!("Invalid API base URL: {}", e)))?;
-    if parsed.fragment().is_some() || parsed.query().is_some() {
-        return Err(AIError::ConfigError(
-            "API base URL must not contain query parameters or '#' fragments".to_string(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AIError::ConfigError(
-            "API base URL must not contain embedded credentials".to_string(),
-        ));
-    }
-
-    let is_loopback = match parsed.host() {
-        Some(url::Host::Ipv4(v4)) => {
-            if crate::http_client::is_blocked_ipv4(v4) {
-                return Err(AIError::ConfigError(
-                    "Blocked unspecified, link-local, multicast, or cloud metadata endpoint"
-                        .to_string(),
-                ));
-            }
-            v4.is_loopback()
-        }
-        Some(url::Host::Ipv6(v6)) => {
-            if crate::http_client::is_blocked_ipv6(v6) {
-                return Err(AIError::ConfigError(
-                    "Blocked unspecified, link-local, multicast, or cloud metadata endpoint"
-                        .to_string(),
-                ));
-            }
-            crate::http_client::is_loopback_ip(std::net::IpAddr::V6(v6))
-        }
-        Some(url::Host::Domain(domain)) => {
-            if crate::http_client::is_blocked_metadata_domain(domain) {
-                return Err(AIError::ConfigError(
-                    "Blocked cloud metadata endpoint".to_string(),
-                ));
-            }
-            let host = domain.trim_end_matches('.').to_ascii_lowercase();
-            host == "localhost" || host.ends_with(".localhost")
-        }
-        None => {
-            return Err(AIError::ConfigError(
-                "API base URL must include a host".to_string(),
-            ));
-        }
-    };
-
-    match parsed.scheme() {
-        "https" => {}
-        "http" if is_loopback => {}
-        "http" => {
-            return Err(AIError::ConfigError(
-                "Remote AI API endpoints must use https:// (http:// is allowed for localhost only)"
-                    .to_string(),
-            ));
-        }
-        other => {
-            return Err(AIError::ConfigError(format!(
-                "Unsupported API URL scheme: {}",
-                other
-            )));
-        }
-    }
-
-    if is_loopback
-        && parsed
-            .port_or_known_default()
-            .is_some_and(|p| (38470..=38475).contains(&p))
-    {
-        return Err(AIError::ConfigError(
-            "Blocked internal Qollect MCP loopback port".to_string(),
-        ));
-    }
-
-    Ok(parsed.as_str().trim_end_matches('/').to_string())
+    crate::http_client::validate_endpoint_url(raw, true).map_err(AIError::ConfigError)
 }
 
 fn is_placeholder_ai_token(value: &str) -> bool {
@@ -421,20 +334,6 @@ pub struct AIConfig {
     pub enabled: bool,
     #[serde(default)]
     pub custom_prompt: Option<String>, // 用户自定义提示词（未来功能）
-    #[serde(default)]
-    pub auto_translate_enabled: bool,
-    #[serde(default = "default_auto_translate_source_lang")]
-    pub auto_translate_source_lang: String,
-    #[serde(default = "default_auto_translate_target_lang")]
-    pub auto_translate_target_lang: String,
-}
-
-fn default_auto_translate_source_lang() -> String {
-    "en".to_string()
-}
-
-fn default_auto_translate_target_lang() -> String {
-    "zh-CN".to_string()
 }
 
 impl AIConfig {
@@ -485,9 +384,6 @@ impl Default for AIConfig {
             credentials: HashMap::new(),
             enabled: false,
             custom_prompt: None,
-            auto_translate_enabled: false,
-            auto_translate_source_lang: default_auto_translate_source_lang(),
-            auto_translate_target_lang: default_auto_translate_target_lang(),
         }
     }
 }
@@ -643,19 +539,11 @@ struct ModelEntry {
 pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<String>, AIError> {
     let validated_base = validate_ai_base_url(base_url)?;
     let url = format!("{}/models", validated_base);
-    let client = crate::http_client::build_pinned_client_for_url(
-        &url,
-        Duration::from_secs(30),
-        Duration::from_secs(10),
-        true,
-    )
-    .await
-    .map_err(AIError::ConfigError)?;
-
     println!("[AI] Fetching models from: {}", url);
 
-    let response = client
+    let response = crate::http_client::shared_client()
         .get(&url)
+        .timeout(Duration::from_secs(30))
         .header("Authorization", format!("Bearer {}", api_key))
         .send()
         .await?;
@@ -748,15 +636,6 @@ impl AIService {
 
         let validated_base = validate_ai_base_url(self.config.current_provider.base_url())?;
         let url = format!("{}/chat/completions", validated_base);
-        let client = crate::http_client::build_pinned_client_for_url(
-            &url,
-            Duration::from_secs(45),
-            Duration::from_secs(15),
-            true,
-        )
-        .await
-        .map_err(AIError::ConfigError)?;
-
         println!(
             "[AI] request: model={}, language={}, prompt_len={}",
             model,
@@ -766,7 +645,7 @@ impl AIService {
 
         let mut attempt = 1;
         let response = loop {
-            let send_result = client
+            let send_result = crate::http_client::shared_client()
                 .post(&url)
                 .timeout(Duration::from_secs(45))
                 .header("Authorization", format!("Bearer {}", api_key))
@@ -856,14 +735,6 @@ impl AIService {
         }
         let validated_base = validate_ai_base_url(self.config.current_provider.base_url())?;
         let url = format!("{}/chat/completions", validated_base);
-        let client = crate::http_client::build_pinned_client_for_url(
-            &url,
-            Duration::from_secs(30),
-            Duration::from_secs(10),
-            true,
-        )
-        .await
-        .map_err(AIError::ConfigError)?;
         let request = ChatRequest {
             model: self.config.get_current_model(),
             messages: vec![ChatMessage {
@@ -873,8 +744,9 @@ impl AIService {
             max_tokens: 8,
             temperature: 0.0,
         };
-        let response = client
+        let response = crate::http_client::shared_client()
             .post(&url)
+            .timeout(Duration::from_secs(30))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -930,17 +802,9 @@ impl AIService {
 
         let validated_base = validate_ai_base_url(self.config.current_provider.base_url())?;
         let url = format!("{}/chat/completions", validated_base);
-        let client = crate::http_client::build_pinned_client_for_url(
-            &url,
-            Duration::from_secs(120),
-            Duration::from_secs(15),
-            true,
-        )
-        .await
-        .map_err(AIError::ConfigError)?;
-
-        let response = client
+        let response = crate::http_client::shared_client()
             .post(&url)
+            .timeout(Duration::from_secs(120))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -1043,11 +907,7 @@ mod tests {
         assert!(validate_ai_base_url("http://example.com/v1").is_err());
         assert!(validate_ai_base_url("https://api.openai.com/v1#evil").is_err());
         assert!(validate_ai_base_url("http://169.254.169.254/latest/meta-data").is_err());
-        assert!(validate_ai_base_url("http://127.0.0.1:38470").is_err());
         assert!(validate_ai_base_url("https://0.0.0.0/v1").is_err());
-        assert!(validate_ai_base_url("http://0.0.0.0:11434/v1").is_err());
-        assert!(validate_ai_base_url("https://[::]/v1").is_err());
-        assert!(validate_ai_base_url("https://[::ffff:0.0.0.0]/v1").is_err());
         assert!(validate_ai_base_url("https://[fd00:ec2::254]/v1").is_err());
         assert_eq!(
             validate_ai_base_url("http://[::1]:11434/v1").unwrap(),

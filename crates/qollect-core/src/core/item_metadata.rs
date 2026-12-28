@@ -129,35 +129,6 @@ pub fn merge_ai_retrieval_metadata(
     Some(value.to_string())
 }
 
-pub fn merge_translation_metadata(
-    metadata_json: Option<&str>,
-    source_lang: &str,
-    target_lang: &str,
-    translated_text: &str,
-    model: &str,
-) -> Option<String> {
-    let trimmed_text = translated_text.trim();
-    if trimmed_text.is_empty() {
-        return None;
-    }
-
-    let mut value = metadata_json
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    let object = value.as_object_mut()?;
-    let translation = serde_json::json!({
-        "source_lang": source_lang,
-        "target_lang": target_lang,
-        "text": trimmed_text,
-        "model": model,
-        "updated_at": chrono::Utc::now().timestamp(),
-    });
-
-    object.insert("translation".to_string(), translation);
-    Some(value.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn merges_ai_naming_retrieval_and_translation_preserving_existing_keys() {
+    fn merges_ai_naming_and_retrieval_preserving_existing_keys() {
         let base = r#"{"existing":true}"#;
         let with_naming = merge_ai_naming_metadata(Some(base), "Quarterly Plan").unwrap();
         let with_ret = merge_ai_retrieval_metadata(
@@ -182,12 +153,9 @@ mod tests {
             &["q3".to_string(), "none".to_string()],
         )
         .unwrap();
-        let with_trans =
-            merge_translation_metadata(Some(&with_ret), "en", "zh-CN", "季度计划", "gpt").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&with_trans).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&with_ret).unwrap();
         assert_eq!(parsed["existing"], true);
         assert_eq!(parsed["naming"]["title"], "Quarterly Plan");
         assert_eq!(parsed["ai_retrieval"]["queries"], serde_json::json!(["q3"]));
-        assert_eq!(parsed["translation"]["text"], "季度计划");
     }
 }

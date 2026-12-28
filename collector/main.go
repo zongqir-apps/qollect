@@ -1,20 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,63 +27,33 @@ import (
 const (
 	defaultPort              = "8080"
 	defaultDataDir           = "/data/events"
-	defaultContextDir        = "/data/context"
 	defaultRetentionDays     = 30
 	defaultMaxTextChars      = 2000
 	defaultPreviewChars      = 200
 	defaultMaxRequestBytes   = 256 * 1024
-	defaultMaxSnapshotBytes  = 4 * 1024 * 1024
-	maxVisionResponseBytes   = 2 * 1024 * 1024
-	maxVisionErrorBodyBytes  = 64 * 1024
-	maxStoredRawErrorRunes   = 4096
 	maxRatePerMinute         = 120
 	maxTrackedRateIPs        = 10000
 	ratePruneInterval        = 5 * time.Minute
-	maxConcurrentSnapshots   = 32
 	cleanupInterval          = time.Hour
 	maxEventIDLength         = 200
 	maxSourceAppRunes        = 160
-	maxWindowTitleRunes      = 320
 	maxAITagsCount           = 32
 	maxAITagRunes            = 64
-	maxSnapshotMessages      = 500
 	maxRecentEventIDs        = 4096
 	recentEventDedupTTL      = 10 * time.Minute
-	maxRecentImageHashes     = 4096
-	defaultVisionDedupTTLSec = 3600
-	defaultAlert402Threshold = 3
-	defaultAlertCooldownSec  = 6 * 3600
 	minProductionTokenLength = 16
 )
 
-var (
-	_, cgnatCIDR, _   = net.ParseCIDR("100.64.0.0/10")
-	_, awsIMDSv6, _   = net.ParseCIDR("fd00:ec2::/32")
-	_, ipv4Mapped, _  = net.ParseCIDR("::ffff:0:0/96")
-	_, ipv4Compat, _  = net.ParseCIDR("::/96")
-	_, nat64Prefix, _ = net.ParseCIDR("64:ff9b::/96")
-)
-
 type config struct {
-	Token          string
-	Port           string
-	DataDir        string
-	ContextDir     string
-	RetentionDays  int
-	MaxTextChars   int
-	PreviewChars   int
-	MaxRequestSize int64
-	Location       *time.Location
-	AIAPIKey          string
-	AIBaseURL         string
-	AIModel           string
-	SelfIdentity      string
-	AllowShortToken   bool
-	VisionDenyApps    []string
-	VisionDedupTTL    time.Duration
-	AlertWebhookURL   string
-	Alert402Threshold int
-	AlertCooldown     time.Duration
+	Token           string
+	Port            string
+	DataDir         string
+	RetentionDays   int
+	MaxTextChars    int
+	PreviewChars    int
+	MaxRequestSize  int64
+	Location        *time.Location
+	AllowShortToken bool
 }
 
 type incomingEvent struct {
@@ -112,66 +78,6 @@ type storedEvent struct {
 	Truncated     bool     `json:"truncated"`
 }
 
-type contextSnapshotRequest struct {
-	CapturedAt  string                  `json:"captured_at"`
-	SourceApp   string                  `json:"source_app"`
-	WindowTitle string                  `json:"window_title"`
-	ImageFormat string                  `json:"image_format,omitempty"`
-	ImageBase64 string                  `json:"image_base64,omitempty"`
-	Engine      string                  `json:"engine,omitempty"`
-	Messages    []storedDialogueMessage `json:"messages,omitempty"`
-}
-
-type storedDialogueMessage struct {
-	Speaker string `json:"speaker"`
-	Role    string `json:"role"`
-	Time    string `json:"time,omitempty"`
-	Content string `json:"content"`
-}
-
-type storedContextSnapshot struct {
-	CapturedAt  string                  `json:"captured_at"`
-	ReceivedAt  string                  `json:"received_at"`
-	SourceApp   string                  `json:"source_app"`
-	WindowTitle string                  `json:"window_title"`
-	Model       string                  `json:"model,omitempty"`
-	RawResponse string                  `json:"raw_response,omitempty"`
-	Messages    []storedDialogueMessage `json:"messages,omitempty"`
-	Error       string                  `json:"error,omitempty"`
-}
-
-type openAIMessageContent struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text,omitempty"`
-	ImageURL *openAIImageURL `json:"image_url,omitempty"`
-}
-
-type openAIImageURL struct {
-	URL string `json:"url"`
-}
-
-type openAIChatMessage struct {
-	Role    string                 `json:"role"`
-	Content []openAIMessageContent `json:"content"`
-}
-
-type openAIChatRequest struct {
-	Model       string              `json:"model"`
-	Temperature *float64            `json:"temperature,omitempty"`
-	Messages    []openAIChatMessage `json:"messages"`
-}
-
-type openAIChatResponse struct {
-	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error,omitempty"`
-}
-
 type recentEventEntry struct {
 	id     string
 	seenAt time.Time
@@ -183,130 +89,20 @@ type collector struct {
 	rateMu        sync.Mutex
 	rate          map[string][]time.Time
 	lastRatePrune time.Time
-	recentMu        sync.Mutex
-	recentEvents    map[string]time.Time
-	recentOrder     []recentEventEntry
-	recentHead      int
-	imageMu         sync.Mutex
-	recentImages    map[string]time.Time
-	imageOrder      []recentEventEntry
-	imageHead       int
-	alertMu         sync.Mutex
-	consecutive402  int
-	in402Outage     bool
-	last402AlertAt  time.Time
-	visionClient    *http.Client
-	visionSem       chan struct{}
-	snapshotSem     chan struct{}
-	bgMu            sync.Mutex
-	shuttingDown    bool
-	bgWG            sync.WaitGroup
-	baseCtx         context.Context
-	baseCancel      context.CancelFunc
-}
-
-func isBlockedUpstreamIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		ip = ip4
-	}
-	if ip.IsLoopback() {
-		return false
-	}
-	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
-		return true
-	}
-	if cgnatCIDR != nil && cgnatCIDR.Contains(ip) {
-		return true
-	}
-	if awsIMDSv6 != nil && awsIMDSv6.Contains(ip) {
-		return true
-	}
-	if ipv4Compat != nil && ip.To4() == nil && ipv4Compat.Contains(ip) {
-		return true
-	}
-	if nat64Prefix != nil && ip.To4() == nil && nat64Prefix.Contains(ip) {
-		embedded := net.IP(ip[12:16])
-		return isBlockedUpstreamIP(embedded)
-	}
-	if ipv4Mapped != nil && ip.To4() == nil && ipv4Mapped.Contains(ip) {
-		embedded := net.IP(ip[12:16])
-		return isBlockedUpstreamIP(embedded)
-	}
-	return false
-}
-
-func newVisionHTTPClient() *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			if len(ips) == 0 {
-				return nil, errors.New("DNS resolution returned no addresses")
-			}
-			var allowed []net.IP
-			for _, ipAddr := range ips {
-				if isBlockedUpstreamIP(ipAddr.IP) {
-					return nil, fmt.Errorf("upstream address %s is blocked", ipAddr.IP.String())
-				}
-				allowed = append(allowed, ipAddr.IP)
-			}
-			var lastErr error
-			for _, ip := range allowed {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, errors.New("failed to connect to upstream AI host")
-		},
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 90 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   4,
-	}
-	return &http.Client{
-		Timeout:   120 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	recentMu      sync.Mutex
+	recentEvents  map[string]time.Time
+	recentOrder   []recentEventEntry
+	recentHead    int
 }
 
 func newCollector(cfg config) *collector {
 	if cfg.Location == nil {
 		cfg.Location = time.UTC
 	}
-	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &collector{
 		cfg:          cfg,
 		rate:         make(map[string][]time.Time),
 		recentEvents: make(map[string]time.Time),
-		recentImages: make(map[string]time.Time),
-		visionClient: newVisionHTTPClient(),
-		visionSem:    make(chan struct{}, 2),
-		snapshotSem:  make(chan struct{}, maxConcurrentSnapshots),
-		baseCtx:      baseCtx,
-		baseCancel:   baseCancel,
 	}
 }
 
@@ -317,32 +113,6 @@ func (c *collector) location() *time.Location {
 	return time.UTC
 }
 
-func (c *collector) runtimeContext() context.Context {
-	if c.baseCtx != nil {
-		return c.baseCtx
-	}
-	return context.Background()
-}
-
-func (c *collector) beginBackgroundTask() bool {
-	c.bgMu.Lock()
-	defer c.bgMu.Unlock()
-	if c.shuttingDown {
-		return false
-	}
-	c.bgWG.Add(1)
-	return true
-}
-
-func (c *collector) stopAcceptingBackgroundTasks() {
-	c.bgMu.Lock()
-	c.shuttingDown = true
-	c.bgMu.Unlock()
-	if c.baseCancel != nil {
-		c.baseCancel()
-	}
-}
-
 func main() {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -351,9 +121,6 @@ func main() {
 
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		log.Fatalf("create data directory: %v", err)
-	}
-	if err := os.MkdirAll(cfg.ContextDir, 0o750); err != nil {
-		log.Fatalf("create context directory: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -366,7 +133,6 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", c.handleHealth)
 	mux.HandleFunc("/v1/clipboard-events", c.handleEvent)
-	mux.HandleFunc("/v1/context-snapshots", c.handleContextSnapshot)
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -379,7 +145,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("qollect collector listening on :%s, data=%s, context=%s, retention=%dd", cfg.Port, cfg.DataDir, cfg.ContextDir, cfg.RetentionDays)
+		log.Printf("qollect collector listening on :%s, data=%s, retention=%dd", cfg.Port, cfg.DataDir, cfg.RetentionDays)
 		errCh <- server.ListenAndServe()
 	}()
 
@@ -390,25 +156,10 @@ func main() {
 		}
 	case <-ctx.Done():
 		log.Printf("shutdown signal received, draining in-flight requests...")
-		c.stopAcceptingBackgroundTasks()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			log.Printf("http server shutdown error: %v", err)
-		}
-		done := make(chan struct{})
-		go func() {
-			c.bgWG.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			log.Printf("all background snapshot workers drained cleanly")
-		case <-time.After(15 * time.Second):
-			log.Printf("timed out waiting for background snapshot workers")
-		}
-		if c.visionClient != nil {
-			c.visionClient.CloseIdleConnections()
 		}
 	}
 }
@@ -451,64 +202,23 @@ func loadConfig() (config, error) {
 		return config{}, fmt.Errorf("load QOLLECT_TIMEZONE %q: %w", locationName, err)
 	}
 
-	aiAPIKey := strings.TrimSpace(os.Getenv("QOLLECT_AI_API_KEY"))
-	aiBaseURL := envString("QOLLECT_AI_BASE_URL", "https://api.siliconflow.cn/v1")
-	if err := validateAIBaseURL(aiBaseURL); err != nil {
-		return config{}, fmt.Errorf("invalid QOLLECT_AI_BASE_URL: %w", err)
-	}
-	aiModel := envString("QOLLECT_AI_MODEL", "Qwen/Qwen3-VL-32B-Instruct")
-	selfIdentity := strings.TrimSpace(os.Getenv("QOLLECT_SELF_IDENTITY"))
-	visionDenyApps := parseCommaList(os.Getenv("QOLLECT_VISION_DENY_APPS"))
-	visionDedupSec, err := envInt("QOLLECT_VISION_DEDUP_TTL_SEC", defaultVisionDedupTTLSec, 0, 7*86400)
-	if err != nil {
-		return config{}, err
-	}
-	alertWebhookURL := strings.TrimSpace(os.Getenv("QOLLECT_ALERT_WEBHOOK_URL"))
-	if alertWebhookURL != "" {
-		if err := validateWebhookURL(alertWebhookURL); err != nil {
-			return config{}, fmt.Errorf("invalid QOLLECT_ALERT_WEBHOOK_URL: %w", err)
-		}
-	}
-	alert402Threshold, err := envInt("QOLLECT_ALERT_402_THRESHOLD", defaultAlert402Threshold, 1, 100)
-	if err != nil {
-		return config{}, err
-	}
-	alertCooldownSec, err := envInt("QOLLECT_ALERT_COOLDOWN_SEC", defaultAlertCooldownSec, 60, 7*86400)
-	if err != nil {
-		return config{}, err
-	}
-
 	port := envString("QOLLECT_PORT", defaultPort)
 	if portNum, err := strconv.Atoi(port); err != nil || portNum < 1 || portNum > 65535 {
 		return config{}, fmt.Errorf("invalid QOLLECT_PORT %q", port)
 	}
 
 	dataDir := filepath.Clean(envString("QOLLECT_DATA_DIR", defaultDataDir))
-	contextDir := filepath.Clean(envString("QOLLECT_CONTEXT_DIR", defaultContextDir))
-	if dataDir == contextDir {
-		return config{}, errors.New("QOLLECT_DATA_DIR and QOLLECT_CONTEXT_DIR must be distinct directories")
-	}
 
 	return config{
-		Token:             token,
-		Port:              port,
-		DataDir:           dataDir,
-		ContextDir:        contextDir,
-		RetentionDays:     retentionDays,
-		MaxTextChars:      maxTextChars,
-		PreviewChars:      previewChars,
-		MaxRequestSize:    defaultMaxRequestBytes,
-		Location:          location,
-		AIAPIKey:          aiAPIKey,
-		AIBaseURL:         aiBaseURL,
-		AIModel:           aiModel,
-		SelfIdentity:      selfIdentity,
-		AllowShortToken:   allowShortToken,
-		VisionDenyApps:    visionDenyApps,
-		VisionDedupTTL:    time.Duration(visionDedupSec) * time.Second,
-		AlertWebhookURL:   alertWebhookURL,
-		Alert402Threshold: alert402Threshold,
-		AlertCooldown:     time.Duration(alertCooldownSec) * time.Second,
+		Token:           token,
+		Port:            port,
+		DataDir:         dataDir,
+		RetentionDays:   retentionDays,
+		MaxTextChars:    maxTextChars,
+		PreviewChars:    previewChars,
+		MaxRequestSize:  defaultMaxRequestBytes,
+		Location:        location,
+		AllowShortToken: allowShortToken,
 	}, nil
 }
 
@@ -522,76 +232,6 @@ func isInsecurePlaceholderToken(token string) bool {
 	}
 }
 
-func validateAIBaseURL(raw string) error {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Host == "" {
-		return errors.New("must be a valid URL with host")
-	}
-	if parsed.User != nil {
-		return errors.New("AI base URL must not contain credentials")
-	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return errors.New("AI base URL must not contain query or fragment")
-	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if host == "metadata.google.internal" || host == "metadata.goog" || host == "metadata.azure.internal" || host == "metadata" || host == "instance-data" {
-		return errors.New("cloud metadata host is blocked")
-	}
-	isLoopback := host == "localhost" || strings.HasSuffix(host, ".localhost")
-	if ip := net.ParseIP(host); ip != nil {
-		if isBlockedUpstreamIP(ip) {
-			return errors.New("blocked internal/metadata IP address")
-		}
-		isLoopback = ip.IsLoopback()
-	}
-	switch parsed.Scheme {
-	case "https":
-		return nil
-	case "http":
-		if isLoopback {
-			return nil
-		}
-		return errors.New("remote AI base URL must use https://")
-	default:
-		return fmt.Errorf("unsupported scheme %q", parsed.Scheme)
-	}
-}
-
-func validateWebhookURL(raw string) error {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Host == "" {
-		return errors.New("must be a valid URL with host")
-	}
-	if parsed.User != nil {
-		return errors.New("webhook URL must not contain credentials")
-	}
-	if parsed.Fragment != "" {
-		return errors.New("webhook URL must not contain fragment")
-	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if host == "metadata.google.internal" || host == "metadata.goog" || host == "metadata.azure.internal" || host == "metadata" || host == "instance-data" {
-		return errors.New("cloud metadata host is blocked")
-	}
-	isLoopback := host == "localhost" || strings.HasSuffix(host, ".localhost")
-	if ip := net.ParseIP(host); ip != nil {
-		if isBlockedUpstreamIP(ip) {
-			return errors.New("blocked internal/metadata IP address")
-		}
-		isLoopback = ip.IsLoopback()
-	}
-	switch parsed.Scheme {
-	case "https":
-		return nil
-	case "http":
-		if isLoopback {
-			return nil
-		}
-		return errors.New("remote webhook URL must use https://")
-	default:
-		return fmt.Errorf("unsupported scheme %q", parsed.Scheme)
-	}
-}
-
 func envBool(name string, fallback bool) bool {
 	value := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
 	switch value {
@@ -602,44 +242,6 @@ func envBool(name string, fallback bool) bool {
 	default:
 		return fallback
 	}
-}
-
-func parseCommaList(raw string) []string {
-	var out []string
-	for _, part := range strings.Split(raw, ",") {
-		if trimmed := strings.ToLower(strings.TrimSpace(part)); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
-func isDeniedVisionApp(sourceApp string, denyList []string) bool {
-	if len(denyList) == 0 {
-		return false
-	}
-	app := strings.ToLower(strings.TrimSpace(sourceApp))
-	if app == "" {
-		return false
-	}
-	isWorkWeChat := strings.Contains(app, "企业微信") || strings.Contains(app, "wxwork") || strings.Contains(app, "wecom")
-	for _, entry := range denyList {
-		if (entry == "微信" || entry == "weixin" || entry == "wechat") && isWorkWeChat {
-			continue
-		}
-		if strings.Contains(app, entry) {
-			return true
-		}
-	}
-	return false
-}
-
-func isBalanceOrQuotaError(statusCode int, errBody string) bool {
-	if statusCode == http.StatusPaymentRequired {
-		return true
-	}
-	lower := strings.ToLower(errBody)
-	return strings.Contains(lower, `"code":30001`) || strings.Contains(lower, "balance is insufficient")
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -720,7 +322,6 @@ func (c *collector) reserveRecentEvent(eventID string, now time.Time) (bool, tim
 	c.recentEvents[eventID] = now
 	c.recentOrder = append(c.recentOrder, recentEventEntry{id: eventID, seenAt: now})
 
-	// Evict stale or excess entries without copying the whole queue on every request.
 	for len(c.recentOrder)-c.recentHead > maxRecentEventIDs {
 		oldest := c.recentOrder[c.recentHead]
 		c.recentOrder[c.recentHead] = recentEventEntry{}
@@ -823,651 +424,6 @@ func (c *collector) handleEvent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func validateBase64Payload(raw string) (string, [32]byte, error) {
-	cleaned := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
-			return -1
-		}
-		return r
-	}, raw)
-	if cleaned == "" {
-		return "", [32]byte{}, errors.New("image_base64 is empty")
-	}
-	decoded, err := base64.StdEncoding.DecodeString(cleaned)
-	if err != nil {
-		return "", [32]byte{}, errors.New("image_base64 is not valid base64")
-	}
-	return cleaned, sha256.Sum256(decoded), nil
-}
-
-func (c *collector) reserveRecentImage(imageHash string, now time.Time) (bool, time.Time) {
-	if imageHash == "" || c.cfg.VisionDedupTTL <= 0 {
-		return false, time.Time{}
-	}
-	c.imageMu.Lock()
-	defer c.imageMu.Unlock()
-	if c.recentImages == nil {
-		c.recentImages = make(map[string]time.Time)
-	}
-	if seenAt, ok := c.recentImages[imageHash]; ok && now.Sub(seenAt) <= c.cfg.VisionDedupTTL {
-		return true, seenAt
-	}
-	c.recentImages[imageHash] = now
-	c.imageOrder = append(c.imageOrder, recentEventEntry{id: imageHash, seenAt: now})
-
-	for len(c.imageOrder)-c.imageHead > maxRecentImageHashes {
-		oldest := c.imageOrder[c.imageHead]
-		c.imageOrder[c.imageHead] = recentEventEntry{}
-		c.imageHead++
-		if currentSeenAt, ok := c.recentImages[oldest.id]; ok && currentSeenAt.Equal(oldest.seenAt) {
-			delete(c.recentImages, oldest.id)
-		}
-	}
-	if c.imageHead >= maxRecentImageHashes {
-		remaining := len(c.imageOrder) - c.imageHead
-		copy(c.imageOrder, c.imageOrder[c.imageHead:])
-		for i := remaining; i < len(c.imageOrder); i++ {
-			c.imageOrder[i] = recentEventEntry{}
-		}
-		c.imageOrder = c.imageOrder[:remaining]
-		c.imageHead = 0
-	}
-	return false, now
-}
-
-func (c *collector) releaseRecentImage(imageHash string, reservedAt time.Time) {
-	if imageHash == "" {
-		return
-	}
-	c.imageMu.Lock()
-	defer c.imageMu.Unlock()
-	if currentSeenAt, ok := c.recentImages[imageHash]; ok && currentSeenAt.Equal(reservedAt) {
-		delete(c.recentImages, imageHash)
-	}
-}
-
-func (c *collector) recordVisionResult(statusCode int, errBody string, callErr error) {
-	now := time.Now()
-	threshold := c.cfg.Alert402Threshold
-	if threshold <= 0 {
-		threshold = defaultAlert402Threshold
-	}
-	cooldown := c.cfg.AlertCooldown
-	if cooldown <= 0 {
-		cooldown = defaultAlertCooldownSec * time.Second
-	}
-
-	if callErr == nil {
-		var sendRecovery bool
-		c.alertMu.Lock()
-		if c.in402Outage {
-			sendRecovery = true
-		}
-		c.consecutive402 = 0
-		c.in402Outage = false
-		c.last402AlertAt = time.Time{}
-		c.alertMu.Unlock()
-		if sendRecovery {
-			msg := fmt.Sprintf("✅ **[qollect-collector] Vision AI 已恢复**\n- 模型：`%s`\n- 时间：`%s`\n- 状态：上游推理已重新返回 HTTP 200", c.cfg.AIModel, now.In(c.location()).Format("2006-01-02 15:04:05"))
-			log.Printf("[RECOVERED] Vision AI recovered for model %s", sanitizeLogValue(c.cfg.AIModel))
-			c.sendAlertAsync(msg)
-		}
-		return
-	}
-
-	if !isBalanceOrQuotaError(statusCode, errBody) {
-		return
-	}
-
-	var shouldAlert bool
-	var count int
-	c.alertMu.Lock()
-	c.consecutive402++
-	count = c.consecutive402
-	if count >= threshold && (!c.in402Outage || now.Sub(c.last402AlertAt) >= cooldown) {
-		c.in402Outage = true
-		c.last402AlertAt = now
-		shouldAlert = true
-	}
-	c.alertMu.Unlock()
-
-	if shouldAlert {
-		msg := fmt.Sprintf("🚨 **[qollect-collector] Vision AI 连续 %d 次余额/配额不足 (HTTP %d)**\n- 模型：`%s`\n- 时间：`%s`\n- 详情：`%s`\n- 处置：请检查上游账户余额或更换 `QOLLECT_AI_API_KEY`", count, statusCode, c.cfg.AIModel, now.In(c.location()).Format("2006-01-02 15:04:05"), truncateRunes(sanitizeLogValue(errBody), 200))
-		log.Printf("[ALERT] Vision AI hit %d consecutive balance/quota failures (status=%d, model=%s)", count, statusCode, sanitizeLogValue(c.cfg.AIModel))
-		c.sendAlertAsync(msg)
-	}
-}
-
-func (c *collector) sendAlertAsync(markdownContent string) {
-	webhookURL := strings.TrimSpace(c.cfg.AlertWebhookURL)
-	if webhookURL == "" {
-		return
-	}
-	payloadBytes, err := json.Marshal(map[string]interface{}{
-		"msgtype": "markdown",
-		"markdown": map[string]string{
-			"content": markdownContent,
-		},
-	})
-	if err != nil {
-		log.Printf("alert marshal error: %v", err)
-		return
-	}
-	client := c.visionClient
-	if client == nil {
-		client = newVisionHTTPClient()
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payloadBytes))
-		if reqErr != nil {
-			log.Printf("alert request build error: %v", reqErr)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, doErr := client.Do(req)
-		if doErr != nil {
-			log.Printf("alert webhook send error: %v", doErr)
-			return
-		}
-		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			log.Printf("alert webhook returned HTTP %d", resp.StatusCode)
-			return
-		}
-		log.Printf("alert webhook sent (HTTP %d)", resp.StatusCode)
-	}()
-}
-
-func (c *collector) handleContextSnapshot(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	if !c.allowRequest(clientIP(r)) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
-		return
-	}
-	if !c.authorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, defaultMaxSnapshotBytes)
-	defer r.Body.Close()
-
-	var req contextSnapshotRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "snapshot payload too large"})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
-		return
-	}
-
-	req.SourceApp = truncateRunes(strings.TrimSpace(req.SourceApp), maxSourceAppRunes)
-	req.WindowTitle = truncateRunes(strings.TrimSpace(req.WindowTitle), maxWindowTitleRunes)
-	if strings.TrimSpace(req.CapturedAt) == "" {
-		req.CapturedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	}
-
-	if len(req.Messages) == 0 && strings.TrimSpace(req.ImageBase64) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "either messages or image_base64 is required"})
-		return
-	}
-
-	if len(req.Messages) > 0 {
-		if len(req.Messages) > maxSnapshotMessages {
-			req.Messages = req.Messages[:maxSnapshotMessages]
-		}
-		modelName := strings.TrimSpace(req.Engine)
-		if modelName == "" {
-			modelName = "local_ocr"
-		}
-		record := storedContextSnapshot{
-			CapturedAt:  req.CapturedAt,
-			ReceivedAt:  time.Now().UTC().Format(time.RFC3339Nano),
-			SourceApp:   req.SourceApp,
-			WindowTitle: req.WindowTitle,
-			Model:       modelName,
-			Messages:    req.Messages,
-		}
-		log.Printf("Received %d local OCR messages for %s (%s)", len(req.Messages), sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
-		if appendErr := c.appendContext(record); appendErr != nil {
-			log.Printf("Failed to append context snapshot: %v", appendErr)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "store failed"})
-			return
-		}
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{
-			"accepted":     true,
-			"source_app":   req.SourceApp,
-			"window_title": req.WindowTitle,
-		})
-		return
-	}
-
-	normalizedFmt, err := normalizeImageFormat(req.ImageFormat)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	req.ImageFormat = normalizedFmt
-
-	cleanedBase64, imageDigest, err := validateBase64Payload(req.ImageBase64)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	req.ImageBase64 = cleanedBase64
-	imageHash := hex.EncodeToString(imageDigest[:])
-
-	if isDeniedVisionApp(req.SourceApp, c.cfg.VisionDenyApps) {
-		log.Printf("Skipping Vision AI for denied source app: %s (%s)", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
-		record := storedContextSnapshot{
-			CapturedAt:  req.CapturedAt,
-			ReceivedAt:  time.Now().UTC().Format(time.RFC3339Nano),
-			SourceApp:   req.SourceApp,
-			WindowTitle: req.WindowTitle,
-			Model:       "skipped_source_app",
-			Messages:    nil,
-		}
-		if appendErr := c.appendContext(record); appendErr != nil {
-			log.Printf("Failed to append context snapshot: %v", appendErr)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "store failed"})
-			return
-		}
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{
-			"accepted":     true,
-			"skipped":      "denied_source_app",
-			"source_app":   req.SourceApp,
-			"window_title": req.WindowTitle,
-		})
-		return
-	}
-
-	if isLikelyNonChatWindow(req.WindowTitle) {
-		log.Printf("Skipping Vision AI for non-chat window: %s (%s)", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
-		record := storedContextSnapshot{
-			CapturedAt:  req.CapturedAt,
-			ReceivedAt:  time.Now().UTC().Format(time.RFC3339Nano),
-			SourceApp:   req.SourceApp,
-			WindowTitle: req.WindowTitle,
-			Model:       "skipped_non_chat",
-			Messages:    nil,
-		}
-		if appendErr := c.appendContext(record); appendErr != nil {
-			log.Printf("Failed to append context snapshot: %v", appendErr)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "store failed"})
-			return
-		}
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{
-			"accepted":     true,
-			"skipped":      "non_chat_window",
-			"source_app":   req.SourceApp,
-			"window_title": req.WindowTitle,
-		})
-		return
-	}
-
-	// Enforce bounded background concurrency before reserving dedup slot or accepting.
-	if c.snapshotSem != nil {
-		select {
-		case c.snapshotSem <- struct{}{}:
-		default:
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "snapshot worker pool saturated"})
-			return
-		}
-	}
-
-	if !c.beginBackgroundTask() {
-		if c.snapshotSem != nil {
-			<-c.snapshotSem
-		}
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "collector shutting down"})
-		return
-	}
-
-	dupImage, reservedImageAt := c.reserveRecentImage(imageHash, time.Now())
-	if dupImage {
-		c.bgWG.Done()
-		if c.snapshotSem != nil {
-			<-c.snapshotSem
-		}
-		log.Printf("Skipping Vision AI for duplicate image hash=%s (%s / %s)", imageHash[:12], sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{
-			"accepted":     true,
-			"deduplicated": true,
-			"source_app":   req.SourceApp,
-			"window_title": req.WindowTitle,
-		})
-		return
-	}
-
-	// Immediately acknowledge client after background slot, shutdown gate, and dedup reservation succeeded
-	writeJSON(w, http.StatusAccepted, map[string]interface{}{
-		"accepted":     true,
-		"source_app":   req.SourceApp,
-		"window_title": req.WindowTitle,
-	})
-
-	// Process Vision AI asynchronously with cancellation bound to shutdown context
-	go func() {
-		defer c.bgWG.Done()
-		if c.snapshotSem != nil {
-			defer func() { <-c.snapshotSem }()
-		}
-
-		ctx := c.runtimeContext()
-		if c.visionSem != nil {
-			select {
-			case c.visionSem <- struct{}{}:
-				defer func() { <-c.visionSem }()
-			case <-ctx.Done():
-				c.releaseRecentImage(imageHash, reservedImageAt)
-				log.Printf("Cancelled queued Vision AI task during shutdown for %s (%s)", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
-				return
-			}
-		}
-
-		msgs, rawErr, statusCode, callErr := c.callVisionAI(ctx, req)
-		c.recordVisionResult(statusCode, rawErr, callErr)
-		record := storedContextSnapshot{
-			CapturedAt:  req.CapturedAt,
-			ReceivedAt:  time.Now().UTC().Format(time.RFC3339Nano),
-			SourceApp:   req.SourceApp,
-			WindowTitle: req.WindowTitle,
-			Model:       c.cfg.AIModel,
-			Messages:    msgs,
-		}
-		if callErr != nil {
-			c.releaseRecentImage(imageHash, reservedImageAt)
-			log.Printf("Vision AI error for %s (%s): %s", sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle), sanitizeLogValue(callErr.Error()))
-			record.Error = sanitizeLogValue(callErr.Error())
-			if rawErr != "" {
-				record.RawResponse = truncateRunes(rawErr, maxStoredRawErrorRunes)
-			}
-		} else {
-			log.Printf("Vision AI parsed %d messages for %s (%s)", len(msgs), sanitizeLogValue(req.SourceApp), sanitizeLogValue(req.WindowTitle))
-		}
-		if appendErr := c.appendContext(record); appendErr != nil {
-			log.Printf("Failed to append context snapshot: %v", appendErr)
-		}
-	}()
-}
-
-func isLikelyNonChatWindow(title string) bool {
-	t := strings.ToLower(strings.TrimSpace(title))
-	if t == "" {
-		return false
-	}
-	ignoredSubstrings := []string{
-		"-文档",
-		"腾讯文档",
-		"微文档",
-		"新建文档",
-		"跳转列表",
-		"选择聊天",
-		"发起群聊",
-		"音视频通话",
-		"图片和视频",
-		"添加群聊成员",
-		"工作签名",
-		"weworknewtipswindow",
-	}
-	for _, sub := range ignoredSubstrings {
-		if strings.Contains(t, sub) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeImageFormat(raw string) (string, error) {
-	format := strings.ToLower(strings.TrimSpace(raw))
-	switch format {
-	case "", "jpeg", "jpg":
-		return "jpeg", nil
-	case "png":
-		return "png", nil
-	case "webp":
-		return "webp", nil
-	default:
-		return "", fmt.Errorf("unsupported image_format %q (allowed: jpeg, jpg, png, webp)", raw)
-	}
-}
-
-func buildVisionPrompt(windowTitle, selfIdentity string) string {
-	identityClause := ""
-	if strings.TrimSpace(selfIdentity) != "" {
-		identityClause = fmt.Sprintf("当前用户本人身份为：%s。凡属本人发出或署名为上述任一名称的消息，一律输出 speaker=\"我\"、role=\"user\"，严禁标为 peer。", strings.TrimSpace(selfIdentity))
-	}
-	titleLower := strings.ToLower(windowTitle)
-	if strings.Contains(titleLower, "预览") || strings.Contains(titleLower, "图片") || strings.Contains(titleLower, "preview") {
-		return "这是一张在微信/企业微信图片预览窗口中查看的图片或聊天记录长截图。请仔细识别并提取图片中的所有对话、消息或关键图文记录。严格以标准 JSON 数组输出每一条消息：[{\"speaker\": \"发送人昵称或内容归属（看不清则留空字符串）\", \"role\": \"user或peer\", \"time\": \"时间（若无则填空字符串）\", \"content\": \"正文内容\"}]。" + identityClause + "若为聊天记录截图，请按对话条目提取并严格依据紧贴在气泡上方的昵称归属，不要把相邻气泡的昵称串给下一条；若为工作文档、架构或方案图，请提炼核心文字提取为条目。只输出纯 JSON，不要包含任何 markdown 解释或代码块标签。"
-	}
-	return "这是一张微信/企业微信聊天窗口截图。只提取主聊天区可见的连续消息气泡；忽略侧边栏会话列表、菜单、输入框。遇到引用回复、嵌入式聊天截图或转发卡片时，不要把其中的旧对话拆成独立消息条目，而是在当前消息气泡 content 末尾用“[引用: 一句话摘要]”或“[转发: 一句话摘要]”简短附注关键内容（看不清则不附注）。严格以标准 JSON 数组输出每一条消息：[{\"speaker\": \"发送人昵称\", \"role\": \"user或peer\", \"time\": \"时间（若无则填空字符串）\", \"content\": \"正文\"}]。归属规则：1) 靠右对齐的本人气泡一律输出 speaker=\"我\"、role=\"user\"；2) 靠左对齐的对方气泡一律输出 role=\"peer\"，speaker 仅取紧贴在该气泡上方的小字昵称，严禁把相邻或上一条气泡的昵称串给下一条；3) 无法确认发送人时 speaker 留空字符串，不要猜测。" + identityClause + "只输出纯 JSON，不要包含任何 markdown 解释或代码块标签。"
-}
-
-func (c *collector) callVisionAI(ctx context.Context, snapshot contextSnapshotRequest) ([]storedDialogueMessage, string, int, error) {
-	if c.cfg.AIAPIKey == "" {
-		return nil, "", 0, errors.New("QOLLECT_AI_API_KEY is not configured")
-	}
-
-	format, err := normalizeImageFormat(snapshot.ImageFormat)
-	if err != nil {
-		return nil, "", 0, err
-	}
-	dataURL := fmt.Sprintf("data:image/%s;base64,%s", format, snapshot.ImageBase64)
-	promptText := buildVisionPrompt(snapshot.WindowTitle, c.cfg.SelfIdentity)
-	zeroTemp := 0.0
-
-	reqPayload := openAIChatRequest{
-		Model:       c.cfg.AIModel,
-		Temperature: &zeroTemp,
-		Messages: []openAIChatMessage{
-			{
-				Role: "user",
-				Content: []openAIMessageContent{
-					{
-						Type:     "image_url",
-						ImageURL: &openAIImageURL{URL: dataURL},
-					},
-					{
-						Type: "text",
-						Text: promptText,
-					},
-				},
-			},
-		},
-	}
-
-	bodyBytes, err := json.Marshal(reqPayload)
-	if err != nil {
-		return nil, "", 0, err
-	}
-
-	endpoint := strings.TrimRight(c.cfg.AIBaseURL, "/") + "/chat/completions"
-	client := c.visionClient
-	if client == nil {
-		client = newVisionHTTPClient()
-	}
-
-	var resp *http.Response
-	var lastErr error
-	var lastErrBody string
-	var lastStatus int
-	maxRetries := 1
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(1500 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, lastErrBody, lastStatus, ctx.Err()
-			case <-timer.C:
-			}
-			log.Printf("Retrying Vision AI request (attempt %d) for %s (%s)...", attempt+1, sanitizeLogValue(snapshot.SourceApp), sanitizeLogValue(snapshot.WindowTitle))
-		}
-
-		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-		if reqErr != nil {
-			return nil, "", 0, reqErr
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Authorization", "Bearer "+c.cfg.AIAPIKey)
-
-		resp, err = client.Do(httpReq)
-		if err != nil {
-			lastErr = err
-			lastStatus = 0
-			if ctx.Err() != nil {
-				return nil, lastErrBody, lastStatus, ctx.Err()
-			}
-			continue
-		}
-		if resp.StatusCode == http.StatusOK {
-			lastErr = nil
-			lastErrBody = ""
-			lastStatus = http.StatusOK
-			break
-		}
-
-		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxVisionErrorBodyBytes))
-		resp.Body.Close()
-		lastStatus = resp.StatusCode
-		lastErr = fmt.Errorf("AI API returned status %d", resp.StatusCode)
-		lastErrBody = sanitizeLogValue(string(respBytes))
-
-		// Only retry for server busy (503), internal server error (500), bad gateway (502) or rate limit (429)
-		if resp.StatusCode != http.StatusServiceUnavailable &&
-			resp.StatusCode != http.StatusInternalServerError &&
-			resp.StatusCode != http.StatusBadGateway &&
-			resp.StatusCode != http.StatusTooManyRequests {
-			return nil, lastErrBody, lastStatus, lastErr
-		}
-	}
-
-	if lastErr != nil {
-		return nil, lastErrBody, lastStatus, lastErr
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxVisionResponseBytes+1))
-	if err != nil {
-		return nil, "", lastStatus, err
-	}
-	if len(respBytes) > maxVisionResponseBytes {
-		return nil, "", lastStatus, fmt.Errorf("AI API response exceeded %d byte limit", maxVisionResponseBytes)
-	}
-
-	var chatResp openAIChatResponse
-	if err := json.Unmarshal(respBytes, &chatResp); err != nil {
-		return nil, sanitizeLogValue(string(respBytes)), lastStatus, err
-	}
-
-	if len(chatResp.Choices) == 0 {
-		return nil, sanitizeLogValue(string(respBytes)), lastStatus, errors.New("no response choices from AI")
-	}
-
-	rawContent := strings.TrimSpace(chatResp.Choices[0].Message.Content)
-	cleanJSON := cleanDialogueJSON(rawContent)
-
-	var messages []storedDialogueMessage
-	if err := json.Unmarshal([]byte(cleanJSON), &messages); err != nil {
-		return nil, rawContent, lastStatus, fmt.Errorf("parse dialogue json failed: %w", err)
-	}
-
-	return messages, "", http.StatusOK, nil
-}
-
-func sanitizeJSONStringLiterals(raw string) string {
-	var sb strings.Builder
-	sb.Grow(len(raw) + 16)
-	inString := false
-	escaped := false
-
-	for i := 0; i < len(raw); i++ {
-		b := raw[i]
-		if escaped {
-			sb.WriteByte(b)
-			escaped = false
-			continue
-		}
-		if b == '\\' {
-			sb.WriteByte(b)
-			escaped = true
-			continue
-		}
-		if b == '"' {
-			inString = !inString
-			sb.WriteByte(b)
-			continue
-		}
-		if inString {
-			switch b {
-			case '\n':
-				sb.WriteString(`\n`)
-				continue
-			case '\r':
-				sb.WriteString(`\r`)
-				continue
-			case '\t':
-				sb.WriteString(`\t`)
-				continue
-			default:
-				if b < 0x20 {
-					fmt.Fprintf(&sb, `\u%04x`, b)
-					continue
-				}
-			}
-		}
-		sb.WriteByte(b)
-	}
-	return sb.String()
-}
-
-func cleanDialogueJSON(raw string) string {
-	raw = strings.TrimSpace(raw)
-
-	// If the entire payload is already a JSON array (even if message text contains ``` code fences),
-	// sanitize string literals directly instead of splitting on inner backticks.
-	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
-		candidate := sanitizeJSONStringLiterals(raw)
-		if json.Valid([]byte(candidate)) {
-			return candidate
-		}
-	}
-
-	// Prefer an explicit fenced code block if present so commentary brackets like [note] outside
-	// the fence do not corrupt the extracted JSON array slice. Use LastIndex for the closing fence
-	// so code blocks inside message content do not truncate the JSON.
-	if fenceStart := strings.Index(raw, "```"); fenceStart != -1 {
-		afterFence := raw[fenceStart+3:]
-		if nl := strings.Index(afterFence, "\n"); nl != -1 {
-			inner := afterFence[nl+1:]
-			if fenceEnd := strings.LastIndex(inner, "```"); fenceEnd != -1 {
-				candidate := strings.TrimSpace(inner[:fenceEnd])
-				if start := strings.Index(candidate, "["); start != -1 {
-					if end := strings.LastIndex(candidate, "]"); end > start {
-						return sanitizeJSONStringLiterals(candidate[start : end+1])
-					}
-				}
-			}
-		}
-	}
-	if start := strings.Index(raw, "["); start != -1 {
-		if end := strings.LastIndex(raw, "]"); end > start {
-			return sanitizeJSONStringLiterals(raw[start : end+1])
-		}
-	}
-	return sanitizeJSONStringLiterals(strings.TrimSpace(raw))
-}
-
 func isTrustedProxyIP(host string) bool {
 	ip := net.ParseIP(strings.TrimSpace(host))
 	if ip == nil {
@@ -1496,7 +452,6 @@ func clientIP(r *http.Request) string {
 					}
 				}
 			}
-			// Walk from right to left to pick the closest untrusted client hop appended by the proxy.
 			for i := len(parts) - 1; i >= 0; i-- {
 				candidate := parts[i]
 				if parsed := net.ParseIP(candidate); parsed != nil {
@@ -1580,7 +535,6 @@ func (c *collector) allowRequest(ip string) bool {
 		c.pruneRateMapLocked(cutoff)
 		c.lastRatePrune = now
 		if len(c.rate) >= maxTrackedRateIPs {
-			// Evict the stalest bucket instead of locking out all legitimate new IPs globally.
 			c.evictOldestRateBucketLocked()
 		}
 	}
@@ -1726,10 +680,6 @@ func (c *collector) append(event storedEvent) error {
 	return c.appendJSONLine(c.cfg.DataDir, event)
 }
 
-func (c *collector) appendContext(snapshot storedContextSnapshot) error {
-	return c.appendJSONLine(c.cfg.ContextDir, snapshot)
-}
-
 func (c *collector) cleanupLoop(ctx context.Context) {
 	ticker := time.NewTicker(cleanupInterval)
 	defer ticker.Stop()
@@ -1750,58 +700,54 @@ func (c *collector) pruneOldDays(now time.Time) {
 	startOfToday := time.Date(nowLoc.Year(), nowLoc.Month(), nowLoc.Day(), 0, 0, 0, 0, loc)
 	cutoff := startOfToday.AddDate(0, 0, -c.cfg.RetentionDays)
 
-	pruneDir := func(baseDir string) {
-		if strings.TrimSpace(baseDir) == "" {
-			return
+	baseDir := c.cfg.DataDir
+	if strings.TrimSpace(baseDir) == "" {
+		return
+	}
+	var subdirs []string
+	_ = filepath.Walk(baseDir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			log.Printf("prune walk skipped %s: %v", path, walkErr)
+			return nil
 		}
-		var subdirs []string
-		_ = filepath.Walk(baseDir, func(path string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil {
-				log.Printf("prune walk skipped %s: %v", path, walkErr)
-				return nil
-			}
-			if info == nil {
-				return nil
-			}
-			if info.IsDir() {
-				if path != baseDir {
-					subdirs = append(subdirs, path)
-				}
-				return nil
-			}
-			if filepath.Ext(path) != ".jsonl" {
-				return nil
-			}
-			relative, err := filepath.Rel(baseDir, path)
-			if err != nil {
-				return nil
-			}
-			datePath := strings.TrimSuffix(filepath.ToSlash(relative), ".jsonl")
-			date, err := time.ParseInLocation("2006/01/02", datePath, loc)
-			if err == nil && date.Before(cutoff) {
-				c.mu.Lock()
-				removeErr := os.Remove(path)
-				c.mu.Unlock()
-				if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-					log.Printf("remove expired file %s: %v", path, removeErr)
-				}
+		if info == nil {
+			return nil
+		}
+		if info.IsDir() {
+			if path != baseDir {
+				subdirs = append(subdirs, path)
 			}
 			return nil
-		})
-
-		// Remove now-empty YYYY/MM and YYYY directories deepest-first.
-		sort.Slice(subdirs, func(i, j int) bool {
-			return len(subdirs[i]) > len(subdirs[j])
-		})
-		for _, dir := range subdirs {
-			c.mu.Lock()
-			_ = os.Remove(dir)
-			c.mu.Unlock()
 		}
-	}
+		if filepath.Ext(path) != ".jsonl" {
+			return nil
+		}
+		relative, err := filepath.Rel(baseDir, path)
+		if err != nil {
+			return nil
+		}
+		datePath := strings.TrimSuffix(filepath.ToSlash(relative), ".jsonl")
+		date, err := time.ParseInLocation("2006/01/02", datePath, loc)
+		if err == nil && date.Before(cutoff) {
+			c.mu.Lock()
+			removeErr := os.Remove(path)
+			c.mu.Unlock()
+			if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				log.Printf("remove expired file %s: %v", path, removeErr)
+			}
+		}
+		return nil
+	})
 
-	pruneDir(c.cfg.DataDir)
-	pruneDir(c.cfg.ContextDir)
+	// Remove now-empty YYYY/MM and YYYY directories deepest-first.
+	sort.Slice(subdirs, func(i, j int) bool {
+		return len(subdirs[i]) > len(subdirs[j])
+	})
+	for _, dir := range subdirs {
+		c.mu.Lock()
+		_ = os.Remove(dir)
+		c.mu.Unlock()
+	}
 }
 
 func min(a, b int) int {

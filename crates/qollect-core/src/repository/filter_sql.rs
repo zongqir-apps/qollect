@@ -4,9 +4,7 @@ use sqlx::{QueryBuilder, Sqlite};
 pub struct FilterColumns {
     pub type_col: &'static str,
     pub code_language_col: &'static str,
-    pub pinned_col: &'static str,
     pub favorite_col: &'static str,
-    pub workbench_col: &'static str,
     pub tags_col: &'static str,
     pub metadata_col: &'static str,
     pub created_at_col: &'static str,
@@ -15,9 +13,7 @@ pub struct FilterColumns {
 pub const DIRECT_COLUMNS: FilterColumns = FilterColumns {
     type_col: "type",
     code_language_col: "code_language",
-    pinned_col: "is_pinned",
     favorite_col: "is_favorite",
-    workbench_col: "workbench_id",
     tags_col: "tags",
     metadata_col: "metadata",
     created_at_col: "created_at",
@@ -26,9 +22,7 @@ pub const DIRECT_COLUMNS: FilterColumns = FilterColumns {
 pub const ALIASED_CI_COLUMNS: FilterColumns = FilterColumns {
     type_col: "ci.type",
     code_language_col: "ci.code_language",
-    pinned_col: "ci.is_pinned",
     favorite_col: "ci.is_favorite",
-    workbench_col: "ci.workbench_id",
     tags_col: "ci.tags",
     metadata_col: "ci.metadata",
     created_at_col: "ci.created_at",
@@ -97,49 +91,11 @@ pub fn push_common_search_filters(
         qb.push(") != ''");
     }
 
-    if let Some(is_pinned) = filters.is_pinned {
-        qb.push(" AND ");
-        qb.push(cols.pinned_col);
-        qb.push(" = ");
-        qb.push_bind(if is_pinned { 1i64 } else { 0i64 });
-    }
-
     if let Some(is_favorite) = filters.is_favorite {
         qb.push(" AND ");
         qb.push(cols.favorite_col);
         qb.push(" = ");
         qb.push_bind(if is_favorite { 1i64 } else { 0i64 });
-    }
-
-    if let Some(workbench_id) = &filters.workbench_id {
-        let trimmed = workbench_id.trim();
-        if !trimmed.is_empty() {
-            if trimmed == "default" {
-                qb.push(" AND (");
-                qb.push(cols.workbench_col);
-                qb.push(" = 'default' OR ");
-                qb.push(cols.workbench_col);
-                qb.push(" IS NULL OR TRIM(");
-                qb.push(cols.workbench_col);
-                qb.push(") = '' OR ");
-                qb.push(cols.workbench_col);
-                qb.push(" IN (SELECT id FROM workbenches WHERE is_default = 1))");
-            } else {
-                qb.push(" AND (");
-                qb.push(cols.workbench_col);
-                qb.push(" = ");
-                qb.push_bind(trimmed.to_string());
-                qb.push(" OR (EXISTS (SELECT 1 FROM workbenches WHERE id = ");
-                qb.push_bind(trimmed.to_string());
-                qb.push(" AND is_default = 1) AND (");
-                qb.push(cols.workbench_col);
-                qb.push(" = 'default' OR ");
-                qb.push(cols.workbench_col);
-                qb.push(" IS NULL OR TRIM(");
-                qb.push(cols.workbench_col);
-                qb.push(") = '')))");
-            }
-        }
     }
 
     let tag_filters = normalized_non_empty(filters.tag_filter.as_ref());
@@ -267,9 +223,7 @@ mod tests {
                 start: 1000,
                 end: 2000,
             }),
-            is_pinned: Some(false),
             is_favorite: Some(true),
-            workbench_id: Some("wb'custom".to_string()),
             require_code_language: Some(true),
         };
 
@@ -277,13 +231,10 @@ mod tests {
         push_common_search_filters(&mut qb, &filters, &DIRECT_COLUMNS);
         let sql = qb.sql();
 
-        // None of the raw user strings may appear verbatim in the SQL string
         assert!(!sql.contains("O'Brien"));
-        assert!(!sql.contains("wb'custom"));
         assert!(!sql.contains("Chrome"));
         assert!(sql.contains("json_each(tags)"));
         assert!(sql.contains("is_favorite = ?"));
-        assert!(sql.contains("is_pinned = ?"));
         assert!(sql.contains("created_at >= ? AND created_at <= ?"));
     }
 
@@ -301,7 +252,6 @@ mod tests {
         push_common_search_filters(&mut qb, &filters, &DIRECT_COLUMNS);
         let sql = qb.sql();
 
-        // Cross-dimension groups must connect with `) AND (`, never `) OR (` between tag/source/type groups.
         assert_eq!(sql.matches(") AND (").count(), 2, "expected 2 cross-dimension AND joiners: {sql}");
         assert!(sql.contains(")) OR (json_valid(tags)"));
         assert!(sql.contains(")) AND ((json_valid(metadata)"));

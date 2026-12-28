@@ -10,14 +10,13 @@ fn monotonic_ms() -> u64 {
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Entity, Window, px, size};
-use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_host::{
     TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, apply_win32_rounded_corners,
     hide_win32_hwnd, is_win32_hwnd_visible_or_unbound, record_external_active_window,
     register_hud_hwnd_and_install_guard, set_win32_hwnd_always_on_top, show_win32_hwnd_near_cursor,
     spawn_foreground_auto_paste, trim_win32_working_set,
 };
-use qollect_presenter::{PresenterAction, WindowDensity};
+use qollect_presenter::{PresenterAction, QollectPresenter, WindowDensity, wait_either};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::hud_view::QollectHudView;
@@ -68,7 +67,7 @@ struct IdleTrimState {
 /// Production warm-window lifecycle controller (`SW_HIDE` / `SW_SHOW` + `SetWindowPos` near cursor
 /// + `on_window_should_close` tray residency + generation-guarded 15s idle RAM trim).
 pub struct NativeShellHost {
-    manager: Arc<ClipboardManager>,
+    presenter: Arc<QollectPresenter>,
     native_hwnd: AtomicUsize,
     always_on_top: AtomicBool,
     trim_state: Arc<IdleTrimState>,
@@ -86,13 +85,13 @@ pub fn apply_window_rounding_for_gpui_window(window: &Window, is_dark: bool) {
 }
 
 impl NativeShellHost {
-    pub fn new(manager: Arc<ClipboardManager>, initial_visible: bool) -> Arc<Self> {
+    pub fn new(presenter: Arc<QollectPresenter>, initial_visible: bool) -> Arc<Self> {
         let trim_state = Arc::new(IdleTrimState {
             visible: AtomicBool::new(initial_visible),
             sleep_generation: AtomicU64::new(0),
         });
         Arc::new(Self {
-            manager,
+            presenter,
             native_hwnd: AtomicUsize::new(0),
             always_on_top: AtomicBool::new(false),
             trim_state,
@@ -172,27 +171,14 @@ impl NativeShellHost {
             .fetch_add(1, Ordering::SeqCst)
             + 1;
         let trim_state = Arc::clone(&self.trim_state);
-        let manager = Arc::clone(&self.manager);
-        qollect_core::async_rt::spawn(async move {
-            tokio::time::sleep(IDLE_MEMORY_TRIM_DELAY).await;
-            if trim_state.sleep_generation.load(Ordering::SeqCst) != target_gen
-                || trim_state.visible.load(Ordering::SeqCst)
-            {
-                return;
-            }
-            manager.shrink_database_memory().await;
-            trim_win32_working_set();
-
-            // Stage 2 deep tray sleep trim: reclaim any heap allocated by background capture/sync.
-            tokio::time::sleep(DEEP_IDLE_MEMORY_TRIM_DELAY).await;
-            if trim_state.sleep_generation.load(Ordering::SeqCst) != target_gen
-                || trim_state.visible.load(Ordering::SeqCst)
-            {
-                return;
-            }
-            manager.shrink_database_memory().await;
-            trim_win32_working_set();
-        });
+        self.presenter.schedule_idle_memory_trim(
+            vec![IDLE_MEMORY_TRIM_DELAY, DEEP_IDLE_MEMORY_TRIM_DELAY],
+            Arc::new(move || {
+                trim_state.sleep_generation.load(Ordering::SeqCst) == target_gen
+                    && !trim_state.visible.load(Ordering::SeqCst)
+            }),
+            Arc::new(trim_win32_working_set),
+        );
     }
 }
 
@@ -350,7 +336,6 @@ pub fn attach_resident_daemon_coordinator(
     hud: Entity<QollectHudView>,
     shell_host: Arc<dyn HudShellHost>,
     native_host_opt: Option<Arc<NativeShellHost>>,
-    manager: Arc<ClipboardManager>,
     hotkey_label: Option<String>,
     tray_daemon: TrayDaemonHandle,
     settings_handles: Option<SettingsRuntimeHandles>,
@@ -464,11 +449,7 @@ pub fn attach_resident_daemon_coordinator(
                                 });
                             }
                             TrayDaemonEvent::TogglePauseRecording => {
-                                if manager.is_paused() {
-                                    manager.resume();
-                                } else {
-                                    manager.pause();
-                                }
+                                presenter_for_sync.toggle_pause();
                             }
                             TrayDaemonEvent::OpenSettings => {
                                 if let Some(ref handles) = settings_handles {
@@ -479,19 +460,7 @@ pub fn attach_resident_daemon_coordinator(
                                 shell_host.request_exit();
                                 qollect_host::stop_external_window_tracker();
                                 tray_daemon.shutdown();
-                                qollect_core::platform::stop_platform_clipboard_listener();
-                                let mgr_for_shutdown = Arc::clone(&manager);
-                                qollect_core::async_rt::block_on(async move {
-                                    mgr_for_shutdown.prepare_shutdown().await;
-                                });
-                                let db_path = manager.data_dir().join("qollect.db");
-                                if let Err(err) = qollect_core::core::db_obfuscate::obfuscate_db(&db_path) {
-                                    eprintln!("[qollect-gpui] DB obfuscate on exit warning: {err}");
-                                }
-                                qollect_core::crash_log::record_lifecycle_event(
-                                    "SHUTDOWN",
-                                    "qollect-gpui graceful exit",
-                                );
+                                presenter_for_sync.shutdown_sync();
                                 on_quit(window, cx);
                                 quit_triggered = true;
                                 return;
@@ -504,7 +473,7 @@ pub fn attach_resident_daemon_coordinator(
                         language: snap.language.clone(),
                         hotkey_label: tray_daemon.current_hotkey_label(),
                         is_hud_visible: shell_host.is_window_visible(),
-                        is_paused: manager.is_paused(),
+                        is_paused: presenter_for_sync.is_paused(),
                         is_mini_density: snap.density == WindowDensity::Mini,
                     };
                     if last_synced.as_ref() != Some(&next_menu) {
@@ -519,12 +488,11 @@ pub fn attach_resident_daemon_coordinator(
 
                 // Event-driven wake (0Hz CPU idle in tray): sleep until a tray/hotkey event
                 // or presenter snapshot change arrives.
-                tokio::select! {
-                    _ = event_notify.notified() => {}
-                    _ = presenter_watch.changed() => {
-                        let _ = presenter_watch.borrow_and_update();
-                    }
-                }
+                wait_either(event_notify.notified(), async {
+                    let _ = presenter_watch.changed().await;
+                    let _ = presenter_watch.borrow_and_update();
+                })
+                .await;
             }
         })
         .detach();

@@ -1,15 +1,9 @@
 use crate::ai::{AIConfig, AIService};
 use crate::collector;
-pub use crate::core::chunk_protocol::{
-    ChunkCompletePayload, ChunkProgressPayload, ChunkTimeoutPayload,
-};
-use crate::core::chunk_protocol::{parse_qollect_chunk_frame, ChunkSession};
-use crate::core::circuit_breaker::CircuitBreaker;
 use crate::core::code_language;
 use crate::core::content_policy;
 use crate::core::item_metadata;
-use crate::core::link_preview;
-use crate::core::models::{ClipboardContent, ClipboardItem, WindowMetadata, Workbench};
+use crate::core::models::{ClipboardContent, ClipboardItem, WindowMetadata};
 use crate::ocr::OcrService;
 use crate::platform::clipboard_trait::{ClipboardCallback, ClipboardError, PlatformClipboard};
 use crate::repository::clipboard_repo::ClipboardRepository;
@@ -24,16 +18,7 @@ use tokio::sync::Semaphore;
 
 const CLIPBOARD_ROLLBACK_SUPPRESSION_WINDOW_MS: u128 = 900;
 const MAX_PENDING_AI_TASKS: usize = 16;
-const MAX_BACKUP_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 const IMAGE_PATH_KEYS: [&str; 4] = ["original", "thumbnail", "raw", "thumb"];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackupImportReport {
-    pub imported: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub filename: String,
-}
 
 struct PendingAiTaskGuard(Arc<AtomicUsize>);
 impl Drop for PendingAiTaskGuard {
@@ -63,19 +48,16 @@ pub struct ClipboardManager {
     ocr_config: Arc<Mutex<Option<OcrService>>>,
     ai_semaphore: Arc<Semaphore>, // AI request serialization control
     ai_pending_tasks: Arc<AtomicUsize>, // Bound queued background AI tasks
-    link_preview_semaphore: Arc<Semaphore>, // Bound concurrent background link-preview fetches
     ocr_semaphore: Arc<Semaphore>, // Bound concurrent background auto-OCR tasks
     clipboard_event_lock: Arc<tokio::sync::Mutex<()>>, // Serialize handle_clipboard_change FIFO
     collector_sync_lock: Arc<tokio::sync::Mutex<()>>, // Single-flight collector batch sync
     transition_state: Arc<Mutex<ClipboardTransitionState>>,
     app_handle: SharedEventSink,
     pub paused: Arc<AtomicBool>,
-    auto_translate_suppressed: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     last_cleanup_at: Arc<AtomicI64>,
     ui_search_generation: Arc<AtomicU64>,
     collection_search_generation: Arc<AtomicU64>,
-    chunk_buffer: Arc<Mutex<std::collections::HashMap<String, ChunkSession>>>,
 }
 
 impl ClipboardManager {
@@ -108,29 +90,21 @@ impl ClipboardManager {
             ocr_config,
             ai_semaphore: Arc::new(Semaphore::new(1)), // Allow only one AI request at a time.
             ai_pending_tasks: Arc::new(AtomicUsize::new(0)),
-            link_preview_semaphore: Arc::new(Semaphore::new(2)),
             ocr_semaphore: Arc::new(Semaphore::new(2)),
             clipboard_event_lock: Arc::new(tokio::sync::Mutex::new(())),
             collector_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             transition_state: Arc::new(Mutex::new(ClipboardTransitionState::default())),
             app_handle,
             paused: Arc::new(AtomicBool::new(false)),
-            auto_translate_suppressed: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             last_cleanup_at: Arc::new(AtomicI64::new(0)),
             ui_search_generation: Arc::new(AtomicU64::new(0)),
             collection_search_generation: Arc::new(AtomicU64::new(0)),
-            chunk_buffer: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
     pub fn pause(&self) {
         self.paused.store(true, Ordering::Relaxed);
-    }
-
-    pub fn set_auto_translate_suppressed(&self, suppressed: bool) {
-        self.auto_translate_suppressed
-            .store(suppressed, Ordering::Relaxed);
     }
 
     pub fn resume(&self) {
@@ -171,78 +145,6 @@ impl ClipboardManager {
         self.repository.shrink_memory().await;
     }
 
-    pub async fn get_database_health_stats(
-        &self,
-        run_quick_check: bool,
-    ) -> Result<crate::repository::clipboard_repo::DatabaseHealthStats, sqlx::Error> {
-        let repo = &self.repository;
-        repo.get_health_stats(run_quick_check).await
-    }
-
-    /// Store a settled focused-input snapshot without modifying the system clipboard.
-    pub async fn record_input_snapshot(
-        &self,
-        content: String,
-        metadata: WindowMetadata,
-    ) -> Result<String, sqlx::Error> {
-        if self.is_capture_suppressed() {
-            return Ok(String::new());
-        }
-        let general_config = self.load_general_config().await.unwrap_or_default();
-        if general_config.filter_noise_digits_enabled
-            && crate::core::content_policy::is_disposable_micro_noise(&content)
-        {
-            return Ok(String::new());
-        }
-
-        let item = ClipboardItem::new_text(content, metadata);
-        let item_id = if general_config.collapse_duplicate_items_enabled {
-            self.insert_item_dedup_touch(&item).await?
-        } else {
-            // Even when global duplicate folding is disabled, avoid spamming identical
-            // back-to-back input snapshots from repeated focus/placeholder cycles.
-            if let Ok(recent) = self.repository.get_recent(1).await {
-                if let Some(latest) = recent.first() {
-                    if latest.content_hash == item.content_hash {
-                        let _ = self.repository.touch(&latest.id).await;
-                        self.app_handle.emit(CoreEvent::ClipboardChanged);
-                        return Ok(latest.id.clone());
-                    }
-                }
-            }
-            let id = item.id.clone();
-            self.insert_item(&item).await?;
-            id
-        };
-        self.app_handle.emit(CoreEvent::ClipboardChanged);
-        Ok(item_id)
-    }
-
-    /// Replace an accumulating IME snapshot without creating another history item.
-    pub async fn update_input_snapshot(
-        &self,
-        item_id: &str,
-        content: String,
-        metadata: WindowMetadata,
-    ) -> Result<(), sqlx::Error> {
-        if self.is_capture_suppressed() || item_id.trim().is_empty() {
-            return Ok(());
-        }
-        let content_hash = ClipboardItem::calculate_text_hash(&content);
-        let metadata = serde_json::to_string(&metadata).unwrap_or_default();
-        let repo = &self.repository;
-        repo.update_input_snapshot(
-            item_id,
-            &content,
-            &content_hash,
-            &metadata,
-            chrono::Utc::now().timestamp(),
-        )
-        .await?;
-        self.app_handle.emit(CoreEvent::ClipboardChanged);
-        Ok(())
-    }
-
     pub async fn start_monitoring(&self) -> Result<(), ClipboardError> {
         // Spawn one-time startup cleanup
         {
@@ -264,7 +166,8 @@ impl ClipboardManager {
             let shutting_down = self.shutting_down.clone();
             let collector_sync_lock = self.collector_sync_lock.clone();
             tokio::spawn(async move {
-                let collector_breaker = CircuitBreaker::new("collector_sync", 3, 300, 3600);
+                let mut consecutive_failures: u32 = 0;
+                let mut backoff_until: Option<tokio::time::Instant> = None;
                 let interval_duration = std::time::Duration::from_secs(300);
                 let mut interval = tokio::time::interval_at(
                     tokio::time::Instant::now() + interval_duration,
@@ -275,7 +178,6 @@ impl ClipboardManager {
                     if shutting_down.load(Ordering::SeqCst) {
                         break;
                     }
-                    // Never transmit clipboard history while paused.
                     if paused.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -284,32 +186,41 @@ impl ClipboardManager {
                         _ => false,
                     };
                     if !cfg_ready {
-                        collector_breaker.reset();
+                        consecutive_failures = 0;
+                        backoff_until = None;
+                        continue;
+                    }
+                    if backoff_until.is_some_and(|until| tokio::time::Instant::now() < until) {
                         continue;
                     }
                     let Ok(_sync_guard) = collector_sync_lock.try_lock() else {
                         continue;
                     };
-                    if !collector_breaker.allow_attempt() {
-                        continue;
-                    }
                     match Self::sync_recent_collector_items_locked(repo.clone(), config_repo.clone()).await
                     {
                         Ok(result) => {
                             if result.failed > 0 && result.uploaded == 0 {
-                                let reason = result
-                                    .failure_reasons
-                                    .first()
-                                    .map(|r| r.message.as_str())
-                                    .unwrap_or("all collector uploads failed");
-                                collector_breaker.record_failure(reason);
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                let exp = (consecutive_failures.saturating_sub(1)).min(4);
+                                let delay_secs = (300u64 << exp).min(3600);
+                                backoff_until = Some(
+                                    tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(delay_secs),
+                                );
                             } else if result.uploaded > 0 || result.failed == 0 {
-                                collector_breaker.record_success();
+                                consecutive_failures = 0;
+                                backoff_until = None;
                             }
                         }
                         Err(error) => {
                             eprintln!("[Collector] background sync skipped: {}", error);
-                            collector_breaker.record_failure(&error);
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            let exp = (consecutive_failures.saturating_sub(1)).min(4);
+                            let delay_secs = (300u64 << exp).min(3600);
+                            backoff_until = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(delay_secs),
+                            );
                         }
                     }
                 }
@@ -323,16 +234,13 @@ impl ClipboardManager {
         let ocr_config = self.ocr_config.clone();
         let ai_semaphore = self.ai_semaphore.clone();
         let ai_pending_tasks = self.ai_pending_tasks.clone();
-        let link_preview_semaphore = self.link_preview_semaphore.clone();
         let ocr_semaphore = self.ocr_semaphore.clone();
         let clipboard_event_lock = self.clipboard_event_lock.clone();
         let transition_state = self.transition_state.clone();
         let app_handle = self.app_handle.clone();
         let paused = self.paused.clone();
-        let auto_translate_suppressed = self.auto_translate_suppressed.clone();
         let shutting_down = self.shutting_down.clone();
         let last_cleanup_at = self.last_cleanup_at.clone();
-        let chunk_buffer = self.chunk_buffer.clone();
         let platform = self.platform.clone();
 
         let callback: ClipboardCallback = Box::new(move |content, metadata| {
@@ -343,16 +251,13 @@ impl ClipboardManager {
             let ocr_config = ocr_config.clone();
             let ai_semaphore = ai_semaphore.clone();
             let ai_pending_tasks = ai_pending_tasks.clone();
-            let link_preview_semaphore = link_preview_semaphore.clone();
             let ocr_semaphore = ocr_semaphore.clone();
             let clipboard_event_lock = clipboard_event_lock.clone();
             let transition_state = transition_state.clone();
             let app_handle = app_handle.clone();
             let paused = paused.clone();
-            let auto_translate_suppressed = auto_translate_suppressed.clone();
             let shutting_down = shutting_down.clone();
             let last_cleanup_at = last_cleanup_at.clone();
-            let chunk_buffer = chunk_buffer.clone();
             let platform = platform.clone();
 
             Box::pin(async move {
@@ -380,12 +285,9 @@ impl ClipboardManager {
                     ocr_config,
                     ai_semaphore,
                     ai_pending_tasks,
-                    link_preview_semaphore,
                     ocr_semaphore,
                     transition_state,
                     app_handle,
-                    auto_translate_suppressed,
-                    chunk_buffer,
                     platform,
                 )
                 .await
@@ -578,12 +480,9 @@ impl ClipboardManager {
         ocr_config: Arc<Mutex<Option<OcrService>>>,
         ai_semaphore: Arc<Semaphore>,
         ai_pending_tasks: Arc<AtomicUsize>,
-        link_preview_semaphore: Arc<Semaphore>,
         ocr_semaphore: Arc<Semaphore>,
         transition_state: Arc<Mutex<ClipboardTransitionState>>,
         app_handle: SharedEventSink,
-        auto_translate_suppressed: Arc<AtomicBool>,
-        chunk_buffer: Arc<Mutex<std::collections::HashMap<String, ChunkSession>>>,
         _platform: Arc<dyn PlatformClipboard>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         println!("Handling clipboard change...");
@@ -613,188 +512,8 @@ impl ClipboardManager {
             return Ok(());
         }
 
-        let effective_content = match &content {
-            ClipboardContent::Text { plain: text, raw_formats: _ } => {
-                if let Some((session_id, index, total, payload)) = parse_qollect_chunk_frame(text) {
-                    println!(
-                        "[ChunkProtocol] Received chunk {}/{} for session '{}' ({} chars)",
-                        index, total, session_id, payload.len()
-                    );
-                    let chunk_action = {
-                        let mut buffer = chunk_buffer.lock();
-                        buffer.retain(|_, s| {
-                            s.last_updated.elapsed() < std::time::Duration::from_secs(60)
-                        });
-
-                        let is_new_session = !buffer.contains_key(&session_id);
-                        if is_new_session
-                            && buffer.len()
-                                >= crate::core::chunk_protocol::MAX_ACTIVE_CHUNK_SESSIONS
-                        {
-                            eprintln!(
-                                "[ChunkProtocol] Rejecting session '{}': max concurrent sessions ({}) reached",
-                                session_id,
-                                crate::core::chunk_protocol::MAX_ACTIVE_CHUNK_SESSIONS
-                            );
-                            None
-                        } else {
-                            let session =
-                                buffer
-                                    .entry(session_id.clone())
-                                    .or_insert_with(|| ChunkSession {
-                                        total,
-                                        chunks: std::collections::HashMap::new(),
-                                        total_bytes: 0,
-                                        last_updated: std::time::Instant::now(),
-                                    });
-
-                            if session.total != total {
-                                eprintln!(
-                                    "[ChunkProtocol] Rejecting chunk {}/{} for session '{}': mismatched total (expected {})",
-                                    index, total, session_id, session.total
-                                );
-                                None
-                            } else {
-                                let prev_len =
-                                    session.chunks.get(&index).map(|s| s.len()).unwrap_or(0);
-                                let next_total_bytes = session
-                                    .total_bytes
-                                    .saturating_sub(prev_len)
-                                    .saturating_add(payload.len());
-                                if next_total_bytes
-                                    > crate::core::chunk_protocol::MAX_CHUNK_SESSION_BYTES
-                                {
-                                    eprintln!(
-                                        "[ChunkProtocol] Rejecting session '{}': exceeded max buffer size ({} bytes)",
-                                        session_id,
-                                        crate::core::chunk_protocol::MAX_CHUNK_SESSION_BYTES
-                                    );
-                                    buffer.remove(&session_id);
-                                    None
-                                } else {
-                                    session.total_bytes = next_total_bytes;
-                                    session.chunks.insert(index, payload);
-                                    session.last_updated = std::time::Instant::now();
-                                    let received_count = session.chunks.len();
-
-                                    let completed = if received_count == total {
-                                        let mut assembled =
-                                            String::with_capacity(session.total_bytes);
-                                        let mut all_present = true;
-                                        for i in 1..=total {
-                                            if let Some(part) = session.chunks.get(&i) {
-                                                assembled.push_str(part);
-                                            } else {
-                                                all_present = false;
-                                                break;
-                                            }
-                                        }
-                                        buffer.remove(&session_id);
-                                        if all_present {
-                                            Some(assembled)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    Some((is_new_session, completed))
-                                }
-                            }
-                        }
-                    }; // Mutex guard dropped BEFORE spawning watchdog or emitting Tauri events!
-
-                    let Some((is_new_session, assembled_opt)) = chunk_action else {
-                        return Ok(());
-                    };
-
-                    if is_new_session && assembled_opt.is_none() {
-                        // Watchdog: alert user if session stays idle for CHUNK_IDLE_TIMEOUT_SECS
-                        let buffer_clone = chunk_buffer.clone();
-                        let session_id_clone = session_id.clone();
-                        let app_handle_clone = app_handle.clone();
-                        tokio::spawn(async move {
-                            let timeout = std::time::Duration::from_secs(
-                                crate::core::chunk_protocol::CHUNK_IDLE_TIMEOUT_SECS,
-                            );
-                            loop {
-                                let remaining = {
-                                    let mut buf = buffer_clone.lock();
-                                    match buf.get(&session_id_clone) {
-                                        None => break,
-                                        Some(session) => {
-                                            let elapsed = session.last_updated.elapsed();
-                                            if elapsed >= timeout {
-                                                let stale = buf.remove(&session_id_clone);
-                                                drop(buf);
-                                                if let Some(stale) = stale {
-                                                    let received = stale.chunks.len();
-                                                    if received < stale.total {
-                                                        println!(
-                                                            "[ChunkProtocol] Session '{}' timed out (received {}/{} chunks)",
-                                                            session_id_clone, received, stale.total
-                                                        );
-                                                        app_handle_clone.emit(
-                                                            CoreEvent::ChunkTimeout(
-                                                                ChunkTimeoutPayload {
-                                                                    session_id: session_id_clone,
-                                                                    received,
-                                                                    total: stale.total,
-                                                                },
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                                break;
-                                            }
-                                            timeout.saturating_sub(elapsed)
-                                        }
-                                    }
-                                };
-                                tokio::time::sleep(remaining).await;
-                            }
-                        });
-                    }
-
-                    app_handle.emit(CoreEvent::ChunkProgress(ChunkProgressPayload {
-                        session_id: session_id.clone(),
-                        index,
-                        total,
-                    }));
-
-                    if let Some(assembled) = assembled_opt {
-                        let char_count = assembled.chars().count();
-                        println!(
-                            "[ChunkProtocol] Successfully reassembled session '{}' into {} chars",
-                            session_id, char_count
-                        );
-                        app_handle.emit(CoreEvent::ChunkComplete(ChunkCompletePayload {
-                            total,
-                            char_count,
-                        }));
-                        // Intentionally do NOT set system clipboard here to prevent
-                        // remote desktop bidirectional clipboard sync from bouncing back to the host!
-                        // Drop final-chunk HTML/RTF raw formats so rich-text editors never paste
-                        // only the last chunk's framed wrapper markup.
-                        ClipboardContent::Text {
-                            plain: assembled,
-                            raw_formats: None,
-                        }
-                    } else {
-                        // Still waiting for remaining chunks, do not record intermediate fragment
-                        return Ok(());
-                    }
-                } else {
-                    content.clone()
-                }
-            }
-            _ => content.clone(),
-        };
-
-        let content = effective_content;
-
         let mut item = match &content {
-            ClipboardContent::Text { plain: text, .. } => {
+            ClipboardContent::Text(text) => {
                 // Handle whitespace-only text carefully.
                 if text.trim().is_empty() {
                     // Count newline characters.
@@ -927,25 +646,18 @@ impl ClipboardManager {
                     id: uuid::Uuid::new_v4().to_string(),
                     type_: "image".to_string(),
                     content: Some(format!("[Image: {}]", filename)),
-                    original_content: None,
                     content_hash: image_hash, // Use stable RGBA content hash for deduplication.
                     image_paths: Some(image_paths_json),
                     ocr_text: None,
                     code_language: None,
-                    embedding: None,
                     tags: None,
                     user_note: None,
                     metadata: serde_json::to_string(&metadata).ok(),
-                    is_pinned: false,
                     is_favorite: false,
                     is_deleted: false,
-                    pinned_at: None,
-                    pin_order: None,
                     favorite_order: None,
-                    workbench_id: None,
                     created_at: now,
                     updated_at: now,
-                    has_raw_formats: false,
                     content_truncated: false,
                     ocr_truncated: false,
                     content_updated: false,
@@ -1043,7 +755,7 @@ impl ClipboardManager {
             println!("Duplicate detected, moving to top: {}", existing.id);
 
             let mut content_cleaned = false;
-            if let ClipboardContent::Text { plain, .. } = &content {
+            if let ClipboardContent::Text(plain) = &content {
                 if let Some(old_content) = &existing.content {
                     if Self::is_cleaner_text_variant(old_content, plain) {
                         if let Err(e) = repo_lock
@@ -1066,42 +778,9 @@ impl ClipboardManager {
                 repo_lock.touch(&existing.id).await?;
             }
             item_id = existing.id;
-
-            // Keep raw formats aligned with the latest clipboard payload for this hash.
-            if let ClipboardContent::Text { raw_formats, .. } = &content {
-                match raw_formats {
-                    Some(formats) if !formats.is_empty() => {
-                        if let Err(e) = repo_lock.delete_raw_formats(&item_id).await {
-                            eprintln!("Failed to clear stale raw formats: {}", e);
-                        } else if let Err(e) = repo_lock.insert_raw_formats(&item_id, formats).await
-                        {
-                            eprintln!("Failed to refresh raw formats: {}", e);
-                        } else {
-                            println!(
-                                "Refreshed {} raw format(s) for duplicate item {}",
-                                formats.len(),
-                                item_id
-                            );
-                        }
-                    }
-                    _ => {
-                        if let Err(e) = repo_lock.delete_raw_formats(&item_id).await {
-                            eprintln!(
-                                "Failed to clear raw formats for plain-text duplicate: {}",
-                                e
-                            );
-                        } else {
-                            println!(
-                                "Cleared raw formats for plain-text duplicate item {}",
-                                item_id
-                            );
-                        }
-                    }
-                }
-            }
         } else {
             // Check if this new text supersedes an immediately preceding truncated fragment from remote desktop sync
-            if let ClipboardContent::Text { plain, .. } = &content {
+            if let ClipboardContent::Text(plain) = &content {
                 if plain.len() >= 1000 {
                     if let Err(e) = repo_lock.cleanup_truncated_prefix(plain, 120).await {
                         eprintln!("[ChunkProtocol] Failed to clean up truncated prefix: {}", e);
@@ -1117,27 +796,11 @@ impl ClipboardManager {
                 return Err(err.into());
             }
             inserted_new_item = true;
-
-            // Save raw clipboard formats (HTML, RTF) if present
-            if let ClipboardContent::Text {
-                raw_formats: Some(formats),
-                ..
-            } = &content
-            {
-                if !formats.is_empty() {
-                    if let Err(e) = repo_lock.insert_raw_formats(&item.id, formats).await {
-                        eprintln!("Failed to save raw formats: {}", e);
-                    } else {
-                        println!("Saved {} raw format(s) for item {}", formats.len(), item.id);
-                    }
-                }
-            }
         }
 
         let item_type = item.type_.clone();
         let item_content = item.content.clone();
         let item_image_paths = item.image_paths.clone();
-        let item_metadata = item.metadata.clone();
         app_handle.emit(CoreEvent::ClipboardChanged);
         println!("[Clipboard] item saved");
 
@@ -1148,27 +811,11 @@ impl ClipboardManager {
         let ocr_config_clone = ocr_config.clone();
         let ai_semaphore_clone = ai_semaphore.clone();
         let ai_pending_clone = ai_pending_tasks.clone();
-        let link_preview_semaphore_clone = link_preview_semaphore.clone();
         let ocr_semaphore_clone = ocr_semaphore.clone();
         let app_handle_clone = app_handle.clone();
-        let auto_translate_suppressed_clone = auto_translate_suppressed.clone();
 
         if inserted_new_item {
             tokio::spawn(async move {
-                if item_type == "link" {
-                    if let Some(url) = item_content.as_deref() {
-                        Self::try_enrich_link_preview(
-                            repo_clone.clone(),
-                            app_handle_clone.clone(),
-                            link_preview_semaphore_clone.clone(),
-                            item_id.clone(),
-                            item_metadata.as_deref(),
-                            url,
-                        )
-                        .await;
-                    }
-                }
-
                 if item_type == "image" {
                     if let Some(image_paths_str) = item_image_paths {
                         let ocr_service_opt = match crate::ocr::ensure_ocr_service_ready(
@@ -1371,56 +1018,12 @@ impl ClipboardManager {
                             .unwrap_or_else(|| "zh-CN".to_string());
 
                         let service = AIService::new(ai_config.clone());
-                        let should_translate = item_type == "text"
-                            && ai_config.auto_translate_enabled
-                            && !auto_translate_suppressed_clone.load(Ordering::Relaxed)
-                            && crate::core::translation_guard::should_auto_translate(
-                                content,
-                                &ai_config.auto_translate_source_lang,
-                                &ai_config.auto_translate_target_lang,
-                            );
-
-                        let mut translated_text: Option<String> = None;
-                        if should_translate {
-                            match service
-                                .translate_text(
-                                    content,
-                                    &ai_config.auto_translate_source_lang,
-                                    &ai_config.auto_translate_target_lang,
-                                )
-                                .await
-                            {
-                                Ok(res) if !res.trim().is_empty() => {
-                                    println!("[AI] auto-translation succeeded, len={}", res.len());
-                                    translated_text = Some(res);
-                                }
-                                Ok(_) => {}
-                                Err(e) => eprintln!("[AI] auto-translation failed: {}", e),
-                            }
-                        }
-
                         let should_enrich = Self::should_trigger_ai_enrichment(content);
                         if !should_enrich {
                             println!(
                                 "[AI] Skipped AI retrieval enrichment: content below information threshold or sensitive (len={})",
                                 content.len()
                             );
-                            if let Some(trans) = translated_text.as_deref() {
-                                let repo_lock = &repo_clone;
-                                if let Ok(Some(mut item)) = repo_lock.find_by_id(&item_id).await {
-                                    if let Some(next_metadata) = Self::merge_translation_metadata(
-                                        item.metadata.as_deref(),
-                                        &ai_config.auto_translate_source_lang,
-                                        &ai_config.auto_translate_target_lang,
-                                        trans,
-                                        &ai_config.get_current_model(),
-                                    ) {
-                                        item.metadata = Some(next_metadata);
-                                        let _ = repo_lock.update(&item).await;
-                                        app_handle_clone.emit(CoreEvent::ClipboardChanged);
-                                    }
-                                }
-                            }
                         } else {
                             match service.generate_tags(content, &language).await {
                                 Ok((tags, code_language, title, queries)) => {
@@ -1428,9 +1031,8 @@ impl ClipboardManager {
                                     let has_code = code_language.is_some();
                                     let has_title = title.is_some();
                                     let has_queries = !queries.is_empty();
-                                    let has_trans = translated_text.is_some();
 
-                                    if has_tags || has_code || has_title || has_queries || has_trans {
+                                    if has_tags || has_code || has_title || has_queries {
                                         let repo_lock = &repo_clone;
                                         if let Ok(Some(mut item)) = repo_lock.find_by_id(&item_id).await {
                                             if has_tags {
@@ -1469,45 +1071,17 @@ impl ClipboardManager {
                                                 }
                                             }
 
-                                            if let Some(trans) = translated_text.as_deref() {
-                                                if let Some(next_metadata) = Self::merge_translation_metadata(
-                                                    item.metadata.as_deref(),
-                                                    &ai_config.auto_translate_source_lang,
-                                                    &ai_config.auto_translate_target_lang,
-                                                    trans,
-                                                    &ai_config.get_current_model(),
-                                                ) {
-                                                    item.metadata = Some(next_metadata);
-                                                }
-                                            }
-
                                             let _ = repo_lock.update(&item).await;
                                             app_handle_clone.emit(CoreEvent::ClipboardChanged);
                                             println!(
-                                                "[AI] tags: {:?}, code_language: {:?}, title: {:?}, queries: {:?}, translated: {}",
-                                                tags, code_language, title, queries, translated_text.is_some()
+                                                "[AI] tags: {:?}, code_language: {:?}, title: {:?}, queries: {:?}",
+                                                tags, code_language, title, queries
                                             );
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     eprintln!("[AI] tag/retrieval generation failed: {}", e);
-                                    if let Some(trans) = translated_text.as_deref() {
-                                        let repo_lock = &repo_clone;
-                                        if let Ok(Some(mut item)) = repo_lock.find_by_id(&item_id).await {
-                                            if let Some(next_metadata) = Self::merge_translation_metadata(
-                                                item.metadata.as_deref(),
-                                                &ai_config.auto_translate_source_lang,
-                                                &ai_config.auto_translate_target_lang,
-                                                trans,
-                                                &ai_config.get_current_model(),
-                                            ) {
-                                                item.metadata = Some(next_metadata);
-                                                let _ = repo_lock.update(&item).await;
-                                                app_handle_clone.emit(CoreEvent::ClipboardChanged);
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -1525,79 +1099,6 @@ impl ClipboardManager {
         Ok(())
     }
 
-    async fn try_enrich_link_preview(
-        repo: Arc<ClipboardRepository>,
-        app_handle: SharedEventSink,
-        link_preview_semaphore: Arc<Semaphore>,
-        item_id: String,
-        metadata_json: Option<&str>,
-        url: &str,
-    ) {
-        if let Some(existing_title) =
-            metadata_json.and_then(Self::extract_link_preview_title_from_metadata)
-        {
-            if !existing_title.is_empty() {
-                return;
-            }
-        }
-
-        let Ok(_permit) = link_preview_semaphore.acquire().await else {
-            return;
-        };
-
-        let title = match Self::fetch_link_title(url).await {
-            Some(value) => value,
-            None => return,
-        };
-
-        // Re-read the latest item metadata under the repository lock so concurrent writes
-        // (AI titles, translations, user edits, share cache) are never overwritten.
-        let repo_lock = &repo;
-        let Ok(Some(latest_item)) = repo_lock.find_by_id(&item_id).await else {
-            return;
-        };
-        if let Some(existing_title) = latest_item
-            .metadata
-            .as_deref()
-            .and_then(Self::extract_link_preview_title_from_metadata)
-        {
-            if !existing_title.is_empty() {
-                return;
-            }
-        }
-
-        let new_metadata =
-            match Self::merge_link_preview_metadata(latest_item.metadata.as_deref(), &title, url) {
-                Some(value) => value,
-                None => return,
-            };
-
-        if let Err(error) = repo_lock
-            .update_metadata_only(&item_id, &new_metadata)
-            .await
-        {
-            eprintln!(
-                "[LinkPreview] failed to persist title for {}: {}",
-                item_id, error
-            );
-            return;
-        }
-
-        app_handle.emit(CoreEvent::ClipboardChanged);
-    }
-
-    fn extract_link_preview_title_from_metadata(metadata_json: &str) -> Option<String> {
-        link_preview::extract_link_preview_title_from_metadata(metadata_json)
-    }
-
-    fn merge_link_preview_metadata(
-        metadata_json: Option<&str>,
-        title: &str,
-        url: &str,
-    ) -> Option<String> {
-        link_preview::merge_link_preview_metadata(metadata_json, title, url)
-    }
-
     fn merge_ai_naming_metadata(metadata_json: Option<&str>, title: &str) -> Option<String> {
         item_metadata::merge_ai_naming_metadata(metadata_json, title)
     }
@@ -1608,26 +1109,6 @@ impl ClipboardManager {
         queries: &[String],
     ) -> Option<String> {
         item_metadata::merge_ai_retrieval_metadata(metadata_json, summary, queries)
-    }
-
-    pub fn merge_translation_metadata(
-        metadata_json: Option<&str>,
-        source_lang: &str,
-        target_lang: &str,
-        translated_text: &str,
-        model: &str,
-    ) -> Option<String> {
-        item_metadata::merge_translation_metadata(
-            metadata_json,
-            source_lang,
-            target_lang,
-            translated_text,
-            model,
-        )
-    }
-
-    async fn fetch_link_title(url: &str) -> Option<String> {
-        link_preview::fetch_link_title(url).await
     }
 
     fn analyze_clipboard_transition(
@@ -1748,11 +1229,6 @@ impl ClipboardManager {
         repo.get_recent_paged(limit, offset).await
     }
 
-    pub async fn get_workbenches(&self) -> Result<Vec<Workbench>, String> {
-        let repo = &self.repository;
-        repo.list_workbenches().await.map_err(|e| e.to_string())
-    }
-
     pub async fn get_collection_favorite_items(&self) -> Result<Vec<ClipboardItem>, sqlx::Error> {
         let repo = &self.repository;
         repo.get_collection_favorite_items().await
@@ -1771,22 +1247,17 @@ impl ClipboardManager {
         query: Option<&str>,
         limit: i32,
         only_favorite: bool,
-        only_pinned: bool,
     ) -> Result<Vec<String>, sqlx::Error> {
         let repo = &self.repository;
-        repo.get_user_tags(query, limit, only_favorite, only_pinned)
-            .await
+        repo.get_user_tags(query, limit, only_favorite).await
     }
 
     pub async fn get_tag_facets(
         &self,
         limit: i32,
         only_favorite: bool,
-        only_pinned: bool,
     ) -> Result<Vec<crate::core::models::TagFacet>, sqlx::Error> {
-        self.repository
-            .get_tag_facets(limit, only_favorite, only_pinned)
-            .await
+        self.repository.get_tag_facets(limit, only_favorite).await
     }
 
     pub async fn copy_to_clipboard_ext(
@@ -1867,29 +1338,7 @@ impl ClipboardManager {
                 return Err(ClipboardError::UnsupportedType);
             }
         } else if let Some(text) = &item.content {
-            // Check if user edited the text (stale raw formats should not be restored).
-            // Note: get_recent_light returns original_content as empty string,
-            // so we must treat empty/None original_content as "unknown" (not edited).
-            let edited = match (&item.content, &item.original_content) {
-                (Some(c), Some(o)) if !o.is_empty() => c != o,
-                _ => false,
-            };
-
-            let raw_formats = if edited {
-                None
-            } else {
-                // Try to load raw formats from DB
-                let repo = &self.repository;
-                match repo.get_raw_formats(&item.id).await {
-                    Ok(formats) if !formats.is_empty() => Some(formats),
-                    _ => None,
-                }
-            };
-
-            ClipboardContent::Text {
-                plain: text.clone(),
-                raw_formats,
-            }
+            ClipboardContent::Text(text.clone())
         } else {
             return Err(ClipboardError::UnsupportedType);
         };
@@ -1911,16 +1360,14 @@ impl ClipboardManager {
     }
 
     pub async fn copy_plain_text(&self, text: &str) -> Result<(), ClipboardError> {
-        let content = ClipboardContent::Text {
-            plain: text.to_string(),
-            raw_formats: None,
-        };
-        self.platform.set_content(content).await
+        self.platform
+            .set_content(ClipboardContent::Text(text.to_string()))
+            .await
     }
 
     pub async fn update_item(&self, item: &ClipboardItem) -> Result<(), sqlx::Error> {
         let repo = &self.repository;
-        // Defense-in-depth: never let a truncated light DTO overwrite full DB content/original_content.
+        // Defense-in-depth: never let a truncated light DTO overwrite full DB content.
         if item.content_updated && item.content_truncated {
             let mut safe_item = item.clone();
             safe_item.content_updated = false;
@@ -1948,7 +1395,6 @@ impl ClipboardManager {
                 .flatten()
                 .map(|item| (item.type_, item.image_paths));
             repo.delete(id).await?;
-            let _ = repo.delete_raw_formats(id).await;
             info
         };
         // Delete image files off the async worker AFTER DB deletion succeeds.
@@ -1968,7 +1414,6 @@ impl ClipboardManager {
         Self::populate_local_code_language(&mut prepared_item);
         let repo = &self.repository;
         repo.insert(&prepared_item).await?;
-        self.schedule_link_preview_enrichment(&prepared_item);
         Ok(())
     }
 
@@ -2001,36 +1446,7 @@ impl ClipboardManager {
         }
 
         repo.insert(&prepared_item).await?;
-        self.schedule_link_preview_enrichment(&prepared_item);
         Ok(prepared_item.id.clone())
-    }
-
-    fn schedule_link_preview_enrichment(&self, item: &ClipboardItem) {
-        if item.type_ != "link" {
-            return;
-        }
-
-        let Some(url) = item.content.clone() else {
-            return;
-        };
-
-        let repo = self.repository.clone();
-        let app_handle = self.app_handle.clone();
-        let link_preview_semaphore = self.link_preview_semaphore.clone();
-        let item_id = item.id.clone();
-        let metadata = item.metadata.clone();
-
-        tokio::spawn(async move {
-            Self::try_enrich_link_preview(
-                repo,
-                app_handle,
-                link_preview_semaphore,
-                item_id,
-                metadata.as_deref(),
-                &url,
-            )
-            .await;
-        });
     }
 
     pub async fn find_by_hash(
@@ -2061,23 +1477,6 @@ impl ClipboardManager {
         metadata: &str,
     ) -> Result<(), sqlx::Error> {
         self.repository.update_metadata_only(id, metadata).await
-    }
-
-    pub async fn load_email_relay_config(
-        &self,
-    ) -> Result<crate::email::EmailRelayConfig, sqlx::Error> {
-        Ok(self
-            .config_repo
-            .load_email_relay_config()
-            .await?
-            .unwrap_or_default())
-    }
-
-    pub async fn save_email_relay_config(
-        &self,
-        config: &crate::email::EmailRelayConfig,
-    ) -> Result<(), sqlx::Error> {
-        self.config_repo.save_email_relay_config(config).await
     }
 
     pub async fn load_general_config(
@@ -2137,21 +1536,6 @@ impl ClipboardManager {
         config: &crate::config::CollectorConfig,
     ) -> Result<(), sqlx::Error> {
         self.config_repo.save_collector_config(config).await
-    }
-
-    pub async fn load_share_config(&self) -> Result<crate::share::ShareConfig, sqlx::Error> {
-        Ok(self
-            .config_repo
-            .load_share_config()
-            .await?
-            .unwrap_or_default())
-    }
-
-    pub async fn save_share_config(
-        &self,
-        config: &crate::share::ShareConfig,
-    ) -> Result<(), sqlx::Error> {
-        self.config_repo.save_share_config(config).await
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -2277,11 +1661,11 @@ impl ClipboardManager {
         Ok(dst)
     }
 
-    /// Validate OCR configuration & provider readiness (without requiring a sample image).
+    /// Validate local OCR engine readiness (without requiring a sample image).
     pub fn test_ocr_config(config: &crate::ocr::OcrConfig) -> Result<String, String> {
         let _svc = crate::ocr::OcrService::new(config.clone())
             .map_err(|e| format!("OCR 配置校验失败: {e}"))?;
-        Ok(format!("OCR 引擎就绪 ({})", config.current_provider.name()))
+        Ok(format!("本地 OCR 引擎就绪 ({})", config.language))
     }
 
     /// Manually trigger AI semantic tag + title generation for an item and persist to SQLite.
@@ -2482,131 +1866,10 @@ impl ClipboardManager {
         .await
     }
 
-    /// Get recent items.
-    pub async fn get_recent_items(&self, limit: usize) -> Result<Vec<ClipboardItem>, sqlx::Error> {
-        let repo = &self.repository;
-        repo.get_recent(limit as i32).await
-    }
-
     /// Get one item by ID.
     pub async fn get_item_by_id(&self, id: &str) -> Result<Option<ClipboardItem>, sqlx::Error> {
         let repo = &self.repository;
         repo.find_by_id(id).await
-    }
-
-    /// Add a text item (used by MCP; always attributed to MCP and notifies the UI).
-    pub async fn add_text_item(
-        &self,
-        content: &str,
-        notes: Option<&str>,
-    ) -> Result<ClipboardItem, Box<dyn std::error::Error>> {
-        let hash = ClipboardItem::calculate_text_hash(content);
-
-        let metadata = crate::core::models::WindowMetadata {
-            source_app: "MCP".to_string(),
-            window_title: String::new(),
-            source_url: None,
-            is_self: false,
-        };
-
-        let mut item = ClipboardItem::new_text(content.to_string(), metadata);
-        item.content_hash = hash;
-        Self::populate_local_code_language(&mut item);
-
-        if let Some(note) = notes {
-            item.user_note = Some(note.to_string());
-        }
-
-        let repo = &self.repository;
-        repo.insert(&item).await?;
-        self.app_handle.emit(CoreEvent::ClipboardChanged);
-
-        Ok(item)
-    }
-
-    /// Get aggregate statistics in a single table scan.
-    pub async fn get_statistics(&self) -> Result<serde_json::Value, sqlx::Error> {
-        let (total, text_count, link_count, image_count, file_count, pinned_count, favorite_count): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = sqlx::query_as(
-            r#"
-            SELECT
-                COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN type = 'text' THEN 1 ELSE 0 END), 0) AS text_count,
-                COALESCE(SUM(CASE WHEN type = 'link' THEN 1 ELSE 0 END), 0) AS link_count,
-                COALESCE(SUM(CASE WHEN type = 'image' THEN 1 ELSE 0 END), 0) AS image_count,
-                COALESCE(SUM(CASE WHEN type = 'file' THEN 1 ELSE 0 END), 0) AS file_count,
-                COALESCE(SUM(CASE WHEN is_pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned_count,
-                COALESCE(SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END), 0) AS favorite_count
-            FROM clipboard_items
-            WHERE is_deleted = 0
-            "#,
-        )
-        .fetch_one(self.repository.pool())
-        .await?;
-
-        Ok(serde_json::json!({
-            "total": total,
-            "by_type": {
-                "text": text_count,
-                "link": link_count,
-                "image": image_count,
-                "file": file_count
-            },
-            "pinned": pinned_count,
-            "favorite": favorite_count
-        }))
-    }
-
-    /// Get all non-deleted items (for export).
-    pub async fn get_all_items(&self) -> Result<Vec<ClipboardItem>, sqlx::Error> {
-        let repo = &self.repository;
-        let items = sqlx::query_as::<_, ClipboardItem>(
-            "SELECT * FROM clipboard_items WHERE is_deleted = 0 ORDER BY created_at ASC",
-        )
-        .fetch_all(repo.pool())
-        .await?;
-        Ok(items)
-    }
-
-    /// Insert by content hash if not exists (used by import).
-    /// If a ghost image row (`image_paths IS NULL`) already holds the hash, backfill its images.
-    pub async fn insert_item_if_not_exists(
-        &self,
-        item: &ClipboardItem,
-    ) -> Result<bool, sqlx::Error> {
-        let mut prepared_item = item.clone();
-        Self::populate_local_code_language(&mut prepared_item);
-        let repo = &self.repository;
-        if let Some(existing) = repo.find_by_hash(&prepared_item.content_hash).await? {
-            if existing.type_ == "image" && existing.image_paths.is_none() {
-                if let Some(ref incoming_paths) = prepared_item.image_paths {
-                    if repo
-                        .backfill_image_paths_if_missing(&existing.id, incoming_paths)
-                        .await?
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-            return Ok(false);
-        }
-        repo.insert(&prepared_item).await?;
-        Ok(true)
-    }
-
-    pub async fn import_workbench(&self, wb: &Workbench) -> Result<String, sqlx::Error> {
-        self.repository.upsert_imported_workbench(wb).await
-    }
-
-    pub async fn ensure_default_workbench_id(&self) -> Result<String, sqlx::Error> {
-        self.repository.ensure_default_workbench().await
     }
 
     fn populate_local_code_language(item: &mut ClipboardItem) {
@@ -2747,25 +2010,18 @@ impl ClipboardManager {
             id: uuid::Uuid::new_v4().to_string(),
             type_: "image".to_string(),
             content: Some(format!("[Image: {}]", filename)),
-            original_content: None,
             content_hash,
             image_paths: Some(image_paths_json),
             ocr_text: None,
             code_language: None,
-            embedding: None,
             tags: None,
             user_note: None,
             metadata: serde_json::to_string(metadata).ok(),
-            is_pinned: false,
             is_favorite: false,
             is_deleted: false,
-            pinned_at: None,
-            pin_order: None,
             favorite_order: None,
-            workbench_id: None,
             created_at: now,
             updated_at: now,
-            has_raw_formats: false,
             content_truncated: false,
             ocr_truncated: false,
             content_updated: false,
@@ -2844,383 +2100,7 @@ impl ClipboardManager {
         &self.image_dir
     }
 
-    /// Get raw clipboard formats for an item (for export).
-    pub async fn get_raw_formats(
-        &self,
-        item_id: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>, sqlx::Error> {
-        let repo = &self.repository;
-        repo.get_raw_formats(item_id).await
-    }
-
-    pub async fn get_all_raw_formats_map(
-        &self,
-    ) -> Result<std::collections::HashMap<String, Vec<(String, Vec<u8>)>>, sqlx::Error> {
-        self.repository.get_all_raw_formats_map().await
-    }
-
-    /// Insert raw clipboard formats for an item (for import).
-    pub async fn insert_raw_formats(
-        &self,
-        item_id: &str,
-        formats: &[(String, Vec<u8>)],
-    ) -> Result<(), sqlx::Error> {
-        let repo = &self.repository;
-        repo.insert_raw_formats(item_id, formats).await
-    }
-
-    fn is_safe_backup_image_filename(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && trimmed != "."
-            && trimmed != ".."
-            && !trimmed.contains('/')
-            && !trimmed.contains('\\')
-            && !trimmed.contains("..")
-            && !trimmed.contains(':')
-            && !trimmed.chars().any(|c| c.is_control())
-    }
-
-    fn relativize_image_path_for_export(
-        raw: &str,
-        image_dir: &Path,
-        canonical_image_dir: Option<&Path>,
-    ) -> String {
-        let trimmed = raw.trim();
-        if Self::is_safe_backup_image_filename(trimmed) {
-            return trimmed.to_string();
-        }
-        let path = Path::new(trimmed);
-        if let Some(canon_base) = canonical_image_dir {
-            let candidate = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                image_dir.join(path)
-            };
-            if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
-                if let Ok(rel) = canon_file.strip_prefix(canon_base) {
-                    if let Some(rel_str) = rel.to_str() {
-                        if Self::is_safe_backup_image_filename(rel_str) {
-                            return rel_str.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(rel) = path.strip_prefix(image_dir) {
-            if let Some(rel_str) = rel.to_str() {
-                if Self::is_safe_backup_image_filename(rel_str) {
-                    return rel_str.to_string();
-                }
-            }
-        }
-        trimmed.to_string()
-    }
-
-    fn sanitize_item_for_backup_export(
-        item: &mut ClipboardItem,
-        image_dir: &Path,
-        canonical_image_dir: Option<&Path>,
-    ) {
-        item.metadata = crate::core::models::scrub_sensitive_metadata(item.metadata.as_deref());
-        if let Some(paths_str) = item.image_paths.as_deref() {
-            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(paths_str) {
-                if let Some(obj) = parsed.as_object_mut() {
-                    let mut changed = false;
-                    for key in IMAGE_PATH_KEYS {
-                        if let Some(slot) = obj.get_mut(key) {
-                            let next_opt = slot.as_str().and_then(|val| {
-                                let next = Self::relativize_image_path_for_export(
-                                    val,
-                                    image_dir,
-                                    canonical_image_dir,
-                                );
-                                (next != val).then_some(next)
-                            });
-                            if let Some(next) = next_opt {
-                                *slot = serde_json::Value::String(next);
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        item.image_paths = serde_json::to_string(&parsed).ok();
-                    }
-                }
-            } else {
-                let next = Self::relativize_image_path_for_export(
-                    paths_str,
-                    image_dir,
-                    canonical_image_dir,
-                );
-                if next != paths_str {
-                    item.image_paths = Some(next);
-                }
-            }
-        }
-    }
-
-    fn sanitize_imported_backup_item(
-        raw: &ClipboardItem,
-        image_dir: &Path,
-    ) -> Option<ClipboardItem> {
-        let mut item = raw.clone();
-        let now = chrono::Utc::now().timestamp();
-        item.id = uuid::Uuid::new_v4().to_string();
-        item.is_deleted = false;
-        item.pin_order = None;
-        item.favorite_order = None;
-        item.has_raw_formats = false;
-        item.content_truncated = false;
-        item.ocr_truncated = false;
-        item.content_updated = false;
-        item.metadata = crate::core::models::scrub_sensitive_metadata(item.metadata.as_deref());
-        if item.created_at <= 0 {
-            item.created_at = now;
-        }
-        if item.updated_at <= 0 {
-            item.updated_at = item.created_at;
-        }
-
-        if item.type_ == "image" {
-            let paths_str = item.image_paths.as_deref()?.trim();
-            if paths_str.is_empty() {
-                return None;
-            }
-            let mut verified_file: Option<PathBuf> = None;
-            let sanitized_paths = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(paths_str)
-            {
-                let obj = parsed.as_object()?;
-                let mut clean_map = serde_json::Map::new();
-                for key in IMAGE_PATH_KEYS {
-                    if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-                        let fname = val.trim();
-                        if !Self::is_safe_backup_image_filename(fname) {
-                            continue;
-                        }
-                        let candidate = image_dir.join(fname);
-                        if crate::core::safe_open::is_path_within_dir(&candidate, image_dir)
-                            && candidate.is_file()
-                        {
-                            if verified_file.is_none() {
-                                verified_file = Some(candidate);
-                            }
-                            clean_map.insert(
-                                key.to_string(),
-                                serde_json::Value::String(fname.to_string()),
-                            );
-                        }
-                    }
-                }
-                if clean_map.is_empty() {
-                    return None;
-                }
-                serde_json::to_string(&serde_json::Value::Object(clean_map)).ok()?
-            } else {
-                if !Self::is_safe_backup_image_filename(paths_str) {
-                    return None;
-                }
-                let candidate = image_dir.join(paths_str);
-                if !crate::core::safe_open::is_path_within_dir(&candidate, image_dir)
-                    || !candidate.is_file()
-                {
-                    return None;
-                }
-                verified_file = Some(candidate);
-                paths_str.to_string()
-            };
-
-            let disk_file = verified_file?;
-            item.image_paths = Some(sanitized_paths);
-
-            let hash_valid = item.content_hash.len() == 64
-                && item.content_hash.bytes().all(|b| b.is_ascii_hexdigit());
-            if !hash_valid {
-                let bytes = std::fs::read(&disk_file).ok()?;
-                item.content_hash = ClipboardItem::calculate_image_hash(&bytes);
-            }
-        } else {
-            item.image_paths = None;
-            if item.type_ == "file" {
-                let content = item.content.as_deref()?;
-                if content.trim().is_empty() {
-                    return None;
-                }
-                item.content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-            } else if let Some(content) = item.content.as_deref() {
-                item.content_hash = ClipboardItem::calculate_text_hash(content);
-            } else if item.content_hash.trim().is_empty() {
-                return None;
-            }
-        }
-
-        Self::populate_local_code_language(&mut item);
-        Some(item)
-    }
-
-    /// Export all active items to `<data_dir>/backups/qollect-backup-YYYYMMDD-HHMMSS.json`.
-    /// Scrubs sensitive metadata (`share_cache`), relativizes managed `image_paths`, and writes atomically.
-    pub async fn export_backup_to_default_dir(&self) -> Result<(usize, PathBuf), String> {
-        let mut items = self.get_all_items().await.map_err(|e| e.to_string())?;
-        let count = items.len();
-        let backup_dir = self.app_dir.join("backups");
-        let image_dir = self.image_dir.clone();
-        let path = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
-            let canonical_image_dir = std::fs::canonicalize(&image_dir).ok();
-            for item in &mut items {
-                Self::sanitize_item_for_backup_export(
-                    item,
-                    &image_dir,
-                    canonical_image_dir.as_deref(),
-                );
-            }
-
-            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let path = backup_dir.join(format!("qollect-backup-{ts}.json"));
-            let tmp_path = backup_dir.join(format!(
-                ".qollect-backup-{ts}-{}.tmp",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ));
-            let json =
-                serde_json::to_string_pretty(&items).map_err(|e| format!("序列化失败: {e}"))?;
-            std::fs::write(&tmp_path, json).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                format!("写入临时备份失败: {e}")
-            })?;
-            if let Err(err) = std::fs::rename(&tmp_path, &path) {
-                #[cfg(target_os = "windows")]
-                {
-                    if path.exists() {
-                        let _ = std::fs::remove_file(&path);
-                        if std::fs::rename(&tmp_path, &path).is_ok() {
-                            return Ok::<_, String>(path);
-                        }
-                    }
-                }
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("原子落盘备份失败: {err}"));
-            }
-            Ok::<_, String>(path)
-        })
-        .await
-        .map_err(|e| format!("导出任务失败: {e}"))??;
-        Ok((count, path))
-    }
-
-    /// Deduplicate-import items from the latest `.json` file inside `<data_dir>/backups/`,
-    /// returning detailed `(imported, skipped, failed, filename)` counts without swallowing DB errors.
-    pub async fn import_latest_backup_report(&self) -> Result<BackupImportReport, String> {
-        let backup_dir = self.app_dir.join("backups");
-        let image_dir = self.image_dir.clone();
-        let (filename, sanitized_items, pre_skipped) = tokio::task::spawn_blocking(move || {
-            use std::io::Read as _;
-
-            let mut files: Vec<(Option<std::time::SystemTime>, String, PathBuf)> =
-                std::fs::read_dir(&backup_dir)
-                    .map_err(|_| {
-                        "未找到 backups 目录，请先导出备份或把备份 JSON 放进数据目录/backups"
-                            .to_string()
-                    })?
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let p = e.path();
-                        if !p.is_file() {
-                            return None;
-                        }
-                        let is_json = p
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-                        if !is_json {
-                            return None;
-                        }
-                        let modified = e.metadata().ok().and_then(|m| m.modified().ok());
-                        let name = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        Some((modified, name, p))
-                    })
-                    .collect();
-            files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let (_, fname, latest) = files
-                .pop()
-                .ok_or_else(|| "backups 目录中暂无 .json 备份文件".to_string())?;
-
-            let meta =
-                std::fs::metadata(&latest).map_err(|e| format!("读取备份文件信息失败: {e}"))?;
-            if meta.len() > MAX_BACKUP_IMPORT_BYTES {
-                return Err("备份文件超过 64MB 安全上限，已拒绝导入".to_string());
-            }
-            let file =
-                std::fs::File::open(&latest).map_err(|e| format!("打开备份文件失败: {e}"))?;
-            let mut raw_bytes = Vec::new();
-            file.take(MAX_BACKUP_IMPORT_BYTES + 1)
-                .read_to_end(&mut raw_bytes)
-                .map_err(|e| format!("读取备份失败: {e}"))?;
-            if raw_bytes.len() as u64 > MAX_BACKUP_IMPORT_BYTES {
-                return Err("备份文件超过 64MB 安全上限，已拒绝导入".to_string());
-            }
-
-            let raw_items: Vec<ClipboardItem> = serde_json::from_slice(&raw_bytes)
-                .map_err(|e| format!("备份 JSON 格式无效: {e}"))?;
-
-            let mut sanitized = Vec::with_capacity(raw_items.len());
-            let mut pre_skipped = 0usize;
-            let mut batch_hashes = std::collections::HashSet::new();
-            for raw in &raw_items {
-                match Self::sanitize_imported_backup_item(raw, &image_dir) {
-                    Some(clean) if batch_hashes.insert(clean.content_hash.clone()) => {
-                        sanitized.push(clean);
-                    }
-                    _ => {
-                        pre_skipped += 1;
-                    }
-                }
-            }
-
-            Ok::<_, String>((fname, sanitized, pre_skipped))
-        })
-        .await
-        .map_err(|e| format!("导入任务失败: {e}"))??;
-
-        let mut imported = 0usize;
-        let mut skipped = pre_skipped;
-        let mut failed = 0usize;
-        for item in &sanitized_items {
-            match self.insert_item_if_not_exists(item).await {
-                Ok(true) => imported += 1,
-                Ok(false) => skipped += 1,
-                Err(err) => {
-                    failed += 1;
-                    eprintln!("[BackupImport] failed to insert item {}: {}", item.id, err);
-                }
-            }
-        }
-
-        Ok(BackupImportReport {
-            imported,
-            skipped,
-            failed,
-            filename,
-        })
-    }
-
-    /// Deduplicate-import items from the latest `.json` file inside `<data_dir>/backups/`.
-    pub async fn import_latest_backup_from_default_dir(&self) -> Result<(usize, String), String> {
-        let report = self.import_latest_backup_report().await?;
-        if report.failed > 0 && report.imported == 0 {
-            return Err(format!(
-                "从 {} 导入失败（{} 条写入出错，{} 条跳过）",
-                report.filename, report.failed, report.skipped
-            ));
-        }
-        Ok((report.imported, report.filename))
-    }
-
-    /// Clear all clipboard data (all history/FTS/tags/raw formats/collector/sync tables,
+    /// Clear all clipboard data (history/FTS/tags/collector/sync tables,
     /// SQLite freelist/WAL pages via VACUUM, saved images, and pre-migration `.bak` snapshots).
     pub async fn clear_all_data(&self) -> Result<(), String> {
         let repo = &self.repository;
@@ -3250,10 +2130,9 @@ impl ClipboardManager {
             .await
             .map_err(|e| format!("Failed to clear user tags: {}", e))?;
 
-        sqlx::query("DELETE FROM clipboard_raw_formats")
+        let _ = sqlx::query("DELETE FROM clipboard_raw_formats")
             .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("Failed to delete raw formats: {}", e))?;
+            .await;
 
         sqlx::query("DELETE FROM collector_uploads")
             .execute(&mut *tx)
@@ -3274,8 +2153,7 @@ impl ClipboardManager {
             .await
             .map_err(|e| format!("Failed to commit clear transaction: {}", e))?;
 
-        // Purge transient in-memory chunk reassembly buffers and transition state.
-        self.chunk_buffer.lock().clear();
+        // Purge transient in-memory transition state.
         *self.transition_state.lock() = ClipboardTransitionState::default();
 
         // Run VACUUM first so rebuilt pages are written, then checkpoint/truncate the WAL
@@ -3597,118 +2475,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backup_export_scrubs_secrets_relativizes_images_and_import_blocks_ghosts_and_traversal() {
-        let root = std::env::temp_dir().join(format!("qollect_backup_sec_{}", uuid::Uuid::new_v4()));
+    async fn save_image_copy_to_downloads_rejects_out_of_bounds_paths() {
+        let root = std::env::temp_dir().join(format!("qollect_img_sec_{}", uuid::Uuid::new_v4()));
         let manager = build_test_manager(&root).await;
 
-        let real_img = manager.image_dir().join("valid_img.png");
-        std::fs::write(&real_img, b"fake-png-bytes").unwrap();
         let outside_img = root.join("outside_secret.png");
         std::fs::write(&outside_img, b"secret").unwrap();
 
-        // Out-of-bounds image copy must be rejected
         assert!(manager
             .save_image_copy_to_downloads(&outside_img.to_string_lossy())
             .is_err());
         assert!(manager
             .save_image_copy_to_downloads("../outside_secret.png")
             .is_err());
-
-        let meta = WindowMetadata {
-            source_app: "VSCode".to_string(),
-            window_title: "main.rs".to_string(),
-            source_url: None,
-            is_self: false,
-        };
-        let mut text_item = ClipboardItem::new_text("hello backup world".to_string(), meta.clone());
-        text_item.metadata = Some(
-            serde_json::json!({
-                "source_app": "VSCode",
-                "share_cache": { "url": "https://relay.example.com/s/1#secret-key" }
-            })
-            .to_string(),
-        );
-        manager.insert_item(&text_item).await.unwrap();
-
-        let mut img_item = ClipboardItem::new_image(
-            real_img.to_string_lossy().to_string(),
-            real_img.to_string_lossy().to_string(),
-            meta.clone(),
-        );
-        img_item.image_paths = Some(
-            serde_json::json!({
-                "original": real_img.to_string_lossy().to_string(),
-                "thumbnail": real_img.to_string_lossy().to_string(),
-            })
-            .to_string(),
-        );
-        manager.insert_item(&img_item).await.unwrap();
-
-        let (exported_count, backup_path) = manager.export_backup_to_default_dir().await.unwrap();
-        assert_eq!(exported_count, 2);
-        assert!(backup_path.is_file());
-
-        let exported_raw = std::fs::read_to_string(&backup_path).unwrap();
-        assert!(
-            !exported_raw.contains("share_cache"),
-            "export must scrub share_cache secret"
-        );
-        let exported_items: Vec<ClipboardItem> = serde_json::from_str(&exported_raw).unwrap();
-        let exported_img = exported_items.iter().find(|i| i.type_ == "image").unwrap();
-        let exported_paths: serde_json::Value =
-            serde_json::from_str(exported_img.image_paths.as_deref().unwrap()).unwrap();
-        assert_eq!(exported_paths["original"], "valid_img.png");
-        assert_eq!(exported_paths["thumbnail"], "valid_img.png");
-
-        // Build a crafted import backup with:
-        // 1) Edited text reusing an existing DB item `id` (different content -> new UUID must allow import)
-        // 2) Ghost image whose file does not exist in image_dir (must be skipped)
-        // 3) Traversal image pointing outside image_dir (must be skipped)
-        // 4) Deleted + ordered text item (flags must be sanitized on import)
-        let mut edited_same_id = text_item.clone();
-        edited_same_id.content = Some("edited backup text with same old id".to_string());
-        edited_same_id.is_deleted = true;
-        edited_same_id.pin_order = Some(9);
-        edited_same_id.favorite_order = Some(5);
-
-        let mut ghost_image = img_item.clone();
-        ghost_image.id = uuid::Uuid::new_v4().to_string();
-        ghost_image.content_hash = "a".repeat(64);
-        ghost_image.image_paths = Some(serde_json::json!({ "original": "missing_ghost.png" }).to_string());
-
-        let mut traversal_image = img_item.clone();
-        traversal_image.id = uuid::Uuid::new_v4().to_string();
-        traversal_image.content_hash = "b".repeat(64);
-        traversal_image.image_paths =
-            Some(serde_json::json!({ "original": "../outside_secret.png" }).to_string());
-
-        // Write a newer backup file so mtime selection picks it cleanly across NTFS/APFS/ext4
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let crafted_path = root.join("backups").join("aaa-newer-crafted.json");
-        std::fs::write(
-            &crafted_path,
-            serde_json::to_string(&vec![edited_same_id, ghost_image, traversal_image]).unwrap(),
-        )
-        .unwrap();
-
-        let report = manager.import_latest_backup_report().await.unwrap();
-        assert_eq!(report.filename, "aaa-newer-crafted.json");
-        assert_eq!(report.imported, 1);
-        assert_eq!(report.skipped, 2);
-        assert_eq!(report.failed, 0);
-
-        let edited_hash = ClipboardItem::calculate_text_hash("edited backup text with same old id");
-        let imported_item = manager
-            .find_by_hash(&edited_hash)
-            .await
-            .unwrap()
-            .expect("edited item imported with fresh UUID");
-        assert_ne!(imported_item.id, text_item.id);
-        assert!(!imported_item.is_deleted);
-        assert_eq!(imported_item.pin_order, None);
-        assert_eq!(imported_item.favorite_order, None);
-        assert!(manager.find_by_hash(&"a".repeat(64)).await.unwrap().is_none());
-        assert!(manager.find_by_hash(&"b".repeat(64)).await.unwrap().is_none());
 
         manager.prepare_shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

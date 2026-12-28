@@ -72,13 +72,7 @@ fn read_from_clipboard(
     if let Ok(text) = cb.get_text() {
         if !text.is_empty() {
             let hash = hash_text(&text);
-            return Ok(Some((
-                ClipboardContent::Text {
-                    plain: text,
-                    raw_formats: None,
-                },
-                hash,
-            )));
+            return Ok(Some((ClipboardContent::Text(text), hash)));
         }
     }
 
@@ -323,7 +317,7 @@ impl PlatformClipboard for LinuxClipboard {
         let worker_tx = self.worker_tx.clone();
         let last_written_hash = self.last_written_hash.clone();
         tokio::task::spawn_blocking(move || match content {
-            ClipboardContent::Text { plain, .. } => {
+            ClipboardContent::Text(plain) => {
                 let hash = hash_text(&plain);
                 *last_written_hash.lock() = Some(hash.clone());
                 let res = dispatch_op(&worker_tx, |reply| ClipboardOp::SetText {

@@ -1,16 +1,11 @@
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-use crate::core::chunk_protocol::{ChunkCompletePayload, ChunkProgressPayload, ChunkTimeoutPayload};
-
 /// Framework-agnostic core domain events emitted to whichever UI shell (GPUI, Tauri, or headless test)
 /// is currently attached.
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
     ClipboardChanged,
-    ChunkProgress(ChunkProgressPayload),
-    ChunkComplete(ChunkCompletePayload),
-    ChunkTimeout(ChunkTimeoutPayload),
 }
 
 pub trait CoreEventSink: Send + Sync + 'static {

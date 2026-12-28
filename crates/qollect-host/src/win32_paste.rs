@@ -188,9 +188,9 @@ pub fn stop_external_window_tracker() {
 pub fn spawn_foreground_auto_paste() {
     #[cfg(target_os = "windows")]
     {
-        qollect_core::async_rt::spawn(async move {
-            imp_win32::restore_focus_and_inject_paste().await;
-        });
+        let _ = std::thread::Builder::new()
+            .name("qollect-auto-paste".to_string())
+            .spawn(imp_win32::restore_focus_and_inject_paste_sync);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -456,7 +456,7 @@ mod imp_win32 {
         }
     }
 
-    pub async fn restore_focus_and_inject_paste() {
+    pub fn restore_focus_and_inject_paste_sync() {
         let candidates = EXTERNAL_WINDOW_MRU.lock().clone();
         let target = candidates.into_iter().find(|entry| {
             let hwnd = HWND(entry.hwnd as *mut _);
@@ -468,44 +468,37 @@ mod imp_win32 {
 
         let root_hwnd_raw = entry.hwnd;
         let focus_hwnd_raw = entry.focus_hwnd;
-        let Ok((settle_ms, shortcut)) = tokio::task::spawn_blocking(move || {
-            let root_hwnd = HWND(root_hwnd_raw as *mut _);
-            let exe_name = query_hwnd_exe_basename(root_hwnd);
-            let strategy = compute_paste_strategy(exe_name.as_deref());
+        let root_hwnd = HWND(root_hwnd_raw as *mut _);
+        let exe_name = query_hwnd_exe_basename(root_hwnd);
+        let (settle_ms, shortcut) = compute_paste_strategy(exe_name.as_deref());
 
-            unsafe {
-                // Initialize this blocking worker thread's Win32 message queue before calling
-                // AttachThreadInput (which requires both threads to own message queues).
-                let mut msg = MSG::default();
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        unsafe {
+            // Initialize this worker thread's Win32 message queue before calling
+            // AttachThreadInput (which requires both threads to own message queues).
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
 
-                if IsIconic(root_hwnd).as_bool() {
-                    let _ = ShowWindow(root_hwnd, SW_RESTORE);
-                }
-                let cur_tid = GetCurrentThreadId();
-                let dst_tid = GetWindowThreadProcessId(root_hwnd, None);
-                let attached = dst_tid != 0
-                    && dst_tid != cur_tid
-                    && AttachThreadInput(cur_tid, dst_tid, true).as_bool();
-                let _ = SetForegroundWindow(root_hwnd);
-                if focus_hwnd_raw != 0 {
-                    let child = HWND(focus_hwnd_raw as *mut _);
-                    if IsWindow(Some(child)).as_bool() && IsChild(root_hwnd, child).as_bool() {
-                        let _ = SetFocus(Some(child));
-                    }
-                }
-                if attached {
-                    let _ = AttachThreadInput(cur_tid, dst_tid, false);
+            if IsIconic(root_hwnd).as_bool() {
+                let _ = ShowWindow(root_hwnd, SW_RESTORE);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let dst_tid = GetWindowThreadProcessId(root_hwnd, None);
+            let attached = dst_tid != 0
+                && dst_tid != cur_tid
+                && AttachThreadInput(cur_tid, dst_tid, true).as_bool();
+            let _ = SetForegroundWindow(root_hwnd);
+            if focus_hwnd_raw != 0 {
+                let child = HWND(focus_hwnd_raw as *mut _);
+                if IsWindow(Some(child)).as_bool() && IsChild(root_hwnd, child).as_bool() {
+                    let _ = SetFocus(Some(child));
                 }
             }
-            strategy
-        })
-        .await
-        else {
-            return;
-        };
+            if attached {
+                let _ = AttachThreadInput(cur_tid, dst_tid, false);
+            }
+        }
 
-        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        std::thread::sleep(Duration::from_millis(settle_ms));
 
         // Wait for physical modifier keys (e.g. Shift/Alt/Ctrl/Win from trigger chords)
         // to be released so SendInput(Ctrl+V) is not corrupted into system shortcuts.
@@ -518,7 +511,7 @@ mod imp_win32 {
             if !any_mod {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            std::thread::sleep(Duration::from_millis(15));
         }
 
         // If Alt or Win is still physically held after 450ms, abort SendInput so injecting

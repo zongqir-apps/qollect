@@ -1,10 +1,8 @@
 use crate::ai::AIConfig;
 use crate::config::secure_store::{seal_json, unseal_json};
-use crate::config::GeneralConfig;
 use crate::config::CollectorConfig;
+use crate::config::GeneralConfig;
 use crate::ocr::OcrConfig;
-use crate::share::ShareConfig;
-use crate::email::EmailRelayConfig;
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -63,8 +61,6 @@ impl ConfigRepository {
         }
     }
 
-    /// Serialize read-modify-write mutations on `general_config` so concurrent settings saves
-    /// and lock password updates/rehashes never clobber each other.
     pub async fn lock_general_config(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.general_config_lock.lock().await
     }
@@ -108,7 +104,7 @@ impl ConfigRepository {
         Ok(())
     }
 
-    /// 加载 AI 配置
+    /// 加载 AI 配置（遇到已退役的 `qollect-sealed-v1` 伪加密信封时优雅降级返回 `Ok(None)`）
     pub async fn load_ai_config(&self) -> Result<Option<AIConfig>, sqlx::Error> {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT value FROM app_config WHERE key = 'ai_config'")
@@ -116,9 +112,16 @@ impl ConfigRepository {
                 .await?;
 
         if let Some((value,)) = row {
-            let (decoded_value, was_plaintext) = decode_config_value_with_status(&value, true)?;
-            // Try current schema first so randomized HashMap key order never triggers
-            // spurious re-encryption writes on every pure read.
+            let (decoded_value, was_plaintext) = match decode_config_value_with_status(&value, true) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!(
+                        "[ConfigRepo] Unable to unseal legacy ai_config ({}), falling back to default",
+                        err
+                    );
+                    return Ok(None);
+                }
+            };
             if let Ok(config) = serde_json::from_str::<AIConfig>(&decoded_value) {
                 if was_plaintext {
                     let _ = self.save_ai_config(&config).await;
@@ -127,7 +130,6 @@ impl ConfigRepository {
             }
             match AIConfig::from_legacy(&decoded_value) {
                 Ok(config) => {
-                    println!("迁移 AI 配置到新格式");
                     let _ = self.save_ai_config(&config).await;
                     Ok(Some(config))
                 }
@@ -141,9 +143,9 @@ impl ConfigRepository {
         }
     }
 
-    /// 保存 OCR 配置
+    /// 保存 OCR 配置（离线原生 OCR 不含密钥，以明文 JSON 存储）
     pub async fn save_ocr_config(&self, config: &OcrConfig) -> Result<(), sqlx::Error> {
-        let value = encode_config_value(config, true)?;
+        let value = encode_config_value(config, false)?;
         let now = chrono::Utc::now().timestamp();
 
         sqlx::query(
@@ -163,7 +165,7 @@ impl ConfigRepository {
         Ok(())
     }
 
-    /// 加载 OCR 配置
+    /// 加载 OCR 配置（兼容历史加密信封，若无法解封则回退默认原生 OCR）
     pub async fn load_ocr_config(&self) -> Result<Option<OcrConfig>, sqlx::Error> {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT value FROM app_config WHERE key = 'ocr_config'")
@@ -171,19 +173,19 @@ impl ConfigRepository {
                 .await?;
 
         if let Some((value,)) = row {
-            let (decoded_value, was_plaintext) = decode_config_value_with_status(&value, true)?;
-            if let Ok(config) = serde_json::from_str::<OcrConfig>(&decoded_value) {
-                if was_plaintext {
-                    let _ = self.save_ocr_config(&config).await;
+            let decoded_value = match unseal_json(&value) {
+                Ok(Some(plain)) => plain,
+                Ok(None) => value,
+                Err(err) => {
+                    eprintln!(
+                        "[ConfigRepo] Unable to unseal legacy ocr_config ({}), falling back to default native OCR",
+                        err
+                    );
+                    return Ok(None);
                 }
-                return Ok(Some(config));
-            }
-            match OcrConfig::from_legacy(&decoded_value) {
-                Ok(config) => {
-                    println!("迁移 OCR 配置到新格式");
-                    let _ = self.save_ocr_config(&config).await;
-                    Ok(Some(config))
-                }
+            };
+            match serde_json::from_str::<OcrConfig>(&decoded_value) {
+                Ok(config) => Ok(Some(config)),
                 Err(e) => {
                     eprintln!("解析 OCR 配置失败: {}", e);
                     Ok(None)
@@ -263,8 +265,7 @@ impl ConfigRepository {
         self.save_collector_config_unlocked(config).await
     }
 
-    /// Atomically update only `last_sync_at` without overwriting concurrent edits to
-    /// `enabled`, `endpoint`, or `token`.
+    /// Atomically update only `last_sync_at` without overwriting concurrent edits.
     pub async fn update_collector_last_sync_at(&self, timestamp: i64) -> Result<(), sqlx::Error> {
         let _guard = self.collector_config_lock.lock().await;
         if let Some(mut cfg) = self.load_collector_config_unlocked().await? {
@@ -281,7 +282,16 @@ impl ConfigRepository {
                 .await?;
 
         if let Some((value,)) = row {
-            let (decoded_value, was_plaintext) = decode_config_value_with_status(&value, true)?;
+            let (decoded_value, was_plaintext) = match decode_config_value_with_status(&value, true) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!(
+                        "[ConfigRepo] Unable to unseal legacy collector_config ({}), falling back to default",
+                        err
+                    );
+                    return Ok(None);
+                }
+            };
             let mut config: CollectorConfig = serde_json::from_str(&decoded_value)
                 .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
             config.validate();
@@ -299,93 +309,9 @@ impl ConfigRepository {
         self.load_collector_config_unlocked().await
     }
 
-    /// Save share config
-    pub async fn save_share_config(&self, config: &ShareConfig) -> Result<(), sqlx::Error> {
-        let value = encode_config_value(config, true)?;
-        let now = chrono::Utc::now().timestamp();
-
-        sqlx::query(
-            r#"
-            INSERT INTO app_config (key, value, updated_at)
-            VALUES ('share_config', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
-            "#,
-        )
-        .bind(&value)
-        .bind(now)
-        .bind(&value)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Load share config
-    pub async fn load_share_config(&self) -> Result<Option<ShareConfig>, sqlx::Error> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT value FROM app_config WHERE key = 'share_config'")
-                .fetch_optional(&self.pool)
-                .await?;
-
-        if let Some((value,)) = row {
-            let (decoded_value, was_plaintext) = decode_config_value_with_status(&value, true)?;
-            let config: ShareConfig = serde_json::from_str(&decoded_value)
-                .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-            if was_plaintext {
-                let _ = self.save_share_config(&config).await;
-            }
-            Ok(Some(config))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Save email relay config
-    pub async fn save_email_relay_config(&self, config: &EmailRelayConfig) -> Result<(), sqlx::Error> {
-        let value = encode_config_value(config, true)?;
-        let now = chrono::Utc::now().timestamp();
-
-        sqlx::query(
-            r#"
-            INSERT INTO app_config (key, value, updated_at)
-            VALUES ('email_relay_config', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
-            "#,
-        )
-        .bind(&value)
-        .bind(now)
-        .bind(&value)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
-    }
-
-    /// Load email relay config
-    pub async fn load_email_relay_config(&self) -> Result<Option<EmailRelayConfig>, sqlx::Error> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT value FROM app_config WHERE key = 'email_relay_config'")
-                .fetch_optional(&self.pool)
-                .await?;
-
-        if let Some((value,)) = row {
-            let (decoded_value, was_plaintext) = decode_config_value_with_status(&value, true)?;
-            let config: EmailRelayConfig = serde_json::from_str(&decoded_value)
-                .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-            if was_plaintext {
-                let _ = self.save_email_relay_config(&config).await;
-            }
-            Ok(Some(config))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Transactionally purge all stored sensitive integration configs (API keys, SMTP/share/
-    /// collector/MCP credentials) and custom workbenches, then checkpoint & VACUUM SQLite.
-    pub async fn clear_sensitive_configs_and_workbenches(&self) -> Result<(), sqlx::Error> {
+    /// Transactionally purge all stored sensitive integration configs (and any legacy rows)
+    /// then checkpoint & VACUUM SQLite.
+    pub async fn clear_sensitive_configs(&self) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "DELETE FROM app_config WHERE key IN (
@@ -400,14 +326,12 @@ impl ConfigRepository {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query("DELETE FROM workbenches")
+        let _ = sqlx::query("DELETE FROM workbenches")
             .execute(&mut *tx)
-            .await?;
+            .await;
 
         tx.commit().await?;
 
-        // Run VACUUM first so rebuilt pages are written, then checkpoint/truncate the WAL
-        // so deleted credentials and clipboard plaintext are physically purged from qollect.db.
         let _ = sqlx::query("VACUUM").execute(&self.pool).await;
         let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.pool)

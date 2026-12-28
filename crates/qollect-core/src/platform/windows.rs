@@ -32,16 +32,6 @@ pub mod windows {
     const INTERNAL_SEQUENCE_CAPTURE_RETRIES: usize = 20;
     const INTERNAL_SEQUENCE_CAPTURE_DELAY_MS: u64 = 5;
 
-    /// Sequence number written by Copy-on-Select Smart Replace restore so the listener does not
-    /// re-ingest it as a plain-text duplicate and wipe stored HTML/RTF formats from SQLite.
-    static SMART_REPLACE_SKIP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
-
-    pub fn mark_smart_replace_restore_sequence(seq: u32) {
-        if seq != 0 {
-            SMART_REPLACE_SKIP_SEQUENCE.store(seq, Ordering::SeqCst);
-        }
-    }
-
     pub fn stop_windows_clipboard_listener() {
         LISTENER_STOPPED.store(true, Ordering::SeqCst);
         *CLIPBOARD_EVENT_TX.lock() = None;
@@ -106,7 +96,7 @@ pub mod windows {
     impl ClipboardGuard {
         unsafe fn open(hwnd: Option<HWND>) -> Result<Self, ClipboardError> {
             let result = match hwnd {
-                Some(h) => OpenClipboard(h),
+                Some(h) => OpenClipboard(Some(h)),
                 None => OpenClipboard(None),
             };
             result.map_err(|e| {
@@ -347,18 +337,6 @@ pub mod windows {
                             continue;
                         }
 
-                        let smart_replace_seq = SMART_REPLACE_SKIP_SEQUENCE.load(Ordering::SeqCst);
-                        if smart_replace_seq != 0 && sequence == smart_replace_seq {
-                            *last = sequence;
-                            let _ = SMART_REPLACE_SKIP_SEQUENCE.compare_exchange(
-                                smart_replace_seq,
-                                0,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
-                            continue;
-                        }
-
                         let pending_skip_sequence = skip_sequence.load(Ordering::SeqCst);
                         if pending_skip_sequence == u32::MAX {
                             // Internal write still in flight; advance sequence without clearing sentinel.
@@ -492,33 +470,28 @@ pub mod windows {
                 // Pre-decode images and filter file lists BEFORE setting `skip_sequence = u32::MAX`
                 // so slow PNG decoding (50-300ms) never suppresses concurrent external copies.
                 enum PreparedWrite {
-                    RichText {
-                        plain: String,
-                        formats: Vec<(String, Vec<u8>)>,
-                    },
                     PlainText(String),
                     Image {
-                        width: usize,
-                        height: usize,
+                        png_bytes: Vec<u8>,
+                        width: u32,
+                        height: u32,
                         rgba: Vec<u8>,
                     },
                     Files(Vec<String>),
                 }
 
                 let prepared = match content {
-                    ClipboardContent::Text { plain, raw_formats } => match raw_formats {
-                        Some(formats) if !formats.is_empty() => {
-                            PreparedWrite::RichText { plain, formats }
-                        }
-                        _ => PreparedWrite::PlainText(plain),
-                    },
+                    ClipboardContent::Text(plain) => PreparedWrite::PlainText(plain),
                     ClipboardContent::Image(data) => {
                         let img = image::load_from_memory(&data)
                             .map_err(|e| ClipboardError::PlatformError(e.to_string()))?;
+                        let rgba_img = img.to_rgba8();
+                        let (width, height) = rgba_img.dimensions();
                         PreparedWrite::Image {
-                            width: img.width() as usize,
-                            height: img.height() as usize,
-                            rgba: img.to_rgba8().into_raw(),
+                            png_bytes: data,
+                            width,
+                            height,
+                            rgba: rgba_img.into_raw(),
                         }
                     }
                     ClipboardContent::File(paths_str) => {
@@ -544,34 +517,16 @@ pub mod windows {
                 };
 
                 match prepared {
-                    PreparedWrite::RichText { plain, formats } => {
-                        println!("[Paste] Restoring {} rich format(s)", formats.len());
-                        Self::set_multi_format_text(&plain, &formats)?;
-                    }
                     PreparedWrite::PlainText(plain) => {
-                        println!("[Paste] Plain text only (no rich formats)");
-                        use arboard::Clipboard;
-                        let mut clipboard = Clipboard::new()
-                            .map_err(|e| ClipboardError::AccessError(e.to_string()))?;
-                        clipboard
-                            .set_text(plain)
-                            .map_err(|e| ClipboardError::AccessError(e.to_string()))?;
+                        Self::set_unicode_text(&plain)?;
                     }
                     PreparedWrite::Image {
+                        png_bytes,
                         width,
                         height,
                         rgba,
                     } => {
-                        use arboard::Clipboard;
-                        let mut clipboard = Clipboard::new()
-                            .map_err(|e| ClipboardError::AccessError(e.to_string()))?;
-                        clipboard
-                            .set_image(arboard::ImageData {
-                                width,
-                                height,
-                                bytes: rgba.into(),
-                            })
-                            .map_err(|e| ClipboardError::AccessError(e.to_string()))?;
+                        Self::set_clipboard_image(&png_bytes, width, height, &rgba)?;
                     }
                     PreparedWrite::Files(paths) => {
                         Self::set_file_paths(&paths)?;
@@ -717,90 +672,23 @@ pub mod windows {
             false
         }
         fn get_clipboard_content_sync() -> Result<ClipboardContent, ClipboardError> {
-            use arboard::Clipboard;
-
             // Try to get file paths first (CF_HDROP format)
             match Self::get_file_paths() {
                 Ok(files) if !files.is_empty() => {
-                    println!("Detected {} file(s) in clipboard", files.len());
                     return Ok(ClipboardContent::File(files.join("\n")));
                 }
-                Ok(_) => {
-                    // Empty file list, continue to check other formats
-                }
-                Err(e) => {
-                    // Not a file or error, continue to check other formats
-                    println!("File detection: {:?}", e);
-                }
+                Ok(_) | Err(_) => {}
             }
 
-            // Image-First: If image formats are available, attempt image extraction first
-            // to prevent browser / rich-text image copies from being overshadowed by text/URL.
+            // Image-First: prefer native PNG / CF_DIB over accompanying text/URL
             if Self::has_image_format_available() {
-                if let Ok(mut clipboard) = Clipboard::new() {
-                    if let Ok(img) = clipboard.get_image() {
-                        if let Some(rgba) = image::RgbaImage::from_raw(
-                            img.width as u32,
-                            img.height as u32,
-                            img.bytes.into_owned(),
-                        ) {
-                            let mut buffer = Vec::new();
-                            use image::codecs::png::PngEncoder;
-                            let encoder = PngEncoder::new(&mut buffer);
-                            if rgba.write_with_encoder(encoder).is_ok() {
-                                println!("[Clipboard] Captured image via arboard (image-first)");
-                                return Ok(ClipboardContent::Image(buffer));
-                            }
-                        }
-                    }
-                }
-
-                // If arboard failed to read image (e.g. only CF_DIB or image/png format present),
-                // fallback to our native Win32 CF_DIB / PNG reader
                 if let Some(buffer) = Self::read_clipboard_image_native_fallback() {
-                    println!("[Clipboard] Captured image via native Win32 fallback (CF_DIB / PNG)");
                     return Ok(ClipboardContent::Image(buffer));
                 }
             }
 
-            let mut clipboard =
-                Clipboard::new().map_err(|e| ClipboardError::AccessError(e.to_string()))?;
-
-            if let Ok(text) = clipboard.get_text() {
-                // Drop arboard before opening clipboard again for rich formats
-                drop(clipboard);
-                // Try to read rich text formats (HTML, RTF) via Win32 API
-                let raw_formats = Self::read_rich_formats();
-                // Filter out trivial HTML that is just code-editor syntax highlighting
-                let raw_formats = Self::filter_trivial_rich_formats(raw_formats, &text);
-                return Ok(ClipboardContent::Text {
-                    plain: text,
-                    raw_formats: if raw_formats.is_empty() {
-                        None
-                    } else {
-                        Some(raw_formats)
-                    },
-                });
-            }
-
-            // Secondary fallback for image if has_image_format_available was false due to unusual formats
-            if let Ok(img) = clipboard.get_image() {
-                let rgba = image::RgbaImage::from_raw(
-                    img.width as u32,
-                    img.height as u32,
-                    img.bytes.to_vec(),
-                )
-                .ok_or(ClipboardError::PlatformError(
-                    "Invalid image data".to_string(),
-                ))?;
-
-                let mut buffer = Vec::new();
-                use image::codecs::png::PngEncoder;
-                let encoder = PngEncoder::new(&mut buffer);
-                rgba.write_with_encoder(encoder)
-                    .map_err(|e| ClipboardError::PlatformError(e.to_string()))?;
-
-                return Ok(ClipboardContent::Image(buffer));
+            if let Some(text) = Self::get_unicode_text() {
+                return Ok(ClipboardContent::Text(text));
             }
 
             if let Some(buffer) = Self::read_clipboard_image_native_fallback() {
@@ -925,584 +813,153 @@ pub mod windows {
             }
         }
 
-        /// Read rich text formats (HTML Format, Rich Text Format) from the clipboard.
-        fn read_rich_formats() -> Vec<(String, Vec<u8>)> {
-            use std::ffi::OsStr;
-            use std::os::windows::ffi::OsStrExt;
+        fn get_unicode_text() -> Option<String> {
             use windows::Win32::System::Memory::*;
 
-            const MAX_RICH_FORMAT_BYTES: usize = 8 * 1024 * 1024;
-            const MAX_RICH_FORMATS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-            let format_names = ["HTML Format", "Rich Text Format"];
-            let mut results = Vec::new();
-            let mut total_bytes: usize = 0;
-
+            const CF_UNICODETEXT: u32 = 13;
             unsafe {
-                let Ok(_clip_guard) = ClipboardGuard::open(None) else {
-                    println!("[RichFormat] Failed to open clipboard");
-                    return results;
-                };
-
-                for name in &format_names {
-                    let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
-                    let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr()));
-                    if fmt == 0 {
-                        continue;
-                    }
-
-                    if let Ok(handle) = GetClipboardData(fmt) {
-                        if !handle.is_invalid() {
-                            let hglobal = HGLOBAL(handle.0);
-                            let size = GlobalSize(hglobal);
-                            if size > 0
-                                && size <= MAX_RICH_FORMAT_BYTES
-                                && total_bytes.saturating_add(size) <= MAX_RICH_FORMATS_TOTAL_BYTES
-                            {
-                                let ptr = GlobalLock(hglobal);
-                                if !ptr.is_null() {
-                                    let slice = std::slice::from_raw_parts(ptr as *const u8, size);
-                                    println!("[RichFormat] Read '{}': {} bytes", name, size);
-                                    total_bytes = total_bytes.saturating_add(size);
-                                    results.push((name.to_string(), slice.to_vec()));
-                                    let _ = GlobalUnlock(hglobal);
-                                }
-                            } else if size > MAX_RICH_FORMAT_BYTES {
-                                println!(
-                                    "[RichFormat] Skipping oversized '{}' ({} bytes > {} byte cap)",
-                                    name, size, MAX_RICH_FORMAT_BYTES
-                                );
-                            }
-                        }
-                    }
+                let _clip_guard = ClipboardGuard::open_with_retry(None, 3).ok()?;
+                let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                if handle.is_invalid() {
+                    return None;
                 }
-            }
-
-            results
-        }
-
-        /// Keep rich formats only when they carry semantic information that plain text cannot represent.
-        fn filter_trivial_rich_formats(
-            formats: Vec<(String, Vec<u8>)>,
-            plain_text: &str,
-        ) -> Vec<(String, Vec<u8>)> {
-            let html_data = formats
-                .iter()
-                .find(|(name, _)| name == "HTML Format")
-                .map(|(_, data)| data.as_slice());
-            let rtf_data = formats
-                .iter()
-                .find(|(name, _)| name == "Rich Text Format")
-                .map(|(_, data)| data.as_slice());
-
-            let has_semantic_delta = if let Some(html) = html_data {
-                Self::is_semantic_html(html, plain_text)
-            } else if let Some(rtf) = rtf_data {
-                Self::is_semantic_rtf(rtf, plain_text)
-            } else {
-                false
-            };
-
-            if has_semantic_delta {
-                return formats;
-            }
-
-            println!("[RichFormat] Rich formats have no semantic delta, removing HTML/RTF");
-            formats
-                .into_iter()
-                .filter(|(name, _)| name != "HTML Format" && name != "Rich Text Format")
-                .collect()
-        }
-
-        fn is_semantic_html(data: &[u8], plain_text: &str) -> bool {
-            let html = match Self::decode_html_format_payload(data) {
-                Some(v) => v,
-                None => return true,
-            };
-            let lower = html.to_ascii_lowercase();
-
-            if Self::has_meaningful_links(&lower, plain_text) {
-                return true;
-            }
-
-            let semantic_markers = [
-                "<table",
-                "<img",
-                "<ul",
-                "<ol",
-                "<li",
-                "<blockquote",
-                "<pre",
-                "<code",
-                "<h1",
-                "<h2",
-                "<h3",
-                "<h4",
-                "<h5",
-                "<h6",
-                "<iframe",
-                "<video",
-                "<audio",
-                "<svg",
-                "<math",
-                "<figure",
-                "<picture",
-                "<hr",
-                // Rich text formatting (Word, Google Docs, etc.)
-                "font-family:",
-                "font-size:",
-                "font-weight:",
-                "class=\"mso",
-            ];
-            if semantic_markers.iter().any(|m| lower.contains(m)) {
-                return true;
-            }
-
-            let extracted_text = Self::extract_text_from_html(&html);
-            let normalized_plain = Self::normalize_for_rich_compare(plain_text);
-            let normalized_html = Self::normalize_for_rich_compare(&extracted_text);
-
-            if normalized_plain.is_empty() || normalized_html.is_empty() {
-                return true;
-            }
-
-            normalized_plain != normalized_html
-        }
-
-        fn decode_html_format_payload(data: &[u8]) -> Option<String> {
-            let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-            let payload = std::str::from_utf8(&data[..end]).ok()?.to_string();
-            let lower = payload.to_ascii_lowercase();
-
-            if let (Some(start), Some(end)) = (
-                Self::parse_cf_html_offset(&lower, "startfragment"),
-                Self::parse_cf_html_offset(&lower, "endfragment"),
-            ) {
-                if let Some(fragment) = Self::slice_payload_by_offset(&payload, start, end) {
-                    return Some(fragment);
+                let hglobal = HGLOBAL(handle.0);
+                let byte_len = GlobalSize(hglobal);
+                if byte_len < 2 {
+                    return None;
                 }
-            }
-
-            if let (Some(start), Some(end)) = (
-                Self::parse_cf_html_offset(&lower, "starthtml"),
-                Self::parse_cf_html_offset(&lower, "endhtml"),
-            ) {
-                if let Some(fragment) = Self::slice_payload_by_offset(&payload, start, end) {
-                    return Some(fragment);
+                let ptr = GlobalLock(hglobal);
+                if ptr.is_null() {
+                    return None;
                 }
-            }
-
-            if let Some(fragment_start) = lower.find("<!--startfragment-->") {
-                let content_start = fragment_start + "<!--startfragment-->".len();
-                let content_end = lower.find("<!--endfragment-->").unwrap_or(payload.len());
-                if content_end > content_start {
-                    return Some(payload[content_start..content_end].to_string());
-                }
-            }
-
-            let html_start = lower
-                .find("<html")
-                .or_else(|| lower.find("<body"))
-                .or_else(|| lower.find("<div"))
-                .or_else(|| lower.find("<p"));
-
-            if let Some(idx) = html_start {
-                return Some(payload[idx..].to_string());
-            }
-
-            Some(payload)
-        }
-
-        fn parse_cf_html_offset(payload_lower: &str, key_lower: &str) -> Option<usize> {
-            let marker = format!("{}:", key_lower);
-            let pos = payload_lower.find(&marker)?;
-            let rest = payload_lower[pos + marker.len()..].trim_start();
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if digits.is_empty() {
-                return None;
-            }
-            digits.parse::<usize>().ok()
-        }
-
-        fn slice_payload_by_offset(payload: &str, start: usize, end: usize) -> Option<String> {
-            if start >= end || end > payload.len() {
-                return None;
-            }
-            if !payload.is_char_boundary(start) || !payload.is_char_boundary(end) {
-                return None;
-            }
-            Some(payload[start..end].to_string())
-        }
-
-        fn has_meaningful_links(html_lower: &str, plain_text: &str) -> bool {
-            let normalized_plain = Self::normalize_for_rich_compare(plain_text);
-            let mut cursor = 0usize;
-
-            while let Some(rel_start) = html_lower[cursor..].find("<a") {
-                let start = cursor + rel_start;
-                let Some(rel_tag_end) = html_lower[start..].find('>') else {
-                    return true;
-                };
-                let open_end = start + rel_tag_end;
-                let open_tag = &html_lower[start..=open_end];
-                let content_start = open_end + 1;
-
-                let Some(rel_close) = html_lower[content_start..].find("</a>") else {
-                    return true;
-                };
-                let close_start = content_start + rel_close;
-                let inner_html = &html_lower[content_start..close_start];
-
-                if let Some(href) = Self::extract_href_from_anchor_tag(open_tag) {
-                    let normalized_href = Self::normalize_for_rich_compare(&href);
-                    if !normalized_href.is_empty() {
-                        let visible_text = Self::extract_text_from_html(inner_html);
-                        let normalized_visible = Self::normalize_for_rich_compare(&visible_text);
-
-                        if normalized_visible.is_empty() {
-                            return true;
-                        }
-                        if normalized_visible != normalized_href {
-                            let plain_has_both = normalized_plain.contains(&normalized_visible)
-                                && normalized_plain.contains(&normalized_href);
-                            if !plain_has_both {
-                                return true;
-                            }
-                        }
-                        if !normalized_plain.contains(&normalized_visible) {
-                            return true;
-                        }
-                    }
-                }
-
-                cursor = close_start + "</a>".len();
-            }
-
-            false
-        }
-
-        fn extract_href_from_anchor_tag(tag_lower: &str) -> Option<String> {
-            let href_pos = tag_lower.find("href")?;
-            let rest = &tag_lower[href_pos + 4..];
-            let eq_pos = rest.find('=')?;
-            let value = rest[eq_pos + 1..].trim_start();
-            if value.is_empty() {
-                return None;
-            }
-
-            if let Some(stripped) = value.strip_prefix('"') {
-                let end = stripped.find('"')?;
-                return Some(Self::decode_basic_html_entities(&stripped[..end]));
-            }
-
-            if let Some(stripped) = value.strip_prefix('\'') {
-                let end = stripped.find('\'')?;
-                return Some(Self::decode_basic_html_entities(&stripped[..end]));
-            }
-
-            let end = value
-                .find(|ch: char| ch.is_whitespace() || ch == '>')
-                .unwrap_or(value.len());
-            Some(Self::decode_basic_html_entities(&value[..end]))
-        }
-
-        fn extract_text_from_html(html: &str) -> String {
-            let mut normalized = html.replace("\r\n", "\n").replace('\r', "\n");
-            normalized = normalized.to_ascii_lowercase();
-
-            for marker in [
-                "<br>",
-                "<br/>",
-                "<br />",
-                "</p>",
-                "</div>",
-                "</li>",
-                "</tr>",
-                "</h1>",
-                "</h2>",
-                "</h3>",
-                "</h4>",
-                "</h5>",
-                "</h6>",
-                "</blockquote>",
-                "</pre>",
-            ] {
-                normalized = normalized.replace(marker, "\n");
-            }
-
-            normalized = Self::strip_tag_block(normalized, "script");
-            normalized = Self::strip_tag_block(normalized, "style");
-
-            let mut plain = String::with_capacity(normalized.len());
-            let mut in_tag = false;
-            for ch in normalized.chars() {
-                match ch {
-                    '<' => in_tag = true,
-                    '>' => in_tag = false,
-                    _ if !in_tag => plain.push(ch),
-                    _ => {}
-                }
-            }
-
-            Self::decode_basic_html_entities(&plain)
-        }
-
-        fn strip_tag_block(mut input: String, tag: &str) -> String {
-            let open = format!("<{}", tag);
-            let close = format!("</{}>", tag);
-
-            loop {
-                let Some(start) = input.find(&open) else {
-                    break;
-                };
-                let Some(relative_end) = input[start..].find(&close) else {
-                    input.replace_range(start.., "");
-                    break;
-                };
-                let end = start + relative_end + close.len();
-                input.replace_range(start..end, "");
-            }
-
-            input
-        }
-
-        fn decode_basic_html_entities(input: &str) -> String {
-            input
-                .replace("&nbsp;", " ")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&amp;", "&")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&apos;", "'")
-        }
-
-        fn normalize_for_rich_compare(input: &str) -> String {
-            let mut output = String::with_capacity(input.len());
-            let mut previous_was_space = false;
-
-            for ch in input.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                let mapped = if ch.is_whitespace() {
-                    ' '
-                } else {
-                    ch.to_ascii_lowercase()
-                };
-
-                if mapped == ' ' {
-                    if !previous_was_space {
-                        output.push(' ');
-                    }
-                    previous_was_space = true;
-                } else {
-                    output.push(mapped);
-                    previous_was_space = false;
-                }
-            }
-
-            output.trim().to_string()
-        }
-
-        fn is_semantic_rtf(data: &[u8], plain_text: &str) -> bool {
-            let rtf = String::from_utf8_lossy(data).to_string();
-            let lower = rtf.to_ascii_lowercase();
-
-            // Semantic controls in RTF: link fields, images, objects, list metadata.
-            let semantic_markers = [
-                "\\field",
-                "\\pict",
-                "\\object",
-                "\\listtable",
-                "\\listoverride",
-                "\\footnote",
-                "\\annotation",
-                "\\xe ",
-                "\\tc ",
-                // Rich text formatting (Word, etc.)
-                "\\fonttbl",
-                "\\colortbl",
-            ];
-            if semantic_markers.iter().any(|m| lower.contains(m)) {
-                return true;
-            }
-
-            let extracted_text = Self::extract_text_from_rtf(&rtf);
-            let normalized_plain = Self::normalize_for_rich_compare(plain_text);
-            let normalized_rtf = Self::normalize_for_rich_compare(&extracted_text);
-
-            if normalized_plain.is_empty() || normalized_rtf.is_empty() {
-                return true;
-            }
-
-            normalized_plain != normalized_rtf
-        }
-
-        fn extract_text_from_rtf(rtf: &str) -> String {
-            let bytes = rtf.as_bytes();
-            let mut i = 0usize;
-            let mut out = String::with_capacity(rtf.len());
-
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'{' | b'}' => {
-                        i += 1;
-                    }
-                    b'\\' => {
-                        i += 1;
-                        if i >= bytes.len() {
-                            break;
-                        }
-
-                        match bytes[i] {
-                            b'\\' | b'{' | b'}' => {
-                                out.push(bytes[i] as char);
-                                i += 1;
-                            }
-                            b'\'' => {
-                                if i + 2 < bytes.len() {
-                                    if let (Some(h1), Some(h2)) = (
-                                        Self::hex_value(bytes[i + 1]),
-                                        Self::hex_value(bytes[i + 2]),
-                                    ) {
-                                        out.push((h1 * 16 + h2) as char);
-                                        i += 3;
-                                        continue;
-                                    }
-                                }
-                                i += 1;
-                            }
-                            b if (b as char).is_ascii_alphabetic() => {
-                                let word_start = i;
-                                while i < bytes.len() && (bytes[i] as char).is_ascii_alphabetic() {
-                                    i += 1;
-                                }
-                                let word = std::str::from_utf8(&bytes[word_start..i]).unwrap_or("");
-
-                                // Optional numeric argument.
-                                if i < bytes.len()
-                                    && (bytes[i] == b'-' || (bytes[i] as char).is_ascii_digit())
-                                {
-                                    i += 1;
-                                    while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
-                                        i += 1;
-                                    }
-                                }
-                                if i < bytes.len() && bytes[i] == b' ' {
-                                    i += 1;
-                                }
-
-                                if word == "par" || word == "line" {
-                                    out.push('\n');
-                                } else if word == "tab" {
-                                    out.push('\t');
-                                }
-                            }
-                            _ => {
-                                i += 1;
-                            }
-                        }
-                    }
-                    b'\r' | b'\n' => {
-                        out.push('\n');
-                        i += 1;
-                    }
-                    b => {
-                        out.push(b as char);
-                        i += 1;
-                    }
-                }
-            }
-
-            out
-        }
-
-        fn hex_value(b: u8) -> Option<u8> {
-            match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(10 + (b - b'a')),
-                b'A'..=b'F' => Some(10 + (b - b'A')),
-                _ => None,
+                let max_u16 = byte_len / 2;
+                let slice = std::slice::from_raw_parts(ptr as *const u16, max_u16);
+                let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+                let text = String::from_utf16_lossy(&slice[..nul_pos]);
+                let _ = GlobalUnlock(hglobal);
+                Some(text)
             }
         }
 
-        /// Write plain text + rich formats to the clipboard via Win32 API.
-        fn set_multi_format_text(
-            plain: &str,
-            formats: &[(String, Vec<u8>)],
-        ) -> Result<(), ClipboardError> {
+        fn set_unicode_text(plain: &str) -> Result<(), ClipboardError> {
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
             use windows::Win32::System::Memory::*;
+
+            const CF_UNICODETEXT: u32 = 13;
+            let wide: Vec<u16> = OsStr::new(plain).encode_wide().chain(Some(0)).collect();
+            let byte_len = wide.len() * std::mem::size_of::<u16>();
 
             unsafe {
                 let _clip_guard = ClipboardGuard::open_with_retry(None, 5)?;
                 EmptyClipboard().map_err(|e| {
                     ClipboardError::AccessError(format!("Failed to empty clipboard: {}", e))
                 })?;
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| {
+                    ClipboardError::AccessError(format!("GlobalAlloc failed: {}", e))
+                })?;
+                let ptr = GlobalLock(hmem);
+                if ptr.is_null() {
+                    let _ = GlobalFree(Some(hmem));
+                    return Err(ClipboardError::AccessError("GlobalLock failed".to_string()));
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
+                let _ = GlobalUnlock(hmem);
+                let handle = HANDLE(hmem.0 as isize as *mut _);
+                if let Err(e) = SetClipboardData(CF_UNICODETEXT, Some(handle)) {
+                    let _ = GlobalFree(Some(hmem));
+                    return Err(ClipboardError::AccessError(format!(
+                        "SetClipboardData(CF_UNICODETEXT) failed: {}",
+                        e
+                    )));
+                }
+            }
+            Ok(())
+        }
 
-                // 1) Set CF_UNICODETEXT (13) — must succeed so auto-paste never pastes stale text.
-                {
-                    let wide: Vec<u16> = plain.encode_utf16().chain(Some(0)).collect();
-                    let byte_len = wide.len() * 2;
-                    let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| {
-                        ClipboardError::AccessError(format!(
-                            "Failed to allocate clipboard text memory: {}",
-                            e
-                        ))
+        fn build_dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+            let row_bytes = (width as usize).checked_mul(4)?;
+            let pixel_bytes = row_bytes.checked_mul(height as usize)?;
+            if rgba.len() < pixel_bytes || width == 0 || height == 0 {
+                return None;
+            }
+            let mut dib = Vec::with_capacity(40 + pixel_bytes);
+            dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+            dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+            dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (bottom-up)
+            dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+            dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+            dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+            dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+            dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+            dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+            dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+            dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+            for y in (0..height as usize).rev() {
+                let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+                for px in row.chunks_exact(4) {
+                    dib.push(px[2]); // B
+                    dib.push(px[1]); // G
+                    dib.push(px[0]); // R
+                    dib.push(px[3]); // A
+                }
+            }
+            Some(dib)
+        }
+
+        fn set_clipboard_image(
+            png_bytes: &[u8],
+            width: u32,
+            height: u32,
+            rgba: &[u8],
+        ) -> Result<(), ClipboardError> {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::System::Memory::*;
+
+            const CF_DIB: u32 = 8;
+            let dib = Self::build_dib_from_rgba(width, height, rgba)
+                .ok_or_else(|| ClipboardError::PlatformError("Invalid image dimensions".to_string()))?;
+
+            let put_bytes = |fmt: u32, data: &[u8]| -> Result<(), ClipboardError> {
+                unsafe {
+                    let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len()).map_err(|e| {
+                        ClipboardError::AccessError(format!("GlobalAlloc failed: {}", e))
                     })?;
                     let ptr = GlobalLock(hmem);
                     if ptr.is_null() {
-                        let _ = GlobalFree(hmem);
-                        return Err(ClipboardError::AccessError(
-                            "Failed to lock clipboard text memory".to_string(),
-                        ));
+                        let _ = GlobalFree(Some(hmem));
+                        return Err(ClipboardError::AccessError("GlobalLock failed".to_string()));
                     }
-                    std::ptr::copy_nonoverlapping(
-                        wide.as_ptr() as *const u8,
-                        ptr as *mut u8,
-                        byte_len,
-                    );
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
                     let _ = GlobalUnlock(hmem);
                     let handle = HANDLE(hmem.0 as isize as *mut _);
-                    if let Err(e) = SetClipboardData(13, handle) {
-                        let _ = GlobalFree(hmem);
+                    if let Err(e) = SetClipboardData(fmt, Some(handle)) {
+                        let _ = GlobalFree(Some(hmem));
                         return Err(ClipboardError::AccessError(format!(
-                            "Failed to set CF_UNICODETEXT clipboard data: {}",
-                            e
+                            "SetClipboardData({}) failed: {}",
+                            fmt, e
                         )));
                     }
                 }
+                Ok(())
+            };
 
-                // 2) Set each rich format
-                for (name, data) in formats {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    let wide_name: Vec<u16> =
-                        OsStr::new(name).encode_wide().chain(Some(0)).collect();
-                    let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(wide_name.as_ptr()));
-                    if fmt == 0 {
-                        continue;
-                    }
-
-                    if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
-                        let ptr = GlobalLock(hmem);
-                        if !ptr.is_null() {
-                            std::ptr::copy_nonoverlapping(
-                                data.as_ptr(),
-                                ptr as *mut u8,
-                                data.len(),
-                            );
-                            let _ = GlobalUnlock(hmem);
-                            let handle = HANDLE(hmem.0 as isize as *mut _);
-                            if SetClipboardData(fmt, handle).is_err() {
-                                let _ = GlobalFree(hmem);
-                            }
-                        } else {
-                            let _ = GlobalFree(hmem);
-                        }
+            unsafe {
+                let _clip_guard = ClipboardGuard::open_with_retry(None, 5)?;
+                EmptyClipboard().map_err(|e| {
+                    ClipboardError::AccessError(format!("Failed to empty clipboard: {}", e))
+                })?;
+                put_bytes(CF_DIB, &dib)?;
+                if !png_bytes.is_empty() {
+                    let png_name: Vec<u16> = OsStr::new("PNG").encode_wide().chain(Some(0)).collect();
+                    let png_fmt = RegisterClipboardFormatW(windows::core::PCWSTR(png_name.as_ptr()));
+                    if png_fmt != 0 {
+                        let _ = put_bytes(png_fmt, png_bytes);
                     }
                 }
             }
-
             Ok(())
         }
 
@@ -1587,7 +1044,7 @@ pub mod windows {
 
                 let ptr = GlobalLock(hmem);
                 if ptr.is_null() {
-                    let _ = GlobalFree(hmem);
+                    let _ = GlobalFree(Some(hmem));
                     return Err(ClipboardError::AccessError(
                         "Failed to lock memory".to_string(),
                     ));
@@ -1619,8 +1076,8 @@ pub mod windows {
 
                 // Set clipboard data (CF_HDROP = 15)
                 let handle = HANDLE(hmem.0 as isize as *mut _);
-                if let Err(e) = SetClipboardData(15, handle) {
-                    let _ = GlobalFree(hmem);
+                if let Err(e) = SetClipboardData(15, Some(handle)) {
+                    let _ = GlobalFree(Some(hmem));
                     return Err(ClipboardError::AccessError(format!(
                         "Failed to set clipboard data: {}",
                         e
@@ -1774,7 +1231,7 @@ pub mod windows {
 
                 // 分配缓冲区并获取版本信息
                 let mut buffer = vec![0u8; size as usize];
-                if GetFileVersionInfoW(path_pcwstr, 0, size, buffer.as_mut_ptr() as *mut _).is_err()
+                if GetFileVersionInfoW(path_pcwstr, Some(0), size, buffer.as_mut_ptr() as *mut _).is_err()
                 {
                     return None;
                 }

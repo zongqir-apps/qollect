@@ -6,6 +6,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     input::{Input, Textarea},
+    kbd::Kbd,
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -13,7 +14,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{App, Context, Hsla, MouseButton, ObjectFit, WindowControlArea, div, img, px, rgba};
 use qollect_presenter::{
     CardViewModel, ColorSwatch, PresenterAction, TransformContext, TransformRuleId,
-    resolve_matching_transforms, update_ui_layout_prefs,
+    resolve_matching_transforms,
 };
 
 use crate::hud_view::{QollectHudView, QuickNoteModal, QuickNoteOverlayEditor};
@@ -427,14 +428,9 @@ impl QollectHudView {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.last_quick_note_theme = theme_id;
-                                    let dir = this.presenter.manager().data_dir().to_path_buf();
                                     let bg_str = theme_id.id().to_string();
-                                    qollect_core::async_rt::spawn(async move {
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            update_ui_layout_prefs(&dir, |prefs| {
-                                                prefs.quick_note_bg = Some(bg_str);
-                                            });
-                                        }).await;
+                                    this.presenter.update_ui_prefs_async(move |prefs| {
+                                        prefs.quick_note_bg = Some(bg_str);
                                     });
                                     if let Some(m) = this.quick_note_modal.as_mut() {
                                         m.theme = theme_id;
@@ -653,7 +649,14 @@ pub(crate) fn render_shortcut_help_overlay(
                         .py(px(1.5))
                         .gap(px(8.))
                         .child(div().text_size(px(11.)).text_color(palette.text_secondary).child(desc))
-                        .child(div().flex_shrink_0().px(px(6.)).py(px(1.)).rounded(px(5.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_primary).child(k))
+                        .child(
+                            Kbd::label(k)
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .bg(palette.chip_bg)
+                                .border_color(palette.input_border)
+                                .text_color(palette.text_primary),
+                        )
                 })),
         )
 }

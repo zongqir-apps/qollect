@@ -1,0 +1,284 @@
+use super::*;
+
+impl QollectHudView {
+    pub fn dispatch_intent(
+        &mut self,
+        action: PresenterAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let presenter = Arc::clone(&self.presenter);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { presenter.dispatch_sync(action) })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| match outcome {
+                Ok((snap, effects)) => {
+                    view.apply_snapshot(snap, window, cx);
+                    view.execute_shell_effects(effects, window, cx);
+                }
+                Err(err) => {
+                    view.auto_load_pending_for_len = None;
+                    view.show_toast(err, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_snapshot(
+        &mut self,
+        next_snapshot: Arc<ViewSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if next_snapshot.revision < self.snapshot.revision {
+            return;
+        }
+        let was_visible = self.snapshot.is_panel_visible;
+        let surface_changed = next_snapshot.surface_mode != self.snapshot.surface_mode;
+        let density_changed = next_snapshot.density != self.snapshot.density;
+        let expected_input = next_snapshot.active_filter.input_query.clone();
+        if Some(next_snapshot.cards.len()) != self.auto_load_pending_for_len {
+            self.auto_load_pending_for_len = None;
+        }
+        self.snapshot = next_snapshot;
+
+        if density_changed {
+            if self.snapshot.density == WindowDensity::Mini {
+                let vp = window.viewport_size();
+                let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+                if w >= 360.0 && h >= 400.0 {
+                    self.presenter.update_ui_prefs_async(move |prefs| {
+                        prefs.normal_width = Some(w);
+                        prefs.normal_height = Some(h);
+                    });
+                }
+            }
+            let (win_w, win_h) = match self.snapshot.density {
+                WindowDensity::Normal => {
+                    let prefs = self.presenter.load_ui_prefs();
+                    (
+                        prefs.normal_width.unwrap_or(480.0).clamp(360.0, 1280.0),
+                        prefs.normal_height.unwrap_or(560.0).clamp(400.0, 1080.0),
+                    )
+                }
+                WindowDensity::Mini => crate::host::window_size_for_density(WindowDensity::Mini),
+            };
+            window.resize(size(px(win_w), px(win_h)));
+            self.shell_host.clamp_to_work_area(win_w, win_h);
+            self.preview_drawer_open = self.snapshot.density == WindowDensity::Normal;
+            self.more_actions_open = false;
+            self.type_filter_open = false;
+            self.tag_filter_open = false;
+            self.auto_load_pending_for_len = None;
+            if self.snapshot.density == WindowDensity::Mini {
+                self.focus_root(window, cx);
+            }
+        }
+
+        if surface_changed {
+            self.type_filter_open = false;
+            self.tag_filter_open = false;
+            self.more_actions_open = false;
+            self.auto_load_pending_for_len = None;
+            self.scrolled_past_top = false;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        }
+
+        if self.snapshot.cards.is_empty() {
+            self.scrolled_past_top = false;
+        }
+        if self.snapshot.scroll_to_top_seq != self.last_scroll_to_top_seq {
+            self.last_scroll_to_top_seq = self.snapshot.scroll_to_top_seq;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            self.scrolled_past_top = false;
+        }
+
+        if !was_visible && self.snapshot.is_panel_visible {
+            self.last_shown_at = Instant::now();
+        }
+
+        if was_visible && !self.snapshot.is_panel_visible {
+            if self.snapshot.density == WindowDensity::Normal {
+                let vp = window.viewport_size();
+                let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+                if w >= 360.0 && h >= 400.0 {
+                    self.presenter.update_ui_prefs_async(move |prefs| {
+                        prefs.normal_width = Some(w);
+                        prefs.normal_height = Some(h);
+                    });
+                }
+            }
+            self.type_filter_open = false;
+            self.tag_filter_open = false;
+            self.context_menu = None;
+            self.color_picker_item_id = None;
+            self.shortcut_help_open = false;
+            self.lightbox = None;
+            self.share_modal = None;
+            self.ai_modal = None;
+            self.focus_root(window, cx);
+        }
+
+        let should_evict_images = !self.snapshot.is_panel_visible
+            || self.image_cache.read(cx).len() > MAX_HUD_CACHED_IMAGES;
+        if should_evict_images {
+            self.image_cache.update(cx, |cache, cx| {
+                if !cache.is_empty() {
+                    cache.clear(window, cx);
+                }
+            });
+        }
+
+        let current_box_val = self.search_input.read(cx).value().to_string();
+        if surface_changed || current_box_val != expected_input {
+            let placeholder =
+                search_placeholder(self.snapshot.surface_mode, &self.snapshot.language);
+            self.suppress_search_change = true;
+            self.search_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+                if input.value().as_ref() != expected_input {
+                    input.set_value(expected_input, window, cx);
+                }
+            });
+            self.suppress_search_change = false;
+        }
+
+        let next_preview_id = self.snapshot.preview.as_ref().map(|p| p.id.clone());
+        let next_preview_text = self
+            .snapshot
+            .preview
+            .as_ref()
+            .map(resolve_preview_display_text)
+            .unwrap_or_default();
+        // Reset expanded state when switching item OR when underlying content / active transform changed
+        // (fixes stuck preview text after smart transform, Edit Raw, or AI Replace Original).
+        let source_text_changed = next_preview_text != self.last_preview_source_text;
+        if self.expanded_preview_id != next_preview_id || source_text_changed {
+            self.expanded_preview_id = None;
+            self.last_preview_source_text = next_preview_text.clone();
+        }
+        if !self.snapshot.is_panel_visible && self.synced_preview_text.len() > 2048 {
+            self.synced_preview_text.clear();
+            self.synced_preview_text.shrink_to_fit();
+            self.last_preview_source_text.clear();
+            self.preview_textarea.update(cx, |ta, cx| ta.set_value("", window, cx));
+        } else if self.expanded_preview_id.is_none() && next_preview_text != self.synced_preview_text {
+            self.synced_preview_text = next_preview_text.clone();
+            self.preview_textarea.update(cx, |ta, cx| {
+                ta.set_value(next_preview_text, window, cx);
+            });
+        }
+
+        cx.notify();
+    }
+
+    pub(super) fn execute_shell_effects(&mut self, effects: Vec<ShellEffect>, window: &mut Window, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                ShellEffect::HideWindow => self.shell_host.on_hide_window(),
+                ShellEffect::TriggerForegroundAutoPaste => self.shell_host.on_trigger_foreground_auto_paste(),
+                ShellEffect::ScrollToCardIndex(idx) => {
+                    self.scroll_handle.scroll_to_item(idx, ScrollStrategy::Top);
+                    cx.notify();
+                }
+                ShellEffect::FocusSearchInput => self.focus_search_box(window, cx),
+                ShellEffect::ScheduleSearchCommit { seq, delay_ms } => {
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.dispatch_intent(PresenterAction::CommitDebouncedSearch { seq }, window, cx);
+                        });
+                    }).detach();
+                }
+                ShellEffect::OpenQuickNoteOverlay { item_id } => {
+                    let existing = self.snapshot.cards.iter().find(|c| c.id == item_id)
+                        .and_then(|c| c.user_note.clone()).unwrap_or_default();
+                    self.open_note_overlay(item_id, existing, window, cx);
+                }
+                ShellEffect::OpenQuickTagOverlay { item_ids } => {
+                    let existing_tags = item_ids.first()
+                        .and_then(|id| self.snapshot.cards.iter().find(|c| &c.id == id))
+                        .map(|c| c.tags.clone()).unwrap_or_default();
+                    self.overlay_editor = None;
+                    self.tag_picker = Some(TagPickerState::new(item_ids, &existing_tags, window, cx, |view, w, cx| {
+                        let added = view.tag_picker.as_mut().map(|p| p.add_draft_tokens(w, cx)).unwrap_or(false);
+                        if added { cx.notify(); } else { view.handle_tag_picker_event(TagPickerEvent::Save, w, cx); }
+                    }));
+                    cx.notify();
+                }
+                ShellEffect::ToastFeedback { message } => self.show_toast(message, window, cx),
+            }
+        }
+    }
+
+    pub(crate) fn show_toast(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast_message = Some(SharedString::from(message));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(2600)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_seq == seq { view.toast_message = None; cx.notify(); }
+            });
+        }).detach();
+    }
+
+    pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete_id = None;
+        if let Some(m) = self.quick_note_modal.as_mut() {
+            if m.color_panel_open {
+                m.color_panel_open = false;
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(m) = self.quick_note_modal.as_ref().filter(|m| m.editing_item_id.is_none()) {
+            let draft = m.textarea.read(cx).value().to_string();
+            self.presenter.update_ui_prefs_async(move |prefs| {
+                prefs.quick_note_draft = draft;
+            });
+        }
+        let closed_lightbox = self.lightbox.take().is_some();
+        if closed_lightbox {
+            self.image_cache.update(cx, |cache, cx| {
+                if !cache.is_empty() {
+                    cache.clear(window, cx);
+                }
+            });
+        }
+        let closed = closed_lightbox
+            || self.shortcut_help_open
+            || self.context_menu.take().is_some()
+            || self.ai_modal.take().is_some()
+            || self.share_modal.take().is_some()
+            || self.quick_note_modal.take().is_some()
+            || self.tag_picker.take().is_some()
+            || self.overlay_editor.take().is_some()
+            || self.color_picker_item_id.take().is_some();
+        self.shortcut_help_open = false;
+        if closed {
+            self.share_seq = self.share_seq.wrapping_add(1);
+            self.ai_seq = self.ai_seq.wrapping_add(1);
+            self.focus_root(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn maybe_trigger_auto_load_more(&mut self, visible_end: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let total = self.snapshot.cards.len();
+        if self.snapshot.has_more
+            && total > 0
+            && visible_end.saturating_add(8) >= total
+            && self.auto_load_pending_for_len != Some(total)
+        {
+            self.auto_load_pending_for_len = Some(total);
+            self.dispatch_intent(PresenterAction::LoadMore, window, cx);
+        }
+    }
+
+}

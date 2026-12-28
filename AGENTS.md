@@ -4,42 +4,90 @@
 
 ## 项目定位
 
-Qollect 是一个基于 Tauri（Rust + React）的现代剪贴板管理器，重点在于：
+Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）的现代桌面剪贴板管理器，配套独立 Go 服务端 `collector/`。
 
-1. 零配置可用，默认体验优先。
-2. 高质量 UI（深色主题、毛玻璃、流畅交互）。
-3. 跨平台一致性（Windows / macOS / Linux）。
-4. 国际化（当前至少 `zh-CN`、`en-US`）。
-5. AI 能力集成（含 MCP 相关能力）。
+核心产品取舍：**功能做减法，颜值与交互不妥协**——零配置可用、高质感深浅主题与顺手交互、低运行内存常驻。
 
-## 常用命令
+## 仓库核心工程铁律
+
+1. **尽可能模块化**（四层单向硬边界）
+   - 严格维护单向依赖：`qollect-core`（零 GUI 依赖，防火墙 `enforces_zero_gui_dependency_firewall`）← `qollect-presenter`（纯状态机、`AppRuntime`、同步门面、`SettingsPresenter` 与转换，零 GUI 依赖）← `qollect-gpui`（薄原生 UI 壳，`#![forbid(unsafe_code)]`，生产依赖禁止直连 `qollect-core` / `tokio` / `sqlx` / `reqwest` / `windows` FFI，生产代码禁止出现 `qollect_core::` / `tokio::` / `.manager()`，防火墙 `enforces_thin_shell_dependency_zero_unsafe_and_loc_budget_firewall`）。
+   - `qollect-host` 禁止反向依赖 `qollect-core` / `qollect-presenter`（防火墙 `enforces_zero_ui_framework_and_zero_storage_firewall`）；`collector/` 独立演化部署。
+   - 按清晰职责拆分模块，禁止跨层穿透与僵尸功能分支。
+
+2. **设计优先，成熟库优先**（带反臃肿准入门禁）
+   - 先定接口与数据流再编码；能复用的成熟库（如 GPUI 组件、Lucide 矢量图标、标准加解密、SQLite FTS5）优先引入，避免手写易错轮子。
+   - **引入新依赖前必过三问**（防 `jieba-rs` / `warp` 覆辙）：
+     1. 常驻内存与堆峰值增量多少？
+     2. 是否拉起隐性后台线程或庞大传递依赖链？
+     3. 是否有 OS/SQLite 原生能力或极简纯算法替代？
+
+3. **务实的平台兼容性分级**
+   - **Windows 10/11**（一等主力）：桌面交付主战场，热键、托盘、自动更新、DPI 缩放、圆角与视觉均以 Windows 实机体验为准；Win11 专属特性（如 DWM Backdrop）必须对 Win10 提供清晰降级。
+   - **Linux**（二等研发与 CI 门禁）：保持全仓 `cargo test --workspace` 稳定编译与运行。
+   - **macOS**（三等接口预留）：通过 trait / `qollect-host` 边界隔离平台细节，避免把 Win32 逻辑写死进核心业务层，同时不过度设计阻塞主力迭代。
+
+4. **内存与性能平衡优先**（不走极端，守住基线）
+   - 不为极限微优化牺牲可读性与颜值，但严守运行时内存与流畅度底线：
+     - 后台托盘休眠保持低占用（释放瞬态缓存并触发 WorkingSet 回收）。
+     - 所有内存缓存必须有界且及时清理（如 HUD 图片纹理缓存上限、关闭灯箱即清缓存）。
+     - 检索与长列表优先 SQLite FTS5 与虚拟列表，禁止全量常驻或前端假过滤；字体优先走 OS 文件映射（0 私有堆拷贝）。
+
+5. **允许安装包变大，死守运行时内存**
+   - 安装包体积是一次性下载成本，允许为颜值、完整字重字体、现代等宽字体、矢量图标等静态资产适当放宽体积预算。
+   - 严格区分“**静态资产体积**”（好妥协，零运行时状态复杂度）与“**运行时常驻堆内存与状态机负债**”（坏妥协，严格收敛）。
+
+6. **单文件代码行数红线与存量棘轮**
+   - **计量口径**：按**非测试生产代码行数**计算（`#[cfg(test)]` 超过约 200 行时独立拆至同级 `*_tests.rs` 或 `tests/`，避免因压行数抑制单测）。
+   - **新增文件**：推荐 `<= 800` 行，硬上限 `1,000` 行；必须按领域职责内聚拆分，禁止机械横切（如 `part1.rs / part2.rs`）。
+   - **存量超标文件棘轮原则**：现有 6 个超过 1,000 行非测试代码的存量文件（`clipboard_repo.rs` 2,450 行、`clipboard_manager.rs` 2,235 行、`presenter.rs` 2,186 行、`platform/windows.rs` 1,279 行、`window_ctl.rs` 1,223 行、`preview/mod.rs` 1,041 行）执行“**只减不增**”——改动时不得继续净膨胀，优先顺手按职责抽离一个内聚子模块逐步消化，不搞高风险一次性重写。注：原超标文件 `settings/mod.rs`（973 行）、`transforms.rs`（382 行）、`collector/main.go`（787 行）、`ai/mod.rs`（892 行）已降至 1,000 行以下，`presenter/lib.rs` 非测试代码为 27 行。
+
+7. **单测与自动化测试优先**（防回归）
+   - 新功能设计优先考虑可测性：业务逻辑、筛选、转换、状态流转下沉到无 GUI 依赖的 `qollect-core` / `qollect-presenter` 跑毫秒级单测；关键 UI 交互链由 `qollect-gpui` 的 `#[gpui_kit::test]` 覆盖。
+   - **修 Bug 必补回归测试**：修复真实缺陷或重构状态机时，至少补充 1 条复现该问题的自动化单测。
+   - **规则机器化**：架构边界、依赖禁令、零 `unsafe` 与 LOC 预算优先写进自动化防火墙测试与 CI 门禁。
+
+## 代码结构（现役）
+
+- `crates/qollect-core/`: 核心领域模型、SQLite/FTS5 仓储、剪贴板监听、AI/本地 OCR/翻译守卫、离线二维码生成、Collector 上报（零 GUI 依赖）。
+- `crates/qollect-presenter/`: 展示状态机、`AppRuntime` 启动器、同步/生命周期门面、`SettingsPresenter` 控制器、筛选条件组装与文本/格式转换（零 GUI 依赖）。
+- `crates/qollect-host/`: 唯一 OS/Win32 隔离层（热键、托盘、单实例、窗口定位/圆角/DWM、开机自启、更新拉起、WorkingSet 回收）。
+- `crates/qollect-gpui/`: 原生 GPU 界面壳（`#![forbid(unsafe_code)]`，含 HUD、预览抽屉、弹窗、设置页与内置资源）。
+- `packaging/windows/`: Inno Setup 安装包脚本（`qollect-gpui.iss`）。
+- `collector/`: 独立 Go 自托管采集与归档服务（`/healthz`、`/v1/clipboard-events`）。
+- `docs/plans/`: 设计调研与待办规划文档（当前重点参考 [`docs/plans/2026-12-29-ui-polish-todo-and-acrylic-research.md`](docs/plans/2026-12-29-ui-polish-todo-and-acrylic-research.md)）。
+
+## 常用命令与本地门禁
 
 ```bash
-# 前后端联调（推荐）
-npm run tauri dev
+# Workspace 全量单测（含架构防火墙与 GPUI 交互测试）
+cargo test --workspace --no-fail-fast
 
-# 前端开发
-npm run dev
+# Windows 交叉静态零告警检查
+RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-pc-windows-gnu --all-targets
 
-# 代码静态语法与未声明变量检查（oxlint，超极速，必须 0 报错）
-npm run lint:code
+# Clippy 正确性检查（与 CI 一致）
+cargo clippy --workspace --lib -- -D clippy::correctness
 
-# 类型静态检查门禁（TypeScript，必须 0 报错）
-npm run typecheck
-
-# 全量门禁校验（代码语法 + 类型检查 + 样式严格守卫）
-npm run lint
-
-# 前端构建（自动前置执行 lint:code 门禁）
-npm run build
-
-# Tauri 生产构建
-npm run tauri build
+# Collector Go 检查与竞态单测
+cd collector && go vet ./... && go test -race ./...
 ```
+
+## 检索筛选与数据语义约束
+
+1. **后端筛选优先**：历史流与收藏区的搜索词、类型、标签、日期、收藏等主筛选条件，一律通过 `qollect-presenter` 下推至 `qollect-core`（SQLite FTS5 / SQL）执行，UI 壳不得承担主列表内存过滤职责。
+2. **收藏区解耦语义**：收藏区主数据源严格绑定 `is_favorite` 与独立筛选态；已废弃的 `workbench_pinned` 业务分支不再恢复，SQLite `is_pinned` 列仅保留兼容老库。
+
+## UI 视觉、交互与双形态一致性约束
+
+1. 统一使用 `crates/qollect-gpui/src/theme.rs` 中的 Design Tokens（色板、透明度、阴影、圆角、字号），克制使用强调色。
+2. 动效保持短而跟手（约 `120~180ms ease-out`，自动遵循 `reduce_motion`），长列表优先虚拟滚动流畅度。
+3. **双形态四视图铁律**：每次修改界面或交互逻辑，必须综合评估 `Mini (320×450)` 与 `Normal (480×560)`（宽度 `< 380px` 自动切紧凑态）下的**历史流区、收藏区、预览抽屉、设置页**，以及浅色/深色主题和交互态/空态/错误态。
+4. 弹层与设置页在窄窗（`320×450`、`375×667`、`560×700`）下必须无裁剪、按钮不竖排挤压、内容可滚动。
 
 ## Collector 服务端 / Docker 部署（必读）
 
-当任务包含 `Collector`、剪贴板上传、服务器部署、Docker、Docker Compose、HTTPS、Caddy、日志归档或服务端 AI 分析时，**必须先完整阅读 [`collector/README.md`](collector/README.md)**，再修改配置、编排文件或给出部署命令。Collector 是独立的 Go 服务，不属于 Tauri 客户端构建或发版流程。
+当任务包含 `Collector`、剪贴板上传、服务器部署、Docker、Docker Compose、HTTPS、Caddy、日志归档或服务端 AI 分析时，**必须先完整阅读 [`collector/README.md`](collector/README.md)**，再修改配置、编排文件或给出部署命令。Collector 是独立的 Go 服务，不属于 GPUI 桌面客户端构建或发版流程。
 
 按部署场景继续阅读对应文件：
 
@@ -50,181 +98,20 @@ npm run tauri build
 
 部署约束：两种 Compose 模式只能二选一；不要在已有 Caddy 的服务器再启动 standalone 模式；生产环境不要将 Collector 的纯 HTTP 端口直接暴露到公网；`QOLLECT_TOKEN` 必须在服务器的 `.env` 中设置为长随机值。
 
-## 发版紧急清单（URGENT）
+## GPUI 桌面端发版流程
 
-当用户提到“发版 / 版本升级 / 发布更新 / 出包 / 包”时，代理必须按 `docs/release-ai-runbook.md` 执行完整流程，不得跳步。
+1. **唯一触发方式**：合并/提交代码至主开发分支（当前 `dev-fav`），确认本地全量单测 + Windows 零告警交叉检查 + Collector 测试通过后，更新 `Cargo.toml` 中 `[workspace.package].version`，推送分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），由 [`.github/workflows/release-gpui.yml`](.github/workflows/release-gpui.yml) 自动注入版本号编译、生成 Inno Setup 安装包、上传 GitHub Release 与 R2。
+2. **发布后必验收**：
+   - `https://github.com/zongqir-apps/qollector/releases/tag/gpui-v<version>`
+   - `https://dl.zongqir.com/releases/latest/gpui-latest.json`（版本号与 SHA-256 正确）
+   - `https://dl.zongqir.com/releases/gpui-v<version>/Qollect-Setup-<version>-x64.exe` 可下载。
+3. 历史 Tauri 代码已归档于远端标签 `legacy-tauri-final`，不再维护或执行旧 `npm` / Tauri 发版步骤。
 
-### 触发口令（推荐）
+## 通用开发与提交前自检
 
-1. `按 docs/release-ai-runbook.md 发版到 0.2.5`
-2. `我要发版到 0.2.5，帮我补齐中英文更新说明并发布`
-3. `开始版本升级，目标 0.2.5，按 runbook 全流程执行`
-4. **极简口令**：只要用户说“**包**”或“**出包**”，自动将 patch 小版本号 +1，提炼当前改动补齐中英文 `release-notes.json`，执行 `npm run build` 校验后通过 Git 提交并推送到 GitHub 触发 Release workflow 全流程。
-
-### 必改文件（最少）
-
-1. `package.json`（version）
-2. `src-tauri/tauri.conf.json`（version）
-3. `src/data/release-notes.json`（新增当前版本中英文摘要与要点）
-
-### 必跑命令（按顺序）
-
-```powershell
-# 1) 全量门禁校验与构建（强制阻断未声明变量与样式违规）
-npm run lint
-npm run build
-
-# 2) 提交并推送版本变更，由 GitHub Release workflow 正式发布
-# workflow: .github/workflows/release.yml
-```
-
-### 发布后必验收
-
-1. `https://github.com/zongqir-apps/qollector/releases/tag/v<version>` 可访问。
-2. `https://dl.zongqir.com/latest.json` 版本号正确。
-3. `https://dl.zongqir.com/release-notes.json` 包含当前版本条目。
-
-### 执行约束
-
-1. 不允许在多个地方重复手写更新说明，统一以 `src/data/release-notes.json` 为单一数据源。
-2. 若信息不全（缺中英文摘要/要点），先补问再执行。
-3. 若 `npm run build` 失败，先修复再发布。
-4. 完成后需回报：版本号、修改文件、构建结果、发布结果、验收链接。
-
-## 筛选策略紧急约束（URGENT）
-
-当需求涉及“历史流 / 收藏区 / 工作区”的检索与筛选时，默认遵循以下约束：
-
-1. 默认策略是“后端筛选优先”，前端仅负责展示状态与必要排序，不承担主筛选职责。
-2. 若存在搜索词、类型、标签、日期、置顶、收藏等任一筛选条件，应优先通过 `search_items` + `SearchFilters` 下推到后端执行。
-3. 前端允许保留轻量显示级过滤（如下拉候选项检索、局部 UI 标签显示），但不得替代数据主筛选链路。
-4. 新增筛选项时，需同步评估 `SearchFilters` 字段与仓储 SQL 分支（FTS / LIKE / fallback）是否一致生效。
-5. Code Review 若发现“主列表筛选在前端执行而后端未参与”，视为必须修复项。
-
-## 代码结构（简版）
-
-- `src/`: React 前端
-- `src-tauri/src/core/`: 业务核心
-- `src-tauri/src/platform/`: 平台抽象与实现
-- `src-tauri/src/repository/`: 数据访问层（SQLx + SQLite）
-- `src-tauri/src/commands/`: Tauri IPC 命令入口
-- `src/i18n/locales/`: 多语言资源
-
-## 开发约定
-
-1. 对话与说明优先使用中文。
-2. 变更尽量小步，避免无关重构。
-3. 所有用户可见文案必须走 i18n，不硬编码。
-4. 涉及搜索/筛选/多选等状态联动时，优先保证一致性与可回归验证。
-5. 涉及数据库结构或核心流程的调整，优先保证可扩展性。
-6. 默认不提交临时文件、AI 工具配置、调试产物（由 `.gitignore` 管理）。
-
-## 弹层响应式约定（新增）
-
-当改动 `Settings / EditModal / ShareModal / 其他 overlay modal` 时，默认按以下规则做窄窗与 mini 模式兼容：
-
-1. 断点优先考虑 `max-width: 560px`（必要时补 `420px`）。
-2. Overlay 在小窗下使用 `padding` 并允许内容撑满可视区（避免被裁剪）。
-3. Modal 在小窗下优先 `width: 100%`、`max-height: 100%`，内容区可滚动。
-4. 双栏布局（如侧边 Tab + 内容）在小窗下必须降级为单栏或横向可滚动标签栏。
-5. Footer 操作区在小窗下优先“按钮可点不挤压”：允许换行/纵向排列，按钮 `width: 100%` 或等分栅格。
-6. 避免在小窗保留大 `min-width` 输入控件；必要时改为 `min-width: 0` + `width: 100%`。
-7. 中英文都要验证，尤其是中文长文案按钮（如“保存备注和标签”）不能出现逐字竖排挤压。
-8. 至少手工验证尺寸：`320x450`（mini）、`375x667`、`560x700`、`800x600`。
-
-## UI 可借鉴优点（ElegantClipboard，新增）
-
-当需求涉及主窗口、历史流、收藏区、工作区、设置页的 UI 优化时，默认优先参考以下可复用实践：
-
-1. 统一视觉语法优先于局部美化：先统一 `color/background/card/border/muted/primary/radius/shadow` 设计令牌，再改具体组件，避免“每个模块一个风格”。
-2. 强调色克制使用：强调色仅用于“选中态 / 主操作 / 关键状态”，常态内容尽量使用中性灰阶，保证信息密集场景下可读性。
-3. 层级要稳定：卡片、面板、弹层统一采用“背景 + 细边框 + 轻阴影”三段层级，不随页面随意变化明暗强度。
-4. 主列表默认简洁：次要操作（复制/删除/更多）优先使用 hover/右键显隐，不在常态占满视觉注意力。
-5. 状态反馈必须即时且可见：选中、批量、置顶、收藏、失效、搜索高亮等状态都要有明确视觉反馈，且同语义状态在不同视图表现一致。
-6. 动效节奏短而统一：入场、切换、hover、拖拽反馈统一控制在短时长区间（约 `120~220ms`），优先 `ease-out`，避免拖沓动画影响效率感。
-7. 滚动体验优先：长列表必须优先保证流畅度（虚拟列表、占位骨架、滚动条可见性策略），不允许为装饰效果牺牲滚动性能。
-8. 信息密度可配置：卡片行数、密度、元信息展示项（时间/字符数/来源）应支持配置，满足不同用户“速览 vs 细看”偏好。
-9. 主题能力要完整：浅色/深色/系统色与窗口材质（如毛玻璃）应统一接入同一主题系统，避免组件各自维护主题状态。
-10. 审美改动必须兼顾 mini 与正常模式：任何列表/卡片/工具栏/弹层改动都要同时验证 `320x450` mini 与常规窗口，不允许只在单尺寸下“好看”。
-
-### 本仓库落地要求（UI）
-
-1. 提交 UI 改动时，说明中需包含：影响区域（历史流/收藏区/工作区/设置）、状态覆盖、mini 与正常模式验证结果。
-2. 若改动涉及筛选/排序/视图切换，必须同时检查“视觉一致性 + 语义一致性 + 后端筛选链路一致性”。
-3. Code Review 若发现“只做视觉改色但未处理交互态/空态/加载态/错误态”，视为必须补齐项。
-
-## 卡片交互防回归约定（新增）
-
-当需求涉及“历史流 / 收藏区 / 工作区”的卡片点击、双击、调色板、拖拽、预览等交互时，默认遵循：
-
-1. 卡片内操作按钮、颜色面板、颜色点、更多菜单等子交互，必须同时防住 `pointerdown / mousedown / click / dragstart`，不能只拦 `click`。
-2. 若卡片外层接了 `dnd-kit`、长按进排序、单击预览延时器、双击复制等父级手势，父层点击入口也必须对白名单子元素做忽略，不能只依赖子组件 `stopPropagation`。
-3. `shouldIgnoreCardDoubleClickTarget` 一类公共忽略规则，禁止把当前卡片根节点本身误判为“应忽略交互目标”；若卡片根节点带 `role="button"`，需结合 `currentTarget` 排除自身命中。
-4. 使用 `panel-card-actions--hover-reveal` 一类默认 `pointer-events: none` 的公共壳层时，新增弹层（如颜色面板）必须显式恢复命中能力，避免“看得到但点不到，点击穿透到底层卡片”。
-5. 工作区、收藏区、历史流若存在语义相同的卡片动作（如调色板、双击复制、预览按钮），优先复用同一套事件防护模式；若某一处修复了交互链路，必须同步检查另外两处是否存在同类漏洞。
-6. **统一事实来源（强制）**：所有卡片交互拦截必须统一引入 `src/utils/previewInteractionPolicy.js`（含 `shouldIgnoreDragStartTarget`, `shouldIgnoreCardDoubleClickTarget`, `shouldIgnoreLongPressTarget`, `INTERACTIVE_SUB_ELEMENT_SELECTOR`），严禁在组件内私自手写临时的 closest 选择器。
-7. 涉及卡片交互的改动，至少手工验证以下路径：
-   `单击预览`、`双击复制/自动粘贴`、`调色板打开/点色切换`、`拖拽/长按排序`、`右键菜单`、`按钮点击不误触卡片预览`。
-
-## 历史焦虑缓解约定（新增）
-
-当需求涉及“用户因历史流堆积产生焦虑/强迫清理”时，默认按以下产品方向处理：
-
-1. 在 `设置 > 通用` 提供“启动默认视图”配置：`历史流 / 收藏`。
-2. 当用户选择“启动默认收藏视图”时，提供“安心预设”入口（快捷应用保留策略）。
-3. 安心预设当前统一为：`自动清理开启 + 最多保留 7 天 + 最多保留 1000 条`。
-4. 保留策略当前仅使用“天数 + 条数”模型，不引入小时级兼容。
-5. 在历史流底部持续展示当前自动清理状态，并提供一键跳转到数据设置进行调整。
-6. 在参数未明确时，优先采用可回滚默认值并先落地，不反复确认微小参数。
-
-## 收藏区解耦约定（新增）
-
-当需求涉及“收藏区（Favorites）与历史流/工作区（Workbench）解耦”时，默认遵循：
-
-1. 收藏区主数据源使用 `is_favorite`，工作区语义使用 `is_pinned`，两者不得混用。
-2. 收藏区筛选状态必须独立（如 `collectionSearchQuery / collectionSelectedTags / collectionSelectedDateRange`），不能复用历史流筛选状态。
-3. 收藏区保存视图（Saved Views）使用独立存储 key，避免与历史流互相污染。
-4. 收藏区内“移出列表/清空/快照恢复/去重”等动作，若作用对象是收藏区列表，默认按 `favorite` 语义执行。
-5. 后续 UI 改造前，优先先完成语义与状态解耦，再做布局/交互重构，降低回归风险。
-
-## 收藏流 UI 约定（新增）
-
-当收藏视图 (`showFavoritesOnly`) 开启时，默认遵循：
-
-1. 使用独立组件渲染收藏流（当前为 `CollectionBoard`），禁止继续复用历史流时间线行布局。
-2. 收藏流展示形态为“卡片网格 + 标签横向轨道”，标签筛选逻辑使用并集（OR）。
-3. 标签轨道末尾 `+` 入口用于“给当前激活卡片快速加标签”，若未激活卡片需给出明确提示。
-4. 收藏流与历史流的标签筛选状态应解耦；进入收藏流时不复用历史流顶部标签筛选结果。
-5. `pin` 行为仍属于 `workbench`，`favorite` 行为仍属于 `collection`，交互上可并存但语义不可交叉。
-
-## 命名语义硬约束（新增）
-
-为避免语义漂移与后续维护混乱，涉及 `pin/favorite` 的命名必须遵循以下硬约束：
-
-1. `pin` 语义只允许对应 `workbench`：`is_pinned <-> workbench`。
-2. `favorite` 语义只允许对应 `collection`：`is_favorite <-> collection`。
-3. 所有工作区相关命名（组件/状态/函数/CSS class/i18n key/IPC 命令）统一使用 `workbench*` 前缀或 `workbench.*` 命名空间。
-4. 所有收藏区相关命名统一使用 `collection*` 前缀或 `collection.*` 命名空间，且其数据语义必须绑定 `favorite`。
-5. 禁止在工作区逻辑中继续引入 `collection` 命名（兼容迁移代码除外，且需注释标明 `legacy compatibility`）。
-6. 新增字段、方法、文案键前，先检查语义归属：若作用于 `pin`，命名必须落到 `workbench`；若作用于 `favorite`，命名必须落到 `collection`。
-7. Code Review 若发现语义混用（例如 `is_pinned` 搭配 `collection*` 新命名），视为必须修复项，不能带入后续迭代。
-
-## 未声明变量与代码质量防回归硬门禁（URGENT）
-
-1. **致命陷阱警示（严禁仅以 build 成功为准）**：纯 JS/JSX 项目中，`vite build` 默认将未声明变量视为浏览器全局变量（类似 `window.xxx`）放行，即使变量不存在也能打包成功！必须严禁用“build 成功”作为变量没有未定义的依据！
-2. **重构符号归零铁律**：凡是删除/重命名 `import`、`const`、`let`、状态、函数或作用域变量，**必须对原变量名进行全文件全局检索**，确保所有引用、JSX 属性、条件判断、`useCallback` 依赖数组中的残留引用彻底清零！
-3. **强制门禁执行**：提交前与发版前必须执行 `npm run lint`（自动串联 `oxlint` 未声明/JSX校验 + `tsc --noEmit` 静态类型检查 + `check-style-tokens` 样式守卫），若有哪怕一个报错，门禁将直接中断，不通过不允许提交与发包。
-4. **样式全局冻结（Polish Freeze）**：`src/styles/polish.css` 已打标 `@deprecated` 封箱。严禁向其中追加任何新的全局覆写样式；新组件样式必须收敛于自身独立的 CSS 文件中。
-
-## 提交前自检建议
-
-1. 受影响功能手工验证一遍（至少主路径）。
-2. 检查当前修改文件是否过大
-3. 是否考虑多平台 其他平台是否兼容或者TODO标注 是否面相接口
-4. 检查 i18n 文案是否补齐中英文键值。
-5. 确认未引入不必要的格式化噪音与无关文件变动。
-
-嗯嗯 我是这么想的 如果很关注内存 那我就不要这部分的用户.....我要筛选用户.
-
-
-每次修改界面逻辑 需要分析在mini模式 正常模式下 的历史流区 收藏区 和工作区 综合的考虑 而非单一考虑问题
+1. 对话与说明优先使用中文；变更尽量小步，避免无关重构；不提交临时文件或调试产物。
+2. 提交前自检：
+   1. 跑通 `cargo test --workspace --no-fail-fast` 与 Windows 交叉检查。
+   2. 检查新增文件是否超过 800/1,000 行（非测试代码）、存量超标文件是否净增。
+   3. 检查是否补齐回归单测。
+   4. UI 改动是否覆盖 Mini/Normal 双模式与四处视图。

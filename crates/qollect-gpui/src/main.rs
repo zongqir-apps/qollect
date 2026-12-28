@@ -45,9 +45,8 @@ fn main() {
     });
 
     let initial_visible = !runtime.start_minimized;
-    let presenter = Arc::clone(&runtime.presenter);
-    let manager = Arc::clone(&runtime.manager);
-    let general_cfg = runtime.general_config.clone();
+    let presenter = Arc::clone(runtime.presenter());
+    let startup_cfg = runtime.startup_config().clone();
 
     let shortcut_override = std::env::var("QOLLECT_TOGGLE_SHORTCUT")
         .ok()
@@ -56,8 +55,8 @@ fn main() {
     let (hk_enabled, hk_spec) = match shortcut_override.as_deref() {
         Some(spec) => (true, spec),
         None => (
-            general_cfg.toggle_window_shortcut_enabled,
-            general_cfg.toggle_window_shortcut.as_str(),
+            startup_cfg.toggle_window_shortcut_enabled,
+            startup_cfg.toggle_window_shortcut.as_str(),
         ),
     };
     let startup_hotkey = resolve_startup_hotkey(hk_enabled, hk_spec);
@@ -70,25 +69,21 @@ fn main() {
             language: initial_snap.language.clone(),
             hotkey_label: hotkey_label.clone(),
             is_hud_visible: initial_visible,
-            is_paused: manager.is_paused(),
+            is_paused: presenter.is_paused(),
             is_mini_density: initial_snap.density == WindowDensity::Mini,
         },
         Some(&instance_key),
     );
 
-    let native_host = NativeShellHost::new(Arc::clone(&manager), initial_visible);
-    let settings_handles = SettingsRuntimeHandles::new(
-        Arc::clone(&manager),
-        Arc::clone(&presenter),
-        Arc::clone(&runtime.input_capture),
-        Some(tray_daemon.clone()),
-    );
+    let native_host = NativeShellHost::new(Arc::clone(&presenter), initial_visible);
+    let settings_handles =
+        SettingsRuntimeHandles::new(Arc::clone(&presenter), Some(tray_daemon.clone()));
 
     // Register PuHuiTi 3 into Windows' per-user OS font table BEFORE DirectWrite initializes
     // so DirectWrite maps the font file zero-copy from disk instead of heap-copying 14 MB.
     qollect_gpui::theme::pre_register_os_fonts();
 
-    let initial_theme_mode = general_cfg.theme_mode.clone();
+    let initial_theme_mode = startup_cfg.theme_mode.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -98,7 +93,7 @@ fn main() {
             qollect_gpui::theme::apply_theme_mode(&initial_theme_mode, None, cx);
             register_hud_keybindings(cx);
 
-            let ui_prefs = qollect_presenter::load_ui_layout_prefs(manager.data_dir());
+            let ui_prefs = presenter.load_ui_prefs();
             let initial_density = presenter.snapshot().density;
             let (win_w, win_h) = match initial_density {
                 qollect_presenter::WindowDensity::Normal => (
@@ -127,7 +122,6 @@ fn main() {
             let presenter_for_win = Arc::clone(&presenter);
             let native_for_win = Arc::clone(&native_host);
             let host_dyn: Arc<dyn HudShellHost> = native_host.clone();
-            let manager_for_win = Arc::clone(&manager);
             let tray_for_win = tray_daemon.clone();
             let settings_for_win = settings_handles.clone();
             let hk_label_for_win = hotkey_label.clone();
@@ -150,7 +144,6 @@ fn main() {
                     hud.clone(),
                     host_dyn,
                     Some(native_for_win),
-                    manager_for_win,
                     hk_label_for_win,
                     tray_for_win,
                     Some(settings_for_win),

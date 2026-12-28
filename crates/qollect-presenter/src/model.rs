@@ -102,10 +102,9 @@ pub const MAX_PAGE_LIMIT: usize = 1_000;
 pub const MAX_RECENT_SEARCHES: usize = 12;
 
 /// Active stream surface.
-/// Enforces `AGENTS.md` semantic rule:
+/// Filter state scoped independently to `History` or `Collection`.
 /// - `History`: full timeline stream
 /// - `Collection`: strictly bound to `is_favorite` (decoupled filter state from `History`)
-/// (`is_pinned` is exclusively reserved for `workbench` pin semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SurfaceMode {
     #[default]
@@ -329,9 +328,7 @@ impl StreamFilterState {
             source_filter: (!source_filter.is_empty()).then_some(source_filter),
             type_tag_filter: (!type_tag_filter.is_empty()).then_some(type_tag_filter),
             date_range: self.date_range.map(|(start, end)| DateRange { start, end }),
-            is_pinned: None,
             is_favorite: (surface == SurfaceMode::Collection).then_some(true),
-            workbench_id: None,
             require_code_language: (self.type_filter == ContentTypeFilter::Code).then_some(true),
         }
     }
@@ -433,7 +430,6 @@ pub struct PreviewViewModel {
     pub item_type: String,
     pub body_text: String,
     pub is_render_truncated: bool,
-    pub has_raw_formats: bool,
     #[serde(skip)]
     pub file_entries: Vec<FileEntryPreview>,
     pub ocr_text: Option<String>,

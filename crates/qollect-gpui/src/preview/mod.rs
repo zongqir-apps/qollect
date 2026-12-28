@@ -25,18 +25,9 @@ use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
 pub fn transform_rule_icon(rule: TransformRuleId) -> &'static str {
     match rule {
         TransformRuleId::TimestampConvert => "clock",
-        TransformRuleId::JsonPretty
-        | TransformRuleId::JsonCompact
-        | TransformRuleId::JsObjectToJson
-        | TransformRuleId::UrlQueryToJson => "braces",
-        TransformRuleId::Base64Decode | TransformRuleId::UnicodeDecode => "binary",
-        TransformRuleId::JwtDecode | TransformRuleId::TokenSanitize => "key-round",
+        TransformRuleId::JsonPretty | TransformRuleId::JsonCompact => "braces",
+        TransformRuleId::Base64Decode => "binary",
         TransformRuleId::UrlDecode => "link",
-        TransformRuleId::TerminalClean
-        | TransformRuleId::EnvStripExport
-        | TransformRuleId::WindowsPathPosix => "terminal",
-        TransformRuleId::LineNumbersStrip | TransformRuleId::GitShortHash => "file-code",
-        _ => "wand-sparkles",
     }
 }
 
@@ -51,10 +42,8 @@ impl QollectHudView {
     ) -> impl IntoElement {
         let item_id = preview.id.clone();
         let copy_id = preview.id.clone();
-        let plain_id = preview.id.clone();
         let del_id = preview.id.clone();
         let id_edit = preview.id.clone();
-        let id_email = preview.id.clone();
         let id_open = preview.id.clone();
         let id_reveal = preview.id.clone();
         let share_id = preview.id.clone();
@@ -78,14 +67,11 @@ impl QollectHudView {
         let inline_tf_cap = if is_compact { 2usize } else { 4usize };
         let overflow_tfs: Vec<_> = preview.available_transforms.iter().skip(inline_tf_cap).cloned().collect();
         let has_overflow_menu = !overflow_tfs.is_empty()
-            || (is_compact && (preview.has_raw_formats || can_ai_text || can_open || can_reveal || img_path_opt.is_some()));
+            || (is_compact && (can_ai_text || can_open || can_reveal || img_path_opt.is_some()));
 
-        let id_plain_menu = plain_id.clone();
         let id_open_menu = id_open.clone();
         let id_reveal_menu = id_reveal.clone();
         let img_menu = img_path_opt.clone();
-        let sum_menu = sum_str.clone();
-        let id_email_menu = id_email.clone();
 
         v_flex()
             .id("hud-preview-pane")
@@ -547,26 +533,6 @@ impl QollectHudView {
                                     )
                                 },
                             ))
-                            .when(!is_compact && preview.has_raw_formats, |row| {
-                                row.child(self.render_icon_btn_tip(
-                                    "btn-preview-plain",
-                                    "clipboard-type",
-                                    "复制纯文本（去除格式）",
-                                    false,
-                                    palette.icon_muted,
-                                    palette,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dispatch_intent(
-                                            PresenterAction::CopyItemOnly {
-                                                item_id: plain_id.clone(),
-                                                plain_text_only: true,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
                             .when(can_ai_text, |row| {
                                 row.child(self.render_icon_btn_sized(
                                     "btn-preview-ai-assistant",
@@ -610,9 +576,7 @@ impl QollectHudView {
                                             let r = cx
                                                 .background_executor()
                                                 .spawn(async move {
-                                                    qollect_core::async_rt::block_on(async move {
-                                                        p.load_full_item_content(&id).await
-                                                    })
+                                                    p.load_full_item_content_sync(&id)
                                                 })
                                                 .await;
                                             let _ = t.update_in(cx, |v, w, cx| match r {
@@ -638,31 +602,10 @@ impl QollectHudView {
                                     this.dispatch_intent(PresenterAction::RequestQuickNote, window, cx)
                                 }),
                             ))
-                            .when(!is_compact, |row| {
-                                row.child(self.render_icon_btn_tip(
-                                    "btn-preview-email",
-                                    "mail",
-                                    "发到邮箱",
-                                    false,
-                                    palette.icon_muted,
-                                    palette,
-                                    cx.listener({
-                                        let sum = sum_str.clone();
-                                        move |this, _, window, cx| {
-                                            this.open_email_modal_for_item(
-                                                id_email.clone(),
-                                                sum.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        }
-                                    }),
-                                ))
-                            })
                             .child(self.render_icon_btn_sized(
                                 "btn-preview-share",
-                                "share-2",
-                                "生成二维码 / 加密分享",
+                                "qr-code",
+                                "离线二维码分享",
                                 self.share_modal.is_some(),
                                 if self.share_modal.is_some() { palette.accent } else { palette.icon_muted },
                                 is_compact,
@@ -786,20 +729,9 @@ impl QollectHudView {
                         .into_any_element(),
                     );
                 }
-                if is_compact && preview.has_raw_formats {
-                    let pid = id_plain_menu.clone();
-                    rows.push(menu_btn(("preview-more-act", 1), "clipboard-type", "复制纯文本".into(), Box::new(move |t, w, cx| {
-                        t.dispatch_intent(PresenterAction::CopyItemOnly { item_id: pid.clone(), plain_text_only: true }, w, cx);
-                    }), cx).into_any_element());
-                }
                 if is_compact && can_ai_text {
                     rows.push(menu_btn(("preview-more-act", 2), "sparkles", "AI 生成标签".into(), Box::new(|t, w, cx| {
                         t.trigger_ai_tags_for_preview(w, cx);
-                    }), cx).into_any_element());
-                    let eid = id_email_menu.clone();
-                    let esum = sum_menu.clone();
-                    rows.push(menu_btn(("preview-more-act", 3), "mail", "发到邮箱".into(), Box::new(move |t, w, cx| {
-                        t.open_email_modal_for_item(eid.clone(), esum.clone(), w, cx);
                     }), cx).into_any_element());
                 }
                 if is_compact {
@@ -963,15 +895,13 @@ impl QollectHudView {
                                 palette.accent,
                                 palette,
                                 cx.listener(move |t, _, w, cx| {
-                                    let mgr = Arc::clone(t.presenter.manager());
+                                    let presenter = Arc::clone(&t.presenter);
                                     let txt = ocr_copy.clone();
                                     cx.spawn_in(w, async move |this, cx| {
                                         let _ = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                qollect_core::async_rt::block_on(async move {
-                                                    mgr.copy_plain_text(&txt).await
-                                                })
+                                                presenter.copy_plain_text_sync(&txt)
                                             })
                                             .await;
                                         let _ = this.update_in(cx, |v, w, cx| {
@@ -1015,12 +945,11 @@ impl QollectHudView {
                 cx,
                 |view, act, window, cx| match act {
                     FilePreviewAction::Open(p) => {
+                        let presenter = Arc::clone(&view.presenter);
                         cx.spawn_in(window, async move |this, cx| {
                             let res = cx
                                 .background_executor()
-                                .spawn(async move {
-                                    qollect_core::core::safe_open::open_local_file_safely(&p)
-                                })
+                                .spawn(async move { presenter.open_local_file_sync(&p) })
                                 .await;
                             if let Err(e) = res {
                                 let _ = this.update_in(cx, |v, w, cx| v.show_toast(e, w, cx));
@@ -1029,14 +958,11 @@ impl QollectHudView {
                         .detach();
                     }
                     FilePreviewAction::Reveal(p) => {
+                        let presenter = Arc::clone(&view.presenter);
                         cx.spawn_in(window, async move |this, cx| {
                             let res = cx
                                 .background_executor()
-                                .spawn(async move {
-                                    qollect_core::core::safe_open::reveal_path_in_explorer(
-                                        std::path::Path::new(&p),
-                                    )
-                                })
+                                .spawn(async move { presenter.reveal_local_path_sync(&p) })
                                 .await;
                             if let Err(e) = res {
                                 let _ = this.update_in(cx, |v, w, cx| v.show_toast(e, w, cx));
@@ -1045,15 +971,11 @@ impl QollectHudView {
                         .detach();
                     }
                     FilePreviewAction::CopyPath(p) => {
-                        let mgr = Arc::clone(view.presenter.manager());
+                        let presenter = Arc::clone(&view.presenter);
                         cx.spawn_in(window, async move |this, cx| {
                             let _ = cx
                                 .background_executor()
-                                .spawn(async move {
-                                    qollect_core::async_rt::block_on(async move {
-                                        mgr.copy_plain_text(&p).await
-                                    })
-                                })
+                                .spawn(async move { presenter.copy_plain_text_sync(&p) })
                                 .await;
                             let _ = this.update_in(cx, |v, w, cx| {
                                 v.show_toast("已复制文件路径".to_string(), w, cx)

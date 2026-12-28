@@ -12,8 +12,6 @@ pub mod preview;
 pub mod settings;
 pub mod theme;
 
-pub use modals::email_modal;
-
 pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
 pub use host::{
     HudShellHost, IDLE_MEMORY_TRIM_DELAY, NativeShellHost, RecordingShellHost,
@@ -65,8 +63,9 @@ mod tests {
     use crate::hud_view::QollectHudView;
     use crate::keymap::register_hud_keybindings;
 
-    const MAX_HUD_SHELL_NON_TEST_LOC: usize = 4_500;
-    const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_900;
+    const MAX_HUD_SHELL_NON_TEST_LOC: usize = 4_250;
+    const MAX_HUD_SINGLE_FILE_NON_TEST_LOC: usize = 1_000;
+    const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_800;
     const REAL_32X32_PNG: &[u8] = include_bytes!("../../qollect-host/assets/icon-32x32.png");
 
     fn ensure_tokio_reactor() -> &'static tokio::runtime::Runtime {
@@ -100,10 +99,7 @@ mod tests {
         }
 
         async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
-            Ok(ClipboardContent::Text {
-                plain: String::new(),
-                raw_formats: None,
-            })
+            Ok(ClipboardContent::Text(String::new()))
         }
 
         async fn set_content(&self, content: ClipboardContent) -> Result<(), ClipboardError> {
@@ -255,10 +251,17 @@ mod tests {
             "tao",
             "windows",
         ];
+        let prod_forbidden = ["qollect-core", "tokio"];
 
+        let mut in_prod_deps = false;
         for line in cargo_toml.lines() {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_prod_deps = trimmed == "[dependencies]"
+                    || (trimmed.starts_with("[target.") && trimmed.ends_with(".dependencies]"));
                 continue;
             }
             if let Some((dep_key, _)) = trimmed.split_once('=') {
@@ -269,26 +272,68 @@ mod tests {
                         "Architectural violation: qollect-gpui must not depend on '{dep_name}' (use qollect-host for OS FFI)"
                     );
                 }
+                if in_prod_deps {
+                    for banned in &prod_forbidden {
+                        assert!(
+                            dep_name != *banned && !dep_name.starts_with(&format!("{banned}-")),
+                            "Architectural violation: qollect-gpui production dependencies must not include '{dep_name}' (route through qollect-presenter)"
+                        );
+                    }
+                }
             }
         }
 
         let src_dir = manifest_dir.join("src");
-        let mut hud_prod_lines = 0usize;
-        for entry in std::fs::read_dir(&src_dir).expect("read qollect-gpui/src") {
-            let entry = entry.expect("dir entry");
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                let content = std::fs::read_to_string(&path).expect("read rust source");
-                let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
+        let assert_clean_prod = |path: &std::path::Path, non_test_body: &str| {
+            for (line_no, line) in non_test_body.lines().enumerate() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
                 assert!(
-                    !non_test_body.lines().any(|l| {
-                        let t = l.trim_start();
-                        !t.starts_with("//") && (t.contains("unsafe {") || t.contains("unsafe fn"))
-                    }),
-                    "Zero-unsafe violation in {}",
-                    path.display()
+                    !t.contains("unsafe {") && !t.contains("unsafe fn"),
+                    "Zero-unsafe violation in {}:{}",
+                    path.display(),
+                    line_no + 1
                 );
-                hud_prod_lines += non_test_body.lines().count();
+                assert!(
+                    !t.contains("qollect_core::"),
+                    "Layer-leak violation ('qollect_core::') in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
+                assert!(
+                    !t.contains("tokio::"),
+                    "Layer-leak violation ('tokio::') in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
+                assert!(
+                    !t.contains(".manager()"),
+                    "Layer-leak violation ('.manager()') in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
+            }
+        };
+
+        let mut hud_prod_lines = 0usize;
+        for dir in [src_dir.clone(), src_dir.join("hud_view")] {
+            for entry in std::fs::read_dir(&dir).expect("read qollect-gpui hud source dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).expect("read rust source");
+                    let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    assert_clean_prod(&path, non_test_body);
+                    let file_loc = non_test_body.lines().count();
+                    assert!(
+                        file_loc < MAX_HUD_SINGLE_FILE_NON_TEST_LOC,
+                        "Single-file HUD budget exceeded in {}: {file_loc} LOC >= {MAX_HUD_SINGLE_FILE_NON_TEST_LOC} LOC",
+                        path.display()
+                    );
+                    hud_prod_lines += file_loc;
+                }
             }
         }
         assert!(
@@ -305,14 +350,7 @@ mod tests {
                 if path.extension().and_then(|s| s.to_str()) == Some("rs") {
                     let content = std::fs::read_to_string(&path).expect("read subdir rust source");
                     let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                    assert!(
-                        !non_test_body.lines().any(|l| {
-                            let t = l.trim_start();
-                            !t.starts_with("//") && (t.contains("unsafe {") || t.contains("unsafe fn"))
-                        }),
-                        "Zero-unsafe violation in {}",
-                        path.display()
-                    );
+                    assert_clean_prod(&path, non_test_body);
                     sub_prod_lines += non_test_body.lines().count();
                 }
             }
@@ -517,7 +555,6 @@ mod tests {
         let presenter_for_win = Arc::clone(&rig.presenter);
         let shell_for_win = Arc::clone(&rig.shell_host);
         let host_dyn: Arc<dyn HudShellHost> = shell_for_win.clone();
-        let manager_for_win = Arc::clone(&rig.manager);
         let tray_for_win = tray_daemon.clone();
 
         let mut hud_opt = None;
@@ -530,7 +567,6 @@ mod tests {
                 view.clone(),
                 host_dyn,
                 None,
-                manager_for_win,
                 Some("Alt+X".to_string()),
                 tray_for_win,
                 None,

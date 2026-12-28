@@ -3,7 +3,7 @@ name = "qollect-gpui"
 version.workspace = true
 edition = "2024"
 license.workspace = true
-description = "Thin disposable native GPU UI shell (<2,500 LOC, #![forbid(unsafe_code)]) for Qollect powered by gpui-kit"
+description = "Thin native GPU UI shell (#![forbid(unsafe_code)]) for Qollect powered by gpui-kit"
 
 [lib]
 name = "qollect_gpui"
@@ -14,13 +14,11 @@ name = "qollect-gpui"
 path = "src/main.rs"
 
 [dependencies]
-qollect-core = { path = "../qollect-core", default-features = false }
 qollect-presenter = { path = "../qollect-presenter" }
 qollect-host = { path = "../qollect-host" }
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["x11"] }
@@ -29,6 +27,8 @@ gpui-kit = { version = "1.1.0", default-features = false, features = ["x11"] }
 embed-resource = "3"
 
 [dev-dependencies]
+qollect-core = { path = "../qollect-core", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 gpui-kit = { version = "1.1.0", features = ["test-support"] }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }

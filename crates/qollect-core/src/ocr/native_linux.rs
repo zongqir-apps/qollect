@@ -1,7 +1,7 @@
 use super::super::{provider::OcrProvider, OcrError, OcrResult};
 use async_trait::async_trait;
 
-/// Linux has no built-in OCR API. This stub directs users to use Tesseract (Local provider).
+/// Linux has no built-in OS OCR API.
 pub struct LinuxNativeOcr;
 
 impl LinuxNativeOcr {
@@ -14,13 +14,13 @@ impl LinuxNativeOcr {
 impl OcrProvider for LinuxNativeOcr {
     async fn recognize(&self, _image_path: &str) -> Result<OcrResult, OcrError> {
         Err(OcrError::EngineError(
-            "Native OCR is not available on Linux. Please use the Local (Tesseract) provider instead.".to_string(),
+            "Native OCR is not available on Linux.".to_string(),
         ))
     }
 
     async fn recognize_bytes(&self, _image_data: &[u8]) -> Result<OcrResult, OcrError> {
         Err(OcrError::EngineError(
-            "Native OCR is not available on Linux. Please use the Local (Tesseract) provider instead.".to_string(),
+            "Native OCR is not available on Linux.".to_string(),
         ))
     }
 

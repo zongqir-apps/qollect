@@ -2,19 +2,15 @@ pub mod ai;
 pub mod async_rt;
 pub mod collector;
 pub mod config;
-pub mod copy_on_select;
 pub mod core;
 pub mod crash_log;
-pub mod email;
 pub mod events;
 pub mod http_client;
-pub mod input_capture;
 pub mod locale;
 pub mod ocr;
 pub mod platform;
 pub mod repository;
 pub mod share;
-pub mod startup_metrics;
 pub mod updater;
 
 #[cfg(test)]
@@ -27,8 +23,8 @@ mod boundary_tests {
 
     use crate::ai::AIConfig;
     use crate::core::clipboard_manager::ClipboardManager;
-    use crate::core::models::{ClipboardContent, WindowMetadata};
-    use crate::events::{CoreEvent, RecordingEventSink};
+    use crate::core::models::{ClipboardContent, ClipboardItem, WindowMetadata};
+    use crate::events::{CoreEvent, CoreEventSink, RecordingEventSink};
     use crate::platform::clipboard_trait::{
         ClipboardCallback, ClipboardError, PlatformClipboard,
     };
@@ -44,10 +40,7 @@ mod boundary_tests {
         }
 
         async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
-            Ok(ClipboardContent::Text {
-                plain: "dummy".to_string(),
-                raw_formats: None,
-            })
+            Ok(ClipboardContent::Text("dummy".to_string()))
         }
 
         async fn set_content(&self, _content: ClipboardContent) -> Result<(), ClipboardError> {
@@ -69,7 +62,7 @@ mod boundary_tests {
     }
 
     /// Compile/test-time architectural firewall: `qollect-core` must NEVER pull in GUI,
-    /// WebView, or windowing frameworks (`tauri`, `webview2`, `gpui`, `winit`, `rfd`, `drag`, etc.).
+    /// WebView, windowing frameworks, or previously removed bloated dependencies.
     #[test]
     fn enforces_zero_gui_dependency_firewall() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -92,6 +85,11 @@ mod boundary_tests {
             "iced",
             "slint",
             "dioxus",
+            "lettre",
+            "zstd",
+            "uiautomation",
+            "x11rb",
+            "aes-gcm",
         ];
 
         for line in cargo_toml.lines() {
@@ -104,7 +102,7 @@ mod boundary_tests {
                 for banned in &forbidden {
                     assert!(
                         dep_name != *banned && !dep_name.starts_with(&format!("{banned}-")),
-                        "Architectural violation: qollect-core Cargo.toml must never depend on GUI crate '{dep_name}'"
+                        "Architectural violation: qollect-core Cargo.toml must never depend on '{dep_name}'"
                     );
                 }
             }
@@ -145,14 +143,13 @@ mod boundary_tests {
             is_self: false,
         };
 
-        let item_id = manager
-            .record_input_snapshot(
-                "Rust GPUI headless qollect-core architecture verification".to_string(),
-                meta,
-            )
-            .await
-            .expect("record_input_snapshot");
-        assert!(!item_id.is_empty());
+        let item = ClipboardItem::new_text(
+            "Rust GPUI headless qollect-core architecture verification".to_string(),
+            meta,
+        );
+        let item_id = item.id.clone();
+        manager.insert_item(&item).await.expect("insert_item");
+        sink.emit(CoreEvent::ClipboardChanged);
 
         let recent = manager.get_recent(10).await.expect("get_recent");
         assert_eq!(recent.len(), 1);
