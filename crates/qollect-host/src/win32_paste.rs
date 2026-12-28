@@ -180,6 +180,11 @@ pub fn start_external_window_tracker() {
     imp_win32::start_foreground_hook();
 }
 
+pub fn stop_external_window_tracker() {
+    #[cfg(target_os = "windows")]
+    imp_win32::stop_foreground_hook();
+}
+
 pub fn spawn_foreground_auto_paste() {
     #[cfg(target_os = "windows")]
     {
@@ -212,15 +217,19 @@ mod imp_win32 {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LSHIFT, VK_V,
+        VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
         GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic,
-        IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow, TranslateMessage,
-        EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GUITHREADINFO, MSG, SW_RESTORE,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
+        IsWindow, IsWindowVisible, PeekMessageW, PostThreadMessageW, SetForegroundWindow,
+        ShowWindow, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GUITHREADINFO,
+        MSG, PM_NOREMOVE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+        WS_EX_TOOLWINDOW,
     };
+
+    static FOREGROUND_HOOK_TID: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
 
     use super::{
         compute_paste_strategy, is_ignored_shell_class, push_mru_entry, PasteShortcut,
@@ -336,6 +345,7 @@ mod imp_win32 {
 
         record_foreground();
         std::thread::spawn(|| unsafe {
+            FOREGROUND_HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
@@ -346,6 +356,7 @@ mod imp_win32 {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
             if hook.is_invalid() {
+                FOREGROUND_HOOK_TID.store(0, Ordering::SeqCst);
                 return;
             }
             let mut msg = MSG::default();
@@ -354,7 +365,22 @@ mod imp_win32 {
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWinEvent(hook);
+            FOREGROUND_HOOK_TID.store(0, Ordering::SeqCst);
         });
+    }
+
+    pub fn stop_foreground_hook() {
+        let tid = FOREGROUND_HOOK_TID.swap(0, Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    tid,
+                    WM_QUIT,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
     }
 
     fn query_hwnd_exe_basename(hwnd: HWND) -> Option<String> {
@@ -440,32 +466,94 @@ mod imp_win32 {
             return;
         };
 
-        let root_hwnd = HWND(entry.hwnd as *mut _);
-        let exe_name = query_hwnd_exe_basename(root_hwnd);
-        let (settle_ms, shortcut) = compute_paste_strategy(exe_name.as_deref());
+        let root_hwnd_raw = entry.hwnd;
+        let focus_hwnd_raw = entry.focus_hwnd;
+        let Ok((settle_ms, shortcut)) = tokio::task::spawn_blocking(move || {
+            let root_hwnd = HWND(root_hwnd_raw as *mut _);
+            let exe_name = query_hwnd_exe_basename(root_hwnd);
+            let strategy = compute_paste_strategy(exe_name.as_deref());
 
-        unsafe {
-            if IsIconic(root_hwnd).as_bool() {
-                let _ = ShowWindow(root_hwnd, SW_RESTORE);
-            }
-            let cur_tid = GetCurrentThreadId();
-            let dst_tid = GetWindowThreadProcessId(root_hwnd, None);
-            let attached = dst_tid != 0
-                && dst_tid != cur_tid
-                && AttachThreadInput(cur_tid, dst_tid, true).as_bool();
-            let _ = SetForegroundWindow(root_hwnd);
-            if entry.focus_hwnd != 0 {
-                let child = HWND(entry.focus_hwnd as *mut _);
-                if IsWindow(Some(child)).as_bool() && IsChild(root_hwnd, child).as_bool() {
-                    let _ = SetFocus(Some(child));
+            unsafe {
+                // Initialize this blocking worker thread's Win32 message queue before calling
+                // AttachThreadInput (which requires both threads to own message queues).
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+
+                if IsIconic(root_hwnd).as_bool() {
+                    let _ = ShowWindow(root_hwnd, SW_RESTORE);
+                }
+                let cur_tid = GetCurrentThreadId();
+                let dst_tid = GetWindowThreadProcessId(root_hwnd, None);
+                let attached = dst_tid != 0
+                    && dst_tid != cur_tid
+                    && AttachThreadInput(cur_tid, dst_tid, true).as_bool();
+                let _ = SetForegroundWindow(root_hwnd);
+                if focus_hwnd_raw != 0 {
+                    let child = HWND(focus_hwnd_raw as *mut _);
+                    if IsWindow(Some(child)).as_bool() && IsChild(root_hwnd, child).as_bool() {
+                        let _ = SetFocus(Some(child));
+                    }
+                }
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, dst_tid, false);
                 }
             }
-            if attached {
-                let _ = AttachThreadInput(cur_tid, dst_tid, false);
-            }
-        }
+            strategy
+        })
+        .await
+        else {
+            return;
+        };
 
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+
+        // Wait for physical modifier keys (e.g. Shift/Alt/Ctrl/Win from trigger chords)
+        // to be released so SendInput(Ctrl+V) is not corrupted into system shortcuts.
+        for _ in 0..30 {
+            let any_mod = crate::window_ctl::is_win32_vk_pressed(VK_SHIFT.0 as u32)
+                || crate::window_ctl::is_win32_vk_pressed(VK_CONTROL.0 as u32)
+                || crate::window_ctl::is_win32_vk_pressed(VK_MENU.0 as u32)
+                || crate::window_ctl::is_win32_vk_pressed(VK_LWIN.0 as u32)
+                || crate::window_ctl::is_win32_vk_pressed(VK_RWIN.0 as u32);
+            if !any_mod {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // If Alt or Win is still physically held after 450ms, abort SendInput so injecting
+        // paste chords cannot trigger OS/system shortcuts.
+        let system_mod_held = crate::window_ctl::is_win32_vk_pressed(VK_MENU.0 as u32)
+            || crate::window_ctl::is_win32_vk_pressed(VK_LWIN.0 as u32)
+            || crate::window_ctl::is_win32_vk_pressed(VK_RWIN.0 as u32);
+        if system_mod_held {
+            return;
+        }
+
+        // Verify target window actually gained foreground focus (guards against UIPI refusal or user focus switch).
+        let fg_matches = unsafe {
+            let root_hwnd = HWND(root_hwnd_raw as *mut _);
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                false
+            } else {
+                let fg_root = GetAncestor(fg, GA_ROOT);
+                let fg_eff = if fg_root.is_invalid() { fg } else { fg_root };
+                if fg_eff == root_hwnd {
+                    true
+                } else {
+                    let mut fg_pid = 0u32;
+                    let mut dst_pid = 0u32;
+                    GetWindowThreadProcessId(fg_eff, Some(&mut fg_pid));
+                    GetWindowThreadProcessId(root_hwnd, Some(&mut dst_pid));
+                    fg_pid != 0 && fg_pid == dst_pid
+                }
+            }
+        };
+        if !fg_matches {
+            return;
+        }
+
         inject_paste_chord(shortcut);
     }
 }

@@ -6,6 +6,9 @@
 
 extern crate gpui_kit as gpui;
 
+#[global_allocator]
+static GLOBAL: qollect_host::MiMalloc = qollect_host::MiMalloc;
+
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -102,15 +105,22 @@ fn main() {
             qollect_gpui::theme::apply_theme_mode(&initial_theme_mode, None, cx);
             register_hud_keybindings(cx);
 
+            let ui_prefs = qollect_presenter::load_ui_layout_prefs(manager.data_dir());
             let initial_density = presenter.snapshot().density;
-            let (win_w, win_h) = window_size_for_density(initial_density);
+            let (win_w, win_h) = match initial_density {
+                qollect_presenter::WindowDensity::Normal => (
+                    ui_prefs.normal_width.unwrap_or(480.0).clamp(360.0, 1280.0),
+                    ui_prefs.normal_height.unwrap_or(560.0).clamp(400.0, 1080.0),
+                ),
+                qollect_presenter::WindowDensity::Mini => window_size_for_density(initial_density),
+            };
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(300.), px(380.))),
                 titlebar: None,
-                window_background: WindowBackgroundAppearance::MicaBackdrop,
+                window_background: WindowBackgroundAppearance::Transparent,
                 kind: WindowKind::Normal,
                 focus: initial_visible,
                 show: initial_visible,

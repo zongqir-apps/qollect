@@ -1,15 +1,16 @@
 //! Lightweight native AI Assistant floating modal (`提炼 / 总结 / 润色 / 翻译 / 回复 / 自定义指令`).
 //! Zero HTTP logic in UI: delegates cleanly to `ClipboardManager::run_ai_assistant_action`.
 
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{StyledExt as _, input::TextareaState};
 use gpui_kit::component::{
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, MouseButton, Subscription, Window, div, px};
 
+use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
 use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha};
 
 pub const AI_PRESETS: &[(&str, &str)] = &[
@@ -25,7 +26,9 @@ pub struct AiModalState {
     pub item_id: String,
     pub source_text: String,
     pub active_preset: &'static str,
+    pub last_custom_prompt: Option<String>,
     pub prompt_input: Entity<InputState>,
+    pub output_textarea: Entity<TextareaState>,
     pub _sub: Subscription,
     pub is_loading: bool,
     pub output: Option<String>,
@@ -37,8 +40,9 @@ pub enum AiModalEvent {
     Close,
     RunPreset(&'static str),
     RunCustom,
+    Retry,
     CopyOutput,
-    PasteOutput,
+    ReplaceOriginal,
     SaveAsFavorite,
 }
 
@@ -54,22 +58,32 @@ impl AiModalState {
         let prompt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入自定义指令，回车运行（如：改写成更委婉的语气）...")
         });
+        let output_textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
         let sub = cx.subscribe_in(&prompt_input, window, move |this, _, ev: &InputEvent, w, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 on_enter(this, w, cx);
             }
         });
+        prompt_input.update(cx, |i, cx| i.focus(window, cx));
         Self {
             seq,
             item_id,
             source_text,
             active_preset: "extract",
+            last_custom_prompt: None,
             prompt_input,
+            output_textarea,
             _sub: sub,
             is_loading: false,
             output: None,
             error: None,
         }
+    }
+
+    pub fn set_output(&mut self, text: Option<String>, window: &mut Window, cx: &mut gpui_kit::App) {
+        let v = text.clone().unwrap_or_default();
+        self.output = text;
+        self.output_textarea.update(cx, |ta, cx| ta.set_value(v, window, cx));
     }
 }
 
@@ -83,16 +97,20 @@ where
     F: Fn(&mut V, AiModalEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
     let on_bg = on_event.clone();
+    let on_esc = on_event.clone();
+    let on_ctrl_enter = on_event.clone();
     let on_x = on_event.clone();
     let on_custom = on_event.clone();
+    let on_retry = on_event.clone();
     let on_copy = on_event.clone();
-    let on_paste = on_event.clone();
+    let on_replace = on_event.clone();
     let on_save = on_event.clone();
 
     let source_preview: String = modal.source_text.chars().take(80).collect();
 
     div()
         .id("hud-ai-modal-backdrop")
+        .key_context(HUD_QUICK_NOTE_CONTEXT)
         .occlude()
         .absolute()
         .inset_0()
@@ -102,6 +120,14 @@ where
         .items_center()
         .justify_center()
         .px(px(14.))
+        .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| {
+            cx.stop_propagation();
+            on_esc(v, AiModalEvent::Close, w, cx);
+        }))
+        .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| {
+            cx.stop_propagation();
+            on_ctrl_enter(v, AiModalEvent::RunCustom, w, cx);
+        }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| {
             cx.stop_propagation();
             on_bg(v, AiModalEvent::Close, w, cx);
@@ -113,7 +139,8 @@ where
                 .occlude()
                 .w_full()
                 .max_w(px(410.))
-                .max_h(px(480.))
+                .max_h(px(415.))
+                .overflow_y_scroll()
                 .p(px(14.))
                 .gap(px(10.))
                 .rounded(px(12.))
@@ -196,18 +223,21 @@ where
                 .child(
                     div()
                         .id("ai-result-canvas")
-                        .w_full().min_h(px(130.)).max_h(px(220.)).p(px(10.)).rounded(px(8.))
+                        .w_full().h(px(150.)).p(px(8.)).rounded(px(8.))
                         .bg(palette.input_bg).border_1().border_color(palette.hairline)
-                        .overflow_y_scroll()
+                        .overflow_hidden()
                         .child(if modal.is_loading {
                             h_flex().w_full().py(px(30.)).justify_center().items_center().gap(px(6.))
                                 .child(lucide_icon("loader-circle", 15.0, palette.accent))
                                 .child(div().text_size(px(12.)).text_color(palette.text_secondary).child("AI 思考中..."))
                                 .into_any_element()
                         } else if let Some(ref err) = modal.error {
-                            div().text_size(px(11.5)).text_color(palette.danger_fg).child(err.clone()).into_any_element()
-                        } else if let Some(ref out) = modal.output {
-                            div().text_size(px(12.5)).line_height(px(19.)).text_color(palette.text_primary).child(out.clone()).into_any_element()
+                            v_flex().w_full().gap(px(8.))
+                                .child(div().text_size(px(11.5)).text_color(palette.danger_fg).child(err.clone()))
+                                .child(h_flex().child(foot_btn("btn-ai-retry", "重试", false, palette, cx, move |v, w, cx| on_retry(v, AiModalEvent::Retry, w, cx))))
+                                .into_any_element()
+                        } else if modal.output.is_some() {
+                            Textarea::new(&modal.output_textarea).appearance(false).bordered(false).h_full().into_any_element()
                         } else {
                             div().text_size(px(11.5)).text_color(palette.text_tertiary).child("点击上方任一快捷预设，或输入自定义指令立即处理。").into_any_element()
                         }),
@@ -215,9 +245,9 @@ where
                 .when(modal.output.is_some(), |col| {
                     col.child(
                         h_flex().w_full().justify_end().gap(px(6.))
+                            .child(foot_btn("btn-ai-replace", "替换原文", false, palette, cx, move |v, w, cx| on_replace(v, AiModalEvent::ReplaceOriginal, w, cx)))
                             .child(foot_btn("btn-ai-save-fav", "存为收藏", false, palette, cx, move |v, w, cx| on_save(v, AiModalEvent::SaveAsFavorite, w, cx)))
-                            .child(foot_btn("btn-ai-copy", "复制结果", false, palette, cx, move |v, w, cx| on_copy(v, AiModalEvent::CopyOutput, w, cx)))
-                            .child(foot_btn("btn-ai-paste", "直接粘贴", true, palette, cx, move |v, w, cx| on_paste(v, AiModalEvent::PasteOutput, w, cx))),
+                            .child(foot_btn("btn-ai-copy", "复制结果", true, palette, cx, move |v, w, cx| on_copy(v, AiModalEvent::CopyOutput, w, cx))),
                     )
                 }),
         )

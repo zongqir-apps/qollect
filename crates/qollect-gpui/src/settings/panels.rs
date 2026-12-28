@@ -29,15 +29,15 @@ impl SettingsWindowView {
                     .w_full()
                     .gap(px(12.))
                     .child(choice_row(
-                        "界面语言",
-                        "切换界面显示语言（保存后立即生效）",
+                        "托盘与时间格式语言",
+                        "切换系统托盘菜单与相对时间语言（主界面固定中文）",
                         &[("zh-CN", "简体中文"), ("en-US", "English")],
                         if self.general.language.starts_with("en") { "en-US" } else { "zh-CN" },
                         p,
                         cx,
                         |this, val, window, cx| {
                             this.general.language = val.to_string();
-                            this.save_general_now("界面语言已更新", window, cx);
+                            this.save_general_now("语言偏好已更新", window, cx);
                         },
                     ))
                     .child(hairline(p))
@@ -75,6 +75,19 @@ impl SettingsWindowView {
                         |this, window, cx| {
                             this.general.auto_paste_on_double_click = !this.general.auto_paste_on_double_click;
                             this.save_general_now("自动粘贴设置已保存", window, cx);
+                        },
+                    ))
+                    .child(hairline(p))
+                    .child(toggle_row(
+                        "st-startup-fav",
+                        "启动时默认打开收藏夹视图",
+                        "开启后首次启动直接停留在收藏夹，关闭则默认进入历史时间流",
+                        self.general.startup_favorites_view_enabled,
+                        p,
+                        cx,
+                        |this, window, cx| {
+                            this.general.startup_favorites_view_enabled = !this.general.startup_favorites_view_enabled;
+                            this.save_general_now("默认启动视图已保存", window, cx);
                         },
                     )),
             ))
@@ -401,6 +414,33 @@ impl SettingsWindowView {
                                 .child(div().text_size(px(12.5)).text_color(p.text_primary).child("压缩整理数据库"))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("执行 WAL Checkpoint + VACUUM，回收已删除条目空间")))
                             .child(action_pill("st-compact-db", "立即压缩", true, p, cx, |t, w, cx| t.compact_db(w, cx))),
+                    )
+                    .child(hairline(p))
+                    .child(
+                        h_flex().w_full().justify_between().items_center().gap(px(8.))
+                            .child(v_flex().gap(px(2.))
+                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child("备份与迁移（JSON）"))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("导出至数据目录/backups，或从最新备份去重导入")))
+                            .child(
+                                h_flex().gap(px(6.))
+                                    .child(action_pill("st-export-json", "导出备份", false, p, cx, |t, w, cx| t.export_backup_json(w, cx)))
+                                    .child(action_pill("st-import-json", "导入最新备份", false, p, cx, |t, w, cx| t.import_latest_backup_json(w, cx))),
+                            ),
+                    )
+                    .child(hairline(p))
+                    .child(
+                        h_flex().w_full().justify_between().items_center().gap(px(8.))
+                            .child(v_flex().gap(px(2.))
+                                .child(div().text_size(px(12.5)).text_color(p.danger_fg).child("清空全部数据"))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("永久清除本地全部剪贴板历史、收藏与图片缓存（需二次确认）")))
+                            .child(
+                                div().id("st-clear-all").h(px(28.)).px(px(12.)).rounded(px(99.))
+                                    .bg(if self.clear_all_armed { p.danger_fg } else { p.danger_hover_bg })
+                                    .text_color(if self.clear_all_armed { p.text_on_accent } else { p.danger_fg })
+                                    .text_size(px(11.5)).font_semibold().flex().items_center().justify_center().cursor_pointer()
+                                    .on_click(cx.listener(|t, _, w, cx| t.arm_or_confirm_clear_all_data(w, cx)))
+                                    .child(if self.clear_all_armed { "再点一次确认清空" } else { "清空全部数据" }),
+                            ),
                     ),
             ))
             .child(card_shell(
@@ -408,7 +448,12 @@ impl SettingsWindowView {
                 v_flex().w_full().gap(px(10.))
                     .child(toggle_row("st-clean-en", "自动清理超期历史", "收藏项永久受保护，不会被自动清理删除", self.general.auto_cleanup_enabled, p, cx, |t, w, cx| {
                         t.general.auto_cleanup_enabled = !t.general.auto_cleanup_enabled;
-                        t.save_cleanup_policy(w, cx);
+                        let msg = if t.general.auto_cleanup_enabled {
+                            "已开启自动清理超期历史"
+                        } else {
+                            "已关闭自动清理超期历史"
+                        };
+                        t.save_general_now(msg, w, cx);
                     }))
                     .child(h_flex().w_full().gap(px(8.))
                         .child(div().flex_1().child(labeled_input("最大保留条数", &self.cleanup_max_items_input, "st-clean-max", p)))

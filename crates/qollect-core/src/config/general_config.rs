@@ -185,7 +185,7 @@ impl Default for GeneralConfig {
             toggle_window_shortcut: default_toggle_window_shortcut(),
             history_tag_shortcut_enabled: default_history_tag_shortcut_enabled(),
             workbench_panel_enabled: true,
-            auto_paste_on_double_click: false,
+            auto_paste_on_double_click: true,
             copy_qollect_source_items: default_copy_qollect_source_items(),
             auto_cleanup_enabled: true,
             cleanup_max_items: 50000,

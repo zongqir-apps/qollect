@@ -1,0 +1,50 @@
+name: Warm GPUI Rust Cache
+
+on:
+  push:
+    branches:
+      - dev-fav
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'crates/*/Cargo.toml'
+      - '.github/workflows/warm-cache-gpui.yml'
+      - '.github/workflows/release-gpui.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: warm-cache-gpui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-gpui-cache:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Disable Windows Defender on workspace
+        shell: powershell
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath (Get-Location).Path -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "qollect-gpui-windows-release"
+          save-if: true
+
+      - name: Prebuild release dependencies (host tests + gpui binary)
+        run: |
+          cargo test --manifest-path Cargo.toml --release -p qollect-host --lib --no-run
+          cargo build --manifest-path Cargo.toml --release -p qollect-gpui --bin qollect-gpui

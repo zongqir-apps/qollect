@@ -4,20 +4,21 @@
 
 mod panels;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
-    input::InputState,
+    input::{InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, SharedString, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
-    px, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, SharedString,
+    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+    WindowOptions, div, px, size,
 };
 use parking_lot::Mutex;
 use qollect_core::ai::{AIConfig, AIProvider, AIService};
@@ -70,6 +71,7 @@ pub struct SettingsRuntimeHandles {
     pub chat_capture: Arc<ChatContextCaptureState>,
     pub tray_daemon: Option<TrayDaemonHandle>,
     active_window: Arc<Mutex<Option<AnyWindowHandle>>>,
+    opening: Arc<AtomicBool>,
     hud_window: Arc<Mutex<Option<AnyWindowHandle>>>,
 }
 
@@ -88,12 +90,17 @@ impl SettingsRuntimeHandles {
             chat_capture,
             tray_daemon,
             active_window: Arc::new(Mutex::new(None)),
+            opening: Arc::new(AtomicBool::new(false)),
             hud_window: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn bind_hud_window(&self, handle: AnyWindowHandle) {
         *self.hud_window.lock() = Some(handle);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.opening.load(Ordering::SeqCst) || self.active_window.lock().is_some()
     }
 
     pub fn activate_hud_window(&self, cx: &mut App) {
@@ -117,6 +124,13 @@ impl SettingsRuntimeHandles {
             }
             *self.active_window.lock() = None;
         }
+        if self
+            .opening
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
 
         let handles = self.clone();
         let bounds = Bounds::centered(
@@ -128,7 +142,7 @@ impl SettingsRuntimeHandles {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(620.), px(460.))),
             titlebar: None,
-            window_background: WindowBackgroundAppearance::MicaBackdrop,
+            window_background: WindowBackgroundAppearance::Transparent,
             kind: WindowKind::Normal,
             focus: true,
             show: true,
@@ -140,22 +154,41 @@ impl SettingsRuntimeHandles {
         };
 
         let active_slot = Arc::clone(&self.active_window);
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            *active_slot.lock() = Some(window.window_handle());
+        let opening_flag = Arc::clone(&self.opening);
+        let opening_err = Arc::clone(&self.opening);
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            crate::host::apply_window_rounding_for_gpui_window(window, cx.theme().is_dark());
+            let my_handle = window.window_handle();
+            *active_slot.lock() = Some(my_handle);
+            opening_flag.store(false, Ordering::SeqCst);
             let slot_close = Arc::clone(&active_slot);
-            window.on_window_should_close(cx, move |_, _| {
-                *slot_close.lock() = None;
+            let view = cx.new(|cx| SettingsWindowView::new(handles, my_handle, window, cx));
+            let view_close = view.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = view_close.update(cx, |v, _| v.cancel_shortcut_recording());
+                let mut slot = slot_close.lock();
+                if *slot == Some(my_handle) {
+                    *slot = None;
+                }
                 true
             });
-            cx.new(|cx| SettingsWindowView::new(handles, window, cx))
+            view
+        });
+        cx.spawn(async move |_| {
+            if let Err(err) = task.await {
+                opening_err.store(false, Ordering::SeqCst);
+                eprintln!("[qollect-gpui] failed to open settings window: {err}");
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
     }
 }
 
 pub(super) struct SettingsWindowView {
     pub(super) handles: SettingsRuntimeHandles,
+    window_handle: AnyWindowHandle,
     focus_handle: FocusHandle,
+    _activation_sub: Subscription,
     pub(super) active_tab: SettingsTab,
     pub(super) general: GeneralConfig,
     pub(super) autostart_actual: bool,
@@ -167,10 +200,13 @@ pub(super) struct SettingsWindowView {
     pub(super) storage_count: i64,
     pub(super) storage_bytes: u64,
     pub(super) recording_shortcut: bool,
+    pub(super) clear_all_armed: bool,
+    clear_all_seq: u64,
     pub(super) toast: Option<(SharedString, bool)>,
     toast_seq: u64,
     // Form input entities
     pub(super) shortcut_input: Entity<InputState>,
+    _shortcut_sub: Subscription,
     pub(super) cleanup_max_items_input: Entity<InputState>,
     pub(super) cleanup_max_days_input: Entity<InputState>,
     // Email inputs
@@ -196,9 +232,23 @@ pub(super) struct SettingsWindowView {
 
 const STORED_SECRET_PH: &str = "已保存密钥（留空保持不变，输入即覆盖）";
 
+impl Drop for SettingsWindowView {
+    fn drop(&mut self) {
+        if self.recording_shortcut {
+            self.recording_shortcut = false;
+            self.restore_current_hotkey();
+        }
+        let mut slot = self.handles.active_window.lock();
+        if *slot == Some(self.window_handle) {
+            *slot = None;
+        }
+    }
+}
+
 impl SettingsWindowView {
     pub fn new(
         handles: SettingsRuntimeHandles,
+        window_handle: AnyWindowHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -243,12 +293,34 @@ impl SettingsWindowView {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording_shortcut {
+                this.cancel_shortcut_recording();
+                cx.notify();
+            }
+        });
+        let shortcut_input = mk("alt+x", general.toggle_window_shortcut.clone(), window, cx);
+        let shortcut_sub = cx.subscribe_in(&shortcut_input, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::PressEnter { .. } => this.apply_hotkey(window, cx),
+                InputEvent::Focus => {
+                    if this.recording_shortcut {
+                        this.cancel_shortcut_recording();
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+        });
 
         Self {
             handles,
+            window_handle,
             focus_handle,
+            _activation_sub: activation_sub,
             active_tab: SettingsTab::General,
-            shortcut_input: mk("alt+x", general.toggle_window_shortcut.clone(), window, cx),
+            shortcut_input,
+            _shortcut_sub: shortcut_sub,
             cleanup_max_items_input: mk("50000", general.cleanup_max_items.to_string(), window, cx),
             cleanup_max_days_input: mk("90", general.cleanup_max_age_days.to_string(), window, cx),
             email_host: mk("smtp.exmail.qq.com", email.smtp_host.clone(), window, cx),
@@ -275,6 +347,8 @@ impl SettingsWindowView {
             storage_count,
             storage_bytes,
             recording_shortcut: false,
+            clear_all_armed: false,
+            clear_all_seq: 0,
             toast: None,
             toast_seq: 0,
         }
@@ -314,14 +388,30 @@ impl SettingsWindowView {
     pub(super) fn toggle_shortcut_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording_shortcut = !self.recording_shortcut;
         if self.recording_shortcut {
+            // Temporarily pause the active OS hotkey so pressing the current chord is captured here
+            // instead of hiding/showing the HUD.
+            if let Some(ref daemon) = self.handles.tray_daemon {
+                let _ = daemon.rebind_hotkey_sync(None);
+            }
             self.focus_handle.focus(window, cx);
             self.show_toast("请直接按下目标组合键（Esc 取消）", window, cx);
+        } else {
+            self.restore_current_hotkey();
         }
         cx.notify();
     }
 
+    fn restore_current_hotkey(&self) {
+        if let Some(ref daemon) = self.handles.tray_daemon {
+            let parsed = resolve_startup_hotkey(
+                self.general.toggle_window_shortcut_enabled,
+                &self.general.toggle_window_shortcut,
+            );
+            let _ = daemon.rebind_hotkey_sync(parsed);
+        }
+    }
+
     pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.general.copy_qollect_source_items = false;
         self.general.validate();
         let cfg = self.general.clone();
         qollect_core::platform::clipboard_trait::set_ignore_sensitive_clipboard(
@@ -369,21 +459,65 @@ impl SettingsWindowView {
         }
     }
 
+    pub(super) fn cancel_shortcut_recording(&mut self) {
+        if self.recording_shortcut {
+            self.recording_shortcut = false;
+            self.restore_current_hotkey();
+        }
+    }
+
     pub(super) fn apply_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_recording = self.recording_shortcut;
+        self.recording_shortcut = false;
         let raw = self.shortcut_input.read(cx).value().trim().to_ascii_lowercase();
         if raw.is_empty() {
-            self.show_toast("快捷键不能为空（例如 alt+x）", window, cx);
+            if was_recording {
+                self.restore_current_hotkey();
+            }
+            self.show_error_toast("快捷键不能为空（例如 alt+x）", window, cx);
             return;
         }
         let parsed = resolve_startup_hotkey(self.general.toggle_window_shortcut_enabled, &raw);
         if self.general.toggle_window_shortcut_enabled && parsed.is_none() {
-            self.show_toast(format!("不支持或系统保留的快捷键: {raw}"), window, cx);
+            if was_recording {
+                self.restore_current_hotkey();
+            }
+            self.show_error_toast(format!("不支持或系统保留的快捷键: {raw}"), window, cx);
             return;
         }
-        self.general.toggle_window_shortcut = raw.clone();
-        if let Some(ref daemon) = self.handles.tray_daemon {
-            daemon.rebind_hotkey(parsed);
+        if let Some(daemon) = self.handles.tray_daemon.clone() {
+            let fallback = resolve_startup_hotkey(
+                self.general.toggle_window_shortcut_enabled,
+                &self.general.toggle_window_shortcut,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let r = daemon.rebind_hotkey_sync(parsed);
+                        if r.is_err() {
+                            let _ = daemon.rebind_hotkey_sync(fallback);
+                        }
+                        r
+                    })
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| match res {
+                    Ok(()) => {
+                        view.general.toggle_window_shortcut = raw;
+                        view.save_general_now("全局快捷键已保存并实时生效", window, cx);
+                    }
+                    Err(err) => {
+                        view.shortcut_input.update(cx, |i, cx| {
+                            i.set_value(view.general.toggle_window_shortcut.clone(), window, cx);
+                        });
+                        view.show_error_toast(err, window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
         }
+        self.general.toggle_window_shortcut = raw;
         self.save_general_now("全局快捷键已保存并实时生效", window, cx);
     }
 
@@ -407,18 +541,20 @@ impl SettingsWindowView {
                     cfg.resolve_password_with_stored(&stored.password);
                     if test_only {
                         let target = (!cfg.from_address.is_empty()).then(|| cfg.from_address.clone());
-                        EmailService::test_connection(&cfg, target).await
+                        let msg = EmailService::test_connection(&cfg, target).await?;
+                        Ok::<_, String>((!cfg.password.trim().is_empty(), msg))
                     } else {
                         cfg.validate()?;
                         manager.save_email_relay_config(&cfg).await.map_err(|e| e.to_string())?;
-                        Ok("SMTP 发件配置已保存".to_string())
+                        Ok((!cfg.password.trim().is_empty(), "SMTP 发件配置已保存".to_string()))
                     }
                 })
             }).await;
             let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(msg) => {
+                Ok((has_pass, msg)) => {
                     if !test_only {
-                        view.email_pass.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(STORED_SECRET_PH, window, cx); });
+                        let ph = if has_pass { STORED_SECRET_PH } else { "授权码 / 密码" };
+                        view.email_pass.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -439,7 +575,9 @@ impl SettingsWindowView {
         cx.spawn_in(window, async move |this, cx| {
             let res = cx.background_executor().spawn(async move {
                 qollect_core::async_rt::block_on(async move {
-                    let stored = manager.load_ai_config().await.unwrap_or_default();
+                    let mut stored = manager.load_ai_config().await.unwrap_or_default();
+                    // Look up the stored key for the TARGET provider (never the previous provider).
+                    stored.current_provider = cfg.current_provider.clone();
                     let final_key = if key_raw.is_empty() || key_raw == MASK_SENTINEL { stored.get_current_api_key() } else { key_raw };
                     let final_model = if model.is_empty() { cfg.current_provider.default_model() } else { model };
                     cfg.set_current_credentials(final_key, final_model);
@@ -456,8 +594,10 @@ impl SettingsWindowView {
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
+                        let has_key = !saved.get_current_api_key().trim().is_empty();
                         view.ai = saved;
-                        view.ai_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(STORED_SECRET_PH, window, cx); });
+                        let ph = if has_key { STORED_SECRET_PH } else { "API Key" };
+                        view.ai_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -474,7 +614,9 @@ impl SettingsWindowView {
         cx.spawn_in(window, async move |this, cx| {
             let res = cx.background_executor().spawn(async move {
                 qollect_core::async_rt::block_on(async move {
-                    let stored = manager.load_ocr_config().await.unwrap_or_default();
+                    let mut stored = manager.load_ocr_config().await.unwrap_or_default();
+                    // Look up the stored key for the TARGET OCR provider (never the previous provider).
+                    stored.current_provider = cfg.current_provider.clone();
                     let final_key = if key_raw.is_empty() || key_raw == MASK_SENTINEL { stored.get_current_api_key() } else { Some(key_raw) };
                     let final_model = (!model_raw.is_empty()).then_some(model_raw);
                     cfg.set_current_credentials(final_key, None, final_model);
@@ -490,8 +632,10 @@ impl SettingsWindowView {
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
+                        let has_key = !saved.get_current_api_key().unwrap_or_default().trim().is_empty();
                         view.ocr = saved;
-                        view.ocr_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(STORED_SECRET_PH, window, cx); });
+                        let ph = if has_key { STORED_SECRET_PH } else { "OCR API Key (云端引擎需要)" };
+                        view.ocr_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -527,8 +671,10 @@ impl SettingsWindowView {
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
+                        let has_tok = !saved.token.trim().is_empty();
                         view.collector = saved;
-                        view.collector_token.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(STORED_SECRET_PH, window, cx); });
+                        let ph = if has_tok { STORED_SECRET_PH } else { "Bearer Token" };
+                        view.collector_token.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -582,12 +728,27 @@ impl SettingsWindowView {
     }
 
     pub(super) fn save_cleanup_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(items) = self.cleanup_max_items_input.read(cx).value().trim().parse::<u32>() {
-            self.general.cleanup_max_items = items;
+        let items_raw = self.cleanup_max_items_input.read(cx).value().trim().to_string();
+        let days_raw = self.cleanup_max_days_input.read(cx).value().trim().to_string();
+        let Ok(items) = items_raw.parse::<u32>() else {
+            self.show_error_toast("最大保留条数必须为整数（范围 100 ~ 999999）", window, cx);
+            return;
+        };
+        if !(100..=999_999).contains(&items) {
+            self.show_error_toast("最大保留条数须在 100 ~ 999999 之间（禁止填 0 防误删）", window, cx);
+            return;
         }
-        if let Ok(days) = self.cleanup_max_days_input.read(cx).value().trim().parse::<u32>() {
-            self.general.cleanup_max_age_days = days;
+        let Ok(days) = days_raw.parse::<u32>() else {
+            self.show_error_toast("最长保留天数必须为整数（范围 1 ~ 3650）", window, cx);
+            return;
+        };
+        if !(1..=3650).contains(&days) {
+            self.show_error_toast("最长保留天数须在 1 ~ 3650 天之间（禁止填 0 防误删）", window, cx);
+            return;
         }
+        self.general.cleanup_max_items = items;
+        self.general.cleanup_max_age_days = days;
+        self.general.validate();
         self.save_general_now("自动清理策略已保存", window, cx);
     }
 
@@ -609,18 +770,123 @@ impl SettingsWindowView {
                     view.storage_bytes = bytes;
                     view.show_toast("数据库已完成 WAL 刷盘与 VACUUM 压缩", window, cx);
                 }
-                Err(e) => view.show_toast(format!("压缩失败: {e}"), window, cx),
+                Err(e) => view.show_error_toast(format!("压缩失败: {e}"), window, cx),
             });
         })
         .detach();
     }
 
     pub(super) fn open_data_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.handles.manager.data_dir().to_string_lossy().to_string();
-        match qollect_core::core::safe_open::open_local_file_safely(&path) {
-            Ok(()) => self.show_toast("已打开数据目录", window, cx),
-            Err(e) => self.show_toast(format!("打开目录失败: {e}"), window, cx),
+        let dir = self.handles.manager.data_dir().to_path_buf();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { qollect_core::core::safe_open::open_directory_safely(&dir) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(()) => view.show_toast("已打开数据目录", window, cx),
+                Err(e) => view.show_error_toast(format!("打开目录失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn export_backup_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let manager = Arc::clone(&self.handles.manager);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (count, path) = qollect_core::async_rt::block_on(async move {
+                        manager.export_backup_to_default_dir().await
+                    })?;
+                    let _ = qollect_core::core::safe_open::reveal_path_in_explorer(&path);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("backup.json")
+                        .to_string();
+                    Ok::<_, String>((count, name))
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok((count, name)) => view.show_toast(format!("已导出 {count} 条记录至 backups/{name}"), window, cx),
+                Err(e) => view.show_error_toast(e, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn import_latest_backup_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let manager = Arc::clone(&self.handles.manager);
+        let presenter = Arc::clone(&self.handles.presenter);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        let (imported, fname) = manager.import_latest_backup_from_default_dir().await?;
+                        let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
+                        let summary = manager.get_storage_summary().await;
+                        Ok::<_, String>((imported, fname, summary))
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok((imported, name, (count, bytes))) => {
+                    view.storage_count = count;
+                    view.storage_bytes = bytes;
+                    view.show_toast(format!("已从 {name} 去重导入 {imported} 条新记录"), window, cx);
+                }
+                Err(e) => view.show_error_toast(e, window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn arm_or_confirm_clear_all_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.clear_all_armed {
+            self.clear_all_armed = true;
+            self.clear_all_seq = self.clear_all_seq.wrapping_add(1);
+            let seq = self.clear_all_seq;
+            self.show_error_toast("高危操作：4 秒内再次点击以永久清空全部剪贴板数据", window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.clear_all_seq == seq {
+                        v.clear_all_armed = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
         }
+        self.clear_all_armed = false;
+        let manager = Arc::clone(&self.handles.manager);
+        let presenter = Arc::clone(&self.handles.presenter);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    qollect_core::async_rt::block_on(async move {
+                        manager.clear_all_data().await?;
+                        let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
+                        Ok::<_, String>(manager.get_storage_summary().await)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok((count, bytes)) => {
+                    view.storage_count = count;
+                    view.storage_bytes = bytes;
+                    view.show_toast("已清空全部本地剪贴板历史与收藏", window, cx);
+                }
+                Err(e) => view.show_error_toast(format!("清空失败: {e}"), window, cx),
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -664,7 +930,12 @@ impl SettingsWindowView {
     }
 
     fn close_and_return_to_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        *self.handles.active_window.lock() = None;
+        self.cancel_shortcut_recording();
+        let mut slot = self.handles.active_window.lock();
+        if *slot == Some(self.window_handle) {
+            *slot = None;
+        }
+        drop(slot);
         let handles = self.handles.clone();
         window.remove_window();
         cx.defer(move |cx| {
@@ -686,6 +957,7 @@ impl Render for SettingsWindowView {
                     let k = ev.keystroke.key.to_ascii_lowercase();
                     if k == "escape" {
                         this.recording_shortcut = false;
+                        this.restore_current_hotkey();
                         this.show_toast("已取消热键录制", window, cx);
                         return;
                     }
@@ -719,6 +991,10 @@ impl Render for SettingsWindowView {
             }))
             .relative()
             .size_full()
+            .rounded(px(qollect_host::hud_window_corner_radius_px()))
+            .border_1()
+            .border_color(palette.window_border)
+            .overflow_hidden()
             .bg(palette.window_bg)
             .text_color(palette.text_primary)
             .child(
@@ -777,8 +1053,11 @@ impl Render for SettingsWindowView {
                                     .bg(if active { palette.accent_soft_bg } else { rgba_alpha(0x000000, 0.0) })
                                     .hover(|s| s.bg(if active { palette.accent_soft_bg } else { palette.hover_pill_bg }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.active_tab = tab;
-                                        cx.notify();
+                                        if this.active_tab != tab {
+                                            this.cancel_shortcut_recording();
+                                            this.active_tab = tab;
+                                            cx.notify();
+                                        }
                                     }))
                                     .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
                                     .child(div().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(label))

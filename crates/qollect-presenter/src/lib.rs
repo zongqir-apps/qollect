@@ -9,13 +9,14 @@ pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 pub use qollect_core::email::EmailRelayConfig;
 pub use format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
-    TimelineTone,
+    TimelineTone, file_icon_for_ext,
 };
 pub use qollect_core::core::models::TagFacet;
 pub use model::{
     CardViewModel, ContentTypeFilter, PasteQueueMode, PreviewViewModel, StreamFilterState,
-    SurfaceMode, TimelineGroupOffsets, ViewSnapshot, WindowDensity, extract_trailing_tag_prefix,
-    parse_inline_tag_query,
+    SurfaceMode, TimelineGroupOffsets, UiLayoutPrefs, ViewSnapshot, WindowDensity,
+    extract_trailing_tag_prefix, extract_trailing_tag_prefix_with_known_tags,
+    load_ui_layout_prefs, parse_inline_tag_query, save_ui_layout_prefs, update_ui_layout_prefs,
 };
 pub use presenter::{
     ClockFn, PreparedShareModal, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS,
@@ -413,7 +414,13 @@ mod tests {
             .dispatch(PresenterAction::ToggleSurfaceMode)
             .await
             .unwrap();
-        assert!(effects.contains(&ShellEffect::FocusSearchInput));
+        assert!(!effects.contains(&ShellEffect::FocusSearchInput));
+        let explicit_focus = harness
+            .presenter
+            .dispatch(PresenterAction::FocusSearchInput)
+            .await
+            .unwrap();
+        assert!(explicit_focus.contains(&ShellEffect::FocusSearchInput));
         let coll_snap = harness.presenter.snapshot();
         assert_eq!(coll_snap.surface_mode, SurfaceMode::Collection);
         assert!(coll_snap.active_filter.selected_tags.is_empty());
@@ -838,7 +845,7 @@ mod tests {
             vec!["STEP_ONE | STEP_THREE"]
         );
 
-        // Quick entity paste (e.g. OTP 1-click)
+        // Quick entity click (e.g. OTP 1-click) copies without hiding the HUD window!
         let otp_eff = harness
             .presenter
             .dispatch(PresenterAction::PasteQuickEntity {
@@ -846,14 +853,23 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            otp_eff,
-            vec![
-                ShellEffect::HideWindow,
-                ShellEffect::TriggerForegroundAutoPaste
-            ]
-        );
+        assert!(!otp_eff.contains(&ShellEffect::HideWindow));
+        assert!(matches!(
+            otp_eff.as_slice(),
+            [ShellEffect::ToastFeedback { .. }]
+        ));
         assert_eq!(harness.clipboard.take_written(), vec!["839204"]);
+
+        // Ensure generic tech text mentioning "code" + "1000" is NEVER misclassified as an OTP
+        let tech_entities = extract_quick_entities(
+            "直接报准确数值和行为：1. 单批上限是 1000，status_code=200，路径 /vol1/1000/code",
+        );
+        assert!(
+            !tech_entities
+                .iter()
+                .any(|e| e.kind == QuickEntityKind::VerificationCode),
+            "unexpected OTP false positive: {tech_entities:?}"
+        );
     }
 
     #[tokio::test]
@@ -1309,5 +1325,77 @@ mod tests {
         assert_eq!(after.active_filter.input_query, "评审");
         assert_eq!(after.active_filter.selected_tags, vec!["工作"]);
         assert_eq!(after.cards.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_add_tags_preserves_existing_and_ai_tags_and_collection_unfav_stays_in_session() {
+        let fixed_now = 1_775_090_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let id_a = insert_timed_text(&harness.manager, "条目 A", fixed_now - 20, true, false, &["工作"]).await;
+        let id_b = insert_timed_text(&harness.manager, "条目 B", fixed_now - 10, true, false, &["生活", "AI:账单"]).await;
+
+        harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::BatchAddItemTags {
+            item_ids: vec![id_a.clone(), id_b.clone()],
+            tags: vec!["重要".into()],
+        }).await.unwrap();
+
+        let item_a = harness.manager.get_item_by_id(&id_a).await.unwrap().unwrap();
+        let item_b = harness.manager.get_item_by_id(&id_b).await.unwrap().unwrap();
+        let tags_a: Vec<String> = serde_json::from_str(item_a.tags.as_deref().unwrap()).unwrap();
+        let tags_b: Vec<String> = serde_json::from_str(item_b.tags.as_deref().unwrap()).unwrap();
+        assert_eq!(tags_a, vec!["工作", "重要"]);
+        assert_eq!(tags_b, vec!["生活", "AI:账单", "重要"]);
+
+        // Recent search collapses incremental typing prefix ("支付" -> "支付宝")
+        let mut f = crate::StreamFilterState::default();
+        f.record_recent_search("支付");
+        f.record_recent_search("支付宝");
+        assert_eq!(f.recent_searches, vec!["支付宝"]);
+
+        // Collection unfavorite keeps item in place during session for one-click undo
+        harness.presenter.dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::Collection)).await.unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+        harness.presenter.dispatch(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_b.clone()) }).await.unwrap();
+        let coll_snap = harness.presenter.snapshot();
+        assert_eq!(coll_snap.cards.len(), 2);
+        assert!(!coll_snap.cards.iter().find(|c| c.id == id_b).unwrap().is_collection_favorite);
+
+        // Switching away and back clears session-unfavorited items
+        harness.presenter.dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::History)).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::Collection)).await.unwrap();
+        assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_selected_uses_image_ocr_instead_of_filename_placeholder() {
+        let fixed_now = 1_775_095_000;
+        let harness = setup_harness_at_clock(fixed_now).await;
+
+        let meta = WindowMetadata {
+            source_app: "PixPin".into(),
+            window_title: String::new(),
+            source_url: None,
+            is_self: false,
+        };
+        let mut img_item = ClipboardItem::new_text("[Image: snap_001.png]".into(), meta);
+        img_item.type_ = "image".into();
+        img_item.ocr_text = Some("发票总额 1280 元".into());
+        img_item.created_at = fixed_now - 20;
+        img_item.updated_at = fixed_now - 20;
+        let img_id = img_item.id.clone();
+        harness.manager.insert_item(&img_item).await.unwrap();
+        let txt_id = insert_timed_text(&harness.manager, "备注：已报销", fixed_now - 10, false, false, &[]).await;
+
+        harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::ToggleSelectItem(img_id)).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::ToggleSelectItem(txt_id)).await.unwrap();
+        harness.presenter.dispatch(PresenterAction::CopyMergedSelected { separator: Some("\n".into()) }).await.unwrap();
+
+        let written = harness.clipboard.take_written();
+        assert_eq!(written.len(), 1);
+        assert!(written[0].contains("发票总额 1280 元"));
+        assert!(!written[0].contains("[Image:"));
     }
 }

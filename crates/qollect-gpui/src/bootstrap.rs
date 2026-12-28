@@ -175,6 +175,9 @@ async fn init_core_and_presenter(
         bridge.as_event_sink(),
         Arc::clone(&app_lock),
     ));
+    // GPUI intentionally omits legacy auto-translation UI; suppress background auto-translate
+    // so legacy DB configs with `auto_translate_enabled = true` never burn tokens silently.
+    manager.set_auto_translate_suppressed(true);
 
     let presenter = QollectPresenter::new(Arc::clone(&manager));
     bridge.bind(&presenter);

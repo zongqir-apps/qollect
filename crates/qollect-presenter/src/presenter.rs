@@ -5,12 +5,13 @@ use std::sync::{Arc, Weak};
 use parking_lot::RwLock;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::core::models::{ClipboardItem, TagFacet, WindowMetadata};
+use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 use qollect_core::email::{EmailRelayConfig, EmailService};
 use qollect_core::share::qr_generator::generate_qr_png_bytes;
 use qollect_core::share::relay::{
     lookup_cached_share, upload_encrypted_share, validate_share_relay_url, UploadedShareResult,
 };
-use qollect_core::share::service::{prepare_share_data, ShareMethod};
+use qollect_core::share::service::{prepare_share_data_with_options, ShareMethod};
 use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
 use tokio::sync::{watch, Mutex};
 
@@ -23,6 +24,7 @@ use crate::format::{
 use crate::model::{
     CardViewModel, PasteQueueMode, PreviewViewModel, StreamFilterState, SurfaceMode,
     TimelineGroupOffsets, ViewSnapshot, WindowDensity, DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT,
+    load_ui_layout_prefs, update_ui_layout_prefs,
 };
 use crate::transforms::{
     apply_transform, resolve_matching_transforms, TransformContext, TransformRuleId,
@@ -74,10 +76,13 @@ struct PresenterState {
     selected_ids: Vec<String>,
     queue_mode: PasteQueueMode,
     has_more: bool,
+    scroll_to_top_seq: u64,
     search_seq: u64,
     last_error: Option<String>,
     cached_full_focused: Option<ClipboardItem>,
+    cached_file_entries: Option<(String, Vec<FileEntryPreview>)>,
     active_preview_transform: Option<(String, TransformRuleId)>,
+    session_unfavorited_ids: Vec<(String, usize)>,
 }
 
 impl Default for PresenterState {
@@ -98,11 +103,57 @@ impl Default for PresenterState {
             selected_ids: Vec::new(),
             queue_mode: PasteQueueMode::Off,
             has_more: false,
+            scroll_to_top_seq: 0,
             search_seq: 0,
             last_error: None,
             cached_full_focused: None,
+            cached_file_entries: None,
             active_preview_transform: None,
+            session_unfavorited_ids: Vec::new(),
         }
+    }
+}
+
+fn extract_mergeable_text(item: &ClipboardItem) -> Option<String> {
+    if item.type_ == "image" {
+        item.ocr_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        item.content
+            .as_deref()
+            .or(item.ocr_text.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+}
+
+fn persist_recent_searches_async(
+    data_dir: std::path::PathBuf,
+    history_recent: Vec<String>,
+    collection_recent: Vec<String>,
+) {
+    tokio::task::spawn_blocking(move || {
+        update_ui_layout_prefs(&data_dir, |prefs| {
+            prefs.recent_searches = history_recent;
+            prefs.collection_recent_searches = collection_recent;
+        });
+    });
+}
+
+fn reset_on_panel_hidden(state: &mut PresenterState) {
+    state.is_panel_visible = false;
+    state.cached_full_focused = None;
+    state.cached_file_entries = None;
+    state.active_preview_transform = None;
+    state.session_unfavorited_ids.clear();
+    if state.history_filter.page_limit > DEFAULT_PAGE_SIZE {
+        state.history_filter.page_limit = DEFAULT_PAGE_SIZE;
+    }
+    if state.collection_filter.page_limit > DEFAULT_PAGE_SIZE {
+        state.collection_filter.page_limit = DEFAULT_PAGE_SIZE;
     }
 }
 
@@ -272,6 +323,7 @@ impl QollectPresenter {
         &self,
         item_id: &str,
     ) -> Result<(ClipboardItem, Vec<u8>, String, Option<String>, bool), String> {
+        const MAX_SHARE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
         let full = self
             .manager
             .get_item_by_id(item_id)
@@ -279,51 +331,76 @@ impl QollectPresenter {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在或已被删除".to_string())?;
         let image_dir = self.manager.image_dir().to_path_buf();
-        let (img_bytes, img_ext) = if full.type_ == "image" {
-            let (orig, thumb) = extract_image_paths(full.image_paths.as_deref(), &image_dir);
-            if let Some(p) = orig.or(thumb) {
-                let ext = Path::new(&p)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("png")
-                    .to_string();
-                (std::fs::read(&p).ok(), Some(ext))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-        let prepared = prepare_share_data(
-            &full.type_,
-            full.content.as_deref(),
-            img_bytes,
-            img_ext.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-        match prepared.method {
-            ShareMethod::LocalQr => {
-                let text = prepared.text.unwrap_or_default();
-                let raw = text.as_bytes().to_vec();
-                Ok((full, raw, "text".to_string(), None, true))
-            }
-            ShareMethod::NeedUpload | ShareMethod::CloudUpload => {
-                let b64 = prepared
-                    .data_base64
-                    .ok_or_else(|| "分享数据准备失败：缺少载荷".to_string())?;
-                use base64::Engine as _;
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("解码分享数据失败: {e}"))?;
-                let relay_type = match full.type_.as_str() {
-                    "image" => "image",
-                    "file" => "file",
-                    _ => "text",
+        let share_cfg = self.manager.load_share_config().await.unwrap_or_default();
+        let full_for_task = full.clone();
+        let (raw, relay_type, filename, is_local_qr) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String, Option<String>, bool), String> {
+                let (img_bytes, img_ext) = if full_for_task.type_ == "image" {
+                    let (orig, thumb) =
+                        extract_image_paths(full_for_task.image_paths.as_deref(), &image_dir);
+                    let raw_path = orig
+                        .or(thumb)
+                        .ok_or_else(|| "原图文件不存在或已被清理".to_string())?;
+                    let canonical =
+                        qollect_core::core::safe_open::canonicalize_non_unc_path(&raw_path)
+                            .map_err(|_| "原图文件不存在或已被清理".to_string())?;
+                    if !qollect_core::core::safe_open::is_path_within_dir(&canonical, &image_dir) {
+                        return Err("图片路径超出受管目录范围，拒绝分享".to_string());
+                    }
+                    let meta = std::fs::metadata(&canonical)
+                        .map_err(|_| "原图文件不存在或已被清理".to_string())?;
+                    if !meta.is_file() {
+                        return Err("原图路径不是有效文件".to_string());
+                    }
+                    if meta.len() > MAX_SHARE_IMAGE_BYTES {
+                        return Err("图片体积超过 20 MB 上限，无法分享".to_string());
+                    }
+                    let ext = canonical
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("png")
+                        .to_string();
+                    let bytes = std::fs::read(&canonical)
+                        .map_err(|e| format!("读取原图文件失败: {e}"))?;
+                    (Some(bytes), Some(ext))
+                } else {
+                    (None, None)
+                };
+
+                let prepared = prepare_share_data_with_options(
+                    &full_for_task.type_,
+                    full_for_task.content.as_deref(),
+                    img_bytes,
+                    img_ext.as_deref(),
+                    share_cfg.force_upload_non_ascii_text,
+                )
+                .map_err(|e| e.to_string())?;
+                match prepared.method {
+                    ShareMethod::LocalQr => {
+                        let text = prepared.text.unwrap_or_default();
+                        Ok((text.into_bytes(), "text".to_string(), None, true))
+                    }
+                    ShareMethod::NeedUpload | ShareMethod::CloudUpload => {
+                        let b64 = prepared
+                            .data_base64
+                            .ok_or_else(|| "分享数据准备失败：缺少载荷".to_string())?;
+                        use base64::Engine as _;
+                        let raw = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| format!("解码分享数据失败: {e}"))?;
+                        let relay_type = match full_for_task.type_.as_str() {
+                            "image" => "image",
+                            "file" => "file",
+                            _ => "text",
+                        }
+                        .to_string();
+                        Ok((raw, relay_type, prepared.filename, false))
+                    }
                 }
-                .to_string();
-                Ok((full, raw, relay_type, prepared.filename, false))
-            }
-        }
+            })
+            .await
+            .map_err(|e| format!("准备分享数据失败: {e}"))??;
+        Ok((full, raw, relay_type, filename, is_local_qr))
     }
 
     /// Prepare share modal state: instant offline QR (`<= 450B`), RAM cache hit, or privacy confirm.
@@ -386,6 +463,10 @@ impl QollectPresenter {
 
         match action {
             PresenterAction::Initialize => {
+                let ui_prefs = load_ui_layout_prefs(self.manager.data_dir());
+                state.density = ui_prefs.density;
+                state.history_filter.recent_searches = ui_prefs.recent_searches;
+                state.collection_filter.recent_searches = ui_prefs.collection_recent_searches;
                 if let Ok(Some(cfg)) = self.manager.config_repo().load_general_config().await {
                     if !cfg.language.trim().is_empty() {
                         state.language = cfg.language;
@@ -400,6 +481,8 @@ impl QollectPresenter {
             }
 
             PresenterAction::RefreshFromCore => {
+                let prev_top_id = state.raw_items.first().map(|i| i.id.clone());
+                let prev_focused_index = state.focused_index;
                 if let Ok(Some(cfg)) = self.manager.config_repo().load_general_config().await {
                     if !cfg.language.trim().is_empty() {
                         state.language = cfg.language;
@@ -407,14 +490,29 @@ impl QollectPresenter {
                     state.auto_paste_enabled = cfg.auto_paste_on_double_click;
                 }
                 self.reload_stream_into_state(&mut state, true).await?;
+                let next_top_id = state.raw_items.first().map(|i| i.id.clone());
+                let user_reading_older =
+                    state.is_panel_visible && prev_focused_index.is_some_and(|idx| idx > 0);
+                if state.surface_mode == SurfaceMode::History
+                    && !state.active_filter().has_committed_user_filters()
+                    && state.selected_ids.is_empty()
+                    && next_top_id.is_some()
+                    && next_top_id != prev_top_id
+                    && !user_reading_older
+                {
+                    state.focused_index = Some(0);
+                    state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
+                    effects.push(ShellEffect::ScrollToCardIndex(0));
+                }
                 self.publish_snapshot(&mut state).await;
             }
 
             PresenterAction::SetPanelVisible(visible) => {
-                state.is_panel_visible = visible;
                 if visible {
+                    state.is_panel_visible = true;
                     self.reload_stream_into_state(&mut state, true).await?;
-                    effects.push(ShellEffect::FocusSearchInput);
+                } else {
+                    reset_on_panel_hidden(&mut state);
                 }
                 self.publish_snapshot(&mut state).await;
             }
@@ -422,6 +520,9 @@ impl QollectPresenter {
             PresenterAction::SetWindowDensity(density) => {
                 if state.density != density {
                     state.density = density;
+                    update_ui_layout_prefs(self.manager.data_dir(), |prefs| {
+                        prefs.density = density;
+                    });
                     self.publish_snapshot(&mut state).await;
                 }
             }
@@ -432,7 +533,6 @@ impl QollectPresenter {
                     SurfaceMode::Collection => SurfaceMode::History,
                 };
                 self.switch_surface_mode(&mut state, target).await?;
-                effects.push(ShellEffect::FocusSearchInput);
                 self.publish_snapshot(&mut state).await;
             }
 
@@ -509,12 +609,20 @@ impl QollectPresenter {
 
             PresenterAction::CommitDebouncedSearch { seq } => {
                 if seq == state.search_seq {
+                    state.session_unfavorited_ids.clear();
                     let trimmed = state.active_filter().input_query.trim().to_string();
                     {
                         let filter = state.active_filter_mut();
                         filter.committed_query = trimmed.clone();
                         filter.page_limit = DEFAULT_PAGE_SIZE;
-                        filter.record_recent_search(&trimmed);
+                    }
+                    if trimmed.chars().count() >= 2 {
+                        state.active_filter_mut().record_recent_search(&trimmed);
+                        persist_recent_searches_async(
+                            self.manager.data_dir().to_path_buf(),
+                            state.history_filter.recent_searches.clone(),
+                            state.collection_filter.recent_searches.clone(),
+                        );
                     }
                     self.reload_stream_into_state(&mut state, false).await?;
                     self.publish_snapshot(&mut state).await;
@@ -523,15 +631,46 @@ impl QollectPresenter {
 
             PresenterAction::SearchImmediate(raw_query) => {
                 state.search_seq = state.search_seq.wrapping_add(1);
+                state.session_unfavorited_ids.clear();
                 let trimmed = raw_query.trim().to_string();
                 {
                     let filter = state.active_filter_mut();
                     filter.input_query = raw_query;
                     filter.committed_query = trimmed.clone();
                     filter.page_limit = DEFAULT_PAGE_SIZE;
-                    filter.record_recent_search(&trimmed);
+                }
+                if trimmed.chars().count() >= 2 {
+                    state.active_filter_mut().record_recent_search(&trimmed);
+                    persist_recent_searches_async(
+                        self.manager.data_dir().to_path_buf(),
+                        state.history_filter.recent_searches.clone(),
+                        state.collection_filter.recent_searches.clone(),
+                    );
                 }
                 self.reload_stream_into_state(&mut state, false).await?;
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::RemoveRecentSearch(query) => {
+                state
+                    .active_filter_mut()
+                    .recent_searches
+                    .retain(|q| !q.eq_ignore_ascii_case(&query));
+                persist_recent_searches_async(
+                    self.manager.data_dir().to_path_buf(),
+                    state.history_filter.recent_searches.clone(),
+                    state.collection_filter.recent_searches.clone(),
+                );
+                self.publish_snapshot(&mut state).await;
+            }
+
+            PresenterAction::ClearRecentSearches => {
+                state.active_filter_mut().recent_searches.clear();
+                persist_recent_searches_async(
+                    self.manager.data_dir().to_path_buf(),
+                    state.history_filter.recent_searches.clone(),
+                    state.collection_filter.recent_searches.clone(),
+                );
                 self.publish_snapshot(&mut state).await;
             }
 
@@ -544,6 +683,7 @@ impl QollectPresenter {
                     filter.type_filter = type_filter;
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
+                state.session_unfavorited_ids.clear();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
             }
@@ -572,6 +712,7 @@ impl QollectPresenter {
                     }
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
+                state.session_unfavorited_ids.clear();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
             }
@@ -582,6 +723,7 @@ impl QollectPresenter {
                     filter.tag_match_all = !filter.tag_match_all;
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
+                state.session_unfavorited_ids.clear();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
             }
@@ -595,6 +737,7 @@ impl QollectPresenter {
                     filter.selected_tags.clear();
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
+                state.session_unfavorited_ids.clear();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
             }
@@ -605,6 +748,7 @@ impl QollectPresenter {
                     return Ok(effects);
                 }
                 state.search_seq = state.search_seq.wrapping_add(1);
+                state.session_unfavorited_ids.clear();
                 {
                     let filter = state.active_filter_mut();
                     let parts: Vec<&str> = filter.input_query.split_whitespace().collect();
@@ -634,12 +778,14 @@ impl QollectPresenter {
                     filter.workbench_pinned_only = !filter.workbench_pinned_only;
                     filter.page_limit = DEFAULT_PAGE_SIZE;
                 }
+                state.session_unfavorited_ids.clear();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
             }
 
             PresenterAction::ClearActiveFilters => {
                 state.search_seq = state.search_seq.wrapping_add(1);
+                state.session_unfavorited_ids.clear();
                 state.active_filter_mut().clear_active_filters();
                 self.reload_stream_into_state(&mut state, false).await?;
                 self.publish_snapshot(&mut state).await;
@@ -726,11 +872,12 @@ impl QollectPresenter {
                     self.publish_snapshot(&mut state).await;
                 } else if state.active_filter().has_user_applied_filters() {
                     state.search_seq = state.search_seq.wrapping_add(1);
+                    state.session_unfavorited_ids.clear();
                     state.active_filter_mut().clear_active_filters();
                     self.reload_stream_into_state(&mut state, false).await?;
                     self.publish_snapshot(&mut state).await;
                 } else {
-                    state.is_panel_visible = false;
+                    reset_on_panel_hidden(&mut state);
                     effects.push(ShellEffect::HideWindow);
                     self.publish_snapshot(&mut state).await;
                 }
@@ -755,17 +902,28 @@ impl QollectPresenter {
             PresenterAction::ConfirmPaste { plain_text_only } => {
                 if state.queue_mode != PasteQueueMode::Off && !state.selected_ids.is_empty() {
                     let next_id = match state.queue_mode {
-                        PasteQueueMode::Fifo => state.selected_ids.remove(0),
-                        PasteQueueMode::Lifo => {
-                            state.selected_ids.pop().expect("non-empty selected_ids")
-                        }
+                        PasteQueueMode::Fifo => state.selected_ids[0].clone(),
+                        PasteQueueMode::Lifo => state
+                            .selected_ids
+                            .last()
+                            .expect("non-empty selected_ids")
+                            .clone(),
                         PasteQueueMode::Off => unreachable!(),
                     };
                     let item = self.resolve_full_item_by_id(&state, &next_id).await?;
                     self.write_item_to_clipboard(&item, plain_text_only, true)
                         .await?;
+                    match state.queue_mode {
+                        PasteQueueMode::Fifo => {
+                            let _ = state.selected_ids.remove(0);
+                        }
+                        PasteQueueMode::Lifo => {
+                            let _ = state.selected_ids.pop();
+                        }
+                        PasteQueueMode::Off => unreachable!(),
+                    }
                     if state.selected_ids.is_empty() {
-                        state.is_panel_visible = false;
+                        reset_on_panel_hidden(&mut state);
                         effects.push(ShellEffect::HideWindow);
                     }
                     if state.auto_paste_enabled {
@@ -781,7 +939,7 @@ impl QollectPresenter {
                     let item = self.resolve_full_item_by_id(&state, &target_id).await?;
                     self.write_item_to_clipboard(&item, plain_text_only, false)
                         .await?;
-                    state.is_panel_visible = false;
+                    reset_on_panel_hidden(&mut state);
                     effects.push(ShellEffect::HideWindow);
                     if state.auto_paste_enabled {
                         effects.push(ShellEffect::TriggerForegroundAutoPaste);
@@ -800,7 +958,7 @@ impl QollectPresenter {
                 let item = self.resolve_full_item_by_id(&state, &item_id).await?;
                 self.write_item_to_clipboard(&item, plain_text_only, false)
                     .await?;
-                state.is_panel_visible = false;
+                reset_on_panel_hidden(&mut state);
                 effects.push(ShellEffect::HideWindow);
                 if state.auto_paste_enabled {
                     effects.push(ShellEffect::TriggerForegroundAutoPaste);
@@ -833,10 +991,8 @@ impl QollectPresenter {
                     let ids = state.selected_ids.clone();
                     for id in &ids {
                         if let Ok(full) = self.resolve_full_item_by_id(&state, id).await {
-                            if let Some(text) = full.content.or(full.ocr_text) {
-                                if !text.is_empty() {
-                                    pieces.push(text);
-                                }
+                            if let Some(text) = extract_mergeable_text(&full) {
+                                pieces.push(text);
                             }
                         }
                     }
@@ -847,11 +1003,84 @@ impl QollectPresenter {
                             .await
                             .map_err(|e| e.to_string())?;
                         state.selected_ids.clear();
-                        state.is_panel_visible = false;
+                        reset_on_panel_hidden(&mut state);
                         effects.push(ShellEffect::HideWindow);
-                        effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                        if state.auto_paste_enabled {
+                            effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                        }
                         self.publish_snapshot(&mut state).await;
+                    } else {
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                        });
                     }
+                }
+            }
+
+            PresenterAction::CopyMergedSelected { separator } => {
+                if !state.selected_ids.is_empty() {
+                    let sep = separator.unwrap_or_else(|| "\n\n".to_string());
+                    let mut pieces = Vec::with_capacity(state.selected_ids.len());
+                    let ids = state.selected_ids.clone();
+                    for id in &ids {
+                        if let Ok(full) = self.resolve_full_item_by_id(&state, id).await {
+                            if let Some(text) = extract_mergeable_text(&full) {
+                                pieces.push(text);
+                            }
+                        }
+                    }
+                    if !pieces.is_empty() {
+                        let count = pieces.len();
+                        let merged = pieces.join(&sep);
+                        self.manager
+                            .copy_plain_text(&merged)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: format!("已合并复制 {count} 条内容"),
+                        });
+                        self.publish_snapshot(&mut state).await;
+                    } else {
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                        });
+                    }
+                }
+            }
+
+            PresenterAction::CopyFocusedOrSelected => {
+                if state.selected_ids.len() >= 2 {
+                    let mut pieces = Vec::with_capacity(state.selected_ids.len());
+                    let ids = state.selected_ids.clone();
+                    for id in &ids {
+                        if let Ok(full) = self.resolve_full_item_by_id(&state, id).await {
+                            if let Some(text) = extract_mergeable_text(&full) {
+                                pieces.push(text);
+                            }
+                        }
+                    }
+                    if !pieces.is_empty() {
+                        let count = pieces.len();
+                        self.manager
+                            .copy_plain_text(&pieces.join("\n\n"))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: format!("已合并复制 {count} 条内容"),
+                        });
+                        self.publish_snapshot(&mut state).await;
+                    } else {
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                        });
+                    }
+                } else if let Some(target_id) = resolve_action_target_id_with_top_fallback(&state) {
+                    let item = self.resolve_full_item_by_id(&state, &target_id).await?;
+                    self.write_item_to_clipboard(&item, false, false).await?;
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "已复制到剪贴板".to_string(),
+                    });
+                    self.publish_snapshot(&mut state).await;
                 }
             }
 
@@ -861,9 +1090,9 @@ impl QollectPresenter {
                         .copy_plain_text(&value)
                         .await
                         .map_err(|e| e.to_string())?;
-                    state.is_panel_visible = false;
-                    effects.push(ShellEffect::HideWindow);
-                    effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "已复制到剪贴板".to_string(),
+                    });
                     self.publish_snapshot(&mut state).await;
                 }
             }
@@ -957,9 +1186,11 @@ impl QollectPresenter {
                             .map_err(|e| e.to_string())?;
                         let label = rule_id.label(&state.language);
                         if paste_immediately {
-                            state.is_panel_visible = false;
+                            reset_on_panel_hidden(&mut state);
                             effects.push(ShellEffect::HideWindow);
-                            effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                            if state.auto_paste_enabled {
+                                effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                            }
                             effects.push(ShellEffect::ToastFeedback {
                                 message: format!("已转换并粘贴：{label}"),
                             });
@@ -975,10 +1206,44 @@ impl QollectPresenter {
 
             PresenterAction::ToggleCollectionFavorite { item_id } => {
                 if let Some(target_id) = resolve_action_target_id(&state, item_id) {
+                    let was_fav_in_collection = if state.surface_mode == SurfaceMode::Collection {
+                        state
+                            .raw_items
+                            .iter()
+                            .enumerate()
+                            .find(|(_, it)| it.id == target_id)
+                            .map(|(idx, it)| (idx, it.is_favorite))
+                    } else {
+                        None
+                    };
                     self.manager
                         .toggle_favorite(&target_id)
                         .await
                         .map_err(|e| e.to_string())?;
+                    if let Some((idx, was_fav)) = was_fav_in_collection {
+                        if was_fav {
+                            if !state.active_filter().has_committed_user_filters() {
+                                if !state
+                                    .session_unfavorited_ids
+                                    .iter()
+                                    .any(|(id, _)| id == &target_id)
+                                {
+                                    state.session_unfavorited_ids.push((target_id.clone(), idx));
+                                }
+                                effects.push(ShellEffect::ToastFeedback {
+                                    message: "已取消收藏（本次停留可再点星标恢复）".to_string(),
+                                });
+                            } else {
+                                effects.push(ShellEffect::ToastFeedback {
+                                    message: "已移出收藏夹".to_string(),
+                                });
+                            }
+                        } else {
+                            state
+                                .session_unfavorited_ids
+                                .retain(|(id, _)| id != &target_id);
+                        }
+                    }
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(&mut state, true).await?;
                     self.publish_snapshot(&mut state).await;
@@ -1043,13 +1308,25 @@ impl QollectPresenter {
             }
 
             PresenterAction::DeleteItem { item_id } => {
+                let deleting_focused_idx = state
+                    .focused_index
+                    .filter(|&idx| state.raw_items.get(idx).is_some_and(|it| it.id == item_id));
                 self.manager
                     .delete_item(&item_id)
                     .await
                     .map_err(|e| e.to_string())?;
                 state.selected_ids.retain(|id| id != &item_id);
+                state.session_unfavorited_ids.retain(|(id, _)| id != &item_id);
                 state.cached_full_focused = None;
-                self.reload_stream_into_state(&mut state, true).await?;
+                self.reload_stream_into_state(&mut state, deleting_focused_idx.is_none())
+                    .await?;
+                if let Some(prev_idx) = deleting_focused_idx {
+                    state.focused_index = if state.raw_items.is_empty() {
+                        None
+                    } else {
+                        Some(prev_idx.min(state.raw_items.len() - 1))
+                    };
+                }
                 effects.push(ShellEffect::ToastFeedback {
                     message: "已删除".to_string(),
                 });
@@ -1136,49 +1413,21 @@ impl QollectPresenter {
             }
 
             PresenterAction::ShareItem { item_id } => {
-                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
-                let image_dir = self.manager.image_dir().to_path_buf();
-                let (img_bytes, img_ext) = if full.type_ == "image" {
-                    let (orig, thumb) =
-                        extract_image_paths(full.image_paths.as_deref(), &image_dir);
-                    if let Some(p) = orig.or(thumb) {
-                        let ext = Path::new(&p)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("png")
-                            .to_string();
-                        (std::fs::read(&p).ok(), Some(ext))
-                    } else {
-                        (None, None)
+                let (_full, raw, _relay_type, _filename, is_local_qr) =
+                    self.extract_share_payload(&item_id).await?;
+                if is_local_qr {
+                    let txt = String::from_utf8_lossy(&raw).to_string();
+                    if !txt.is_empty() {
+                        let _ = self.manager.copy_plain_text(&txt).await;
                     }
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "已生成本地分享内容并复制文本".to_string(),
+                    });
                 } else {
-                    (None, None)
-                };
-                let prepared = prepare_share_data(
-                    &full.type_,
-                    full.content.as_deref(),
-                    img_bytes,
-                    img_ext.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-                match prepared.method {
-                    ShareMethod::LocalQr => {
-                        if let Some(txt) = prepared.text.as_deref() {
-                            let _ = self.manager.copy_plain_text(txt).await;
-                        }
-                        effects.push(ShellEffect::ToastFeedback {
-                            message: "已生成本地分享内容并复制文本".to_string(),
-                        });
-                    }
-                    ShareMethod::NeedUpload | ShareMethod::CloudUpload => {
-                        if let Some(url) = prepared.url.as_deref().or(prepared.text.as_deref()) {
-                            let _ = self.manager.copy_plain_text(url).await;
-                        }
-                        effects.push(ShellEffect::ToastFeedback {
-                            message: "内容较长或为文件，已就绪分享数据（可用「发到邮箱」直接寄出）"
-                                .to_string(),
-                        });
-                    }
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: "内容较长或为媒体文件，请使用分享弹窗加密上传或发到邮箱"
+                            .to_string(),
+                    });
                 }
             }
 
@@ -1190,6 +1439,7 @@ impl QollectPresenter {
                             .delete_item(id)
                             .await
                             .map_err(|e| e.to_string())?;
+                        state.session_unfavorited_ids.retain(|(uid, _)| uid != id);
                     }
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(&mut state, true).await?;
@@ -1200,6 +1450,9 @@ impl QollectPresenter {
                         .delete_item(&target_id)
                         .await
                         .map_err(|e| e.to_string())?;
+                    state
+                        .session_unfavorited_ids
+                        .retain(|(uid, _)| uid != &target_id);
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(&mut state, false).await?;
                     if state.raw_items.is_empty() {
@@ -1245,6 +1498,7 @@ impl QollectPresenter {
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(&mut state, false).await?;
                     state.focused_index = (!state.raw_items.is_empty()).then_some(0);
+                    state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
                     effects.push(ShellEffect::ToastFeedback {
                         message: if auto_favorite {
                             "已保存到收藏夹".to_string()
@@ -1314,7 +1568,13 @@ impl QollectPresenter {
                 let full = self.resolve_full_item_by_id(&state, &item_id).await?;
                 let open_res = match full.type_.as_str() {
                     "link" => {
-                        let url = full.content.unwrap_or_default();
+                        let raw = full.content.unwrap_or_default();
+                        let trimmed = raw.trim();
+                        let url = if trimmed.contains("://") {
+                            trimmed.to_string()
+                        } else {
+                            format!("https://{trimmed}")
+                        };
                         tokio::task::spawn_blocking(move || {
                             qollect_core::core::safe_open::open_http_url(&url)
                         })
@@ -1384,6 +1644,163 @@ impl QollectPresenter {
                 self.publish_snapshot(&mut state).await;
             }
 
+            PresenterAction::BatchAddItemTags { item_ids, tags } => {
+                let mut to_add: Vec<String> = Vec::new();
+                for raw_tag in tags {
+                    let clean = raw_tag.trim();
+                    let stripped = clean
+                        .strip_prefix("AI:")
+                        .or_else(|| clean.strip_prefix("ai:"))
+                        .unwrap_or(clean)
+                        .trim();
+                    if !stripped.is_empty()
+                        && !to_add.iter().any(|t| t.eq_ignore_ascii_case(stripped))
+                    {
+                        to_add.push(stripped.to_string());
+                    }
+                }
+                if !item_ids.is_empty() && !to_add.is_empty() {
+                    let mut updated = 0usize;
+                    let mut failed = 0usize;
+                    for item_id in &item_ids {
+                        if let Ok(mut full) = self.resolve_full_item_by_id(&state, item_id).await {
+                            let mut existing: Vec<String> = full
+                                .tags
+                                .as_deref()
+                                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                                .unwrap_or_default();
+                            let mut changed = false;
+                            for tag in &to_add {
+                                // Promote any matching AI:<tag> to manual <tag> so duplicates never appear.
+                                let prev_len = existing.len();
+                                existing.retain(|t| {
+                                    let bare = t
+                                        .strip_prefix("AI:")
+                                        .or_else(|| t.strip_prefix("ai:"))
+                                        .unwrap_or(t);
+                                    !(t.len() != bare.len() && bare.eq_ignore_ascii_case(tag))
+                                });
+                                if existing.len() != prev_len {
+                                    changed = true;
+                                }
+                                if !existing.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                                    existing.push(tag.clone());
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                full.tags = serde_json::to_string(&existing).ok();
+                                full.content_updated = false;
+                                if self.manager.update_item(&full).await.is_ok() {
+                                    updated += 1;
+                                } else {
+                                    failed += 1;
+                                }
+                            }
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                    state.cached_full_focused = None;
+                    self.reload_stream_into_state(&mut state, true).await?;
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: if failed > 0 {
+                            format!(
+                                "已为 {updated} 条内容追加 {} 个标签（{failed} 条更新失败）",
+                                to_add.len()
+                            )
+                        } else {
+                            format!("已为 {updated} 条内容追加 {} 个标签", to_add.len())
+                        },
+                    });
+                    self.publish_snapshot(&mut state).await;
+                }
+            }
+
+            PresenterAction::BatchSetFavorite { item_ids, favorite } => {
+                if !item_ids.is_empty() {
+                    let mut count = 0usize;
+                    for id in &item_ids {
+                        let needs_change = state
+                            .raw_items
+                            .iter()
+                            .find(|it| &it.id == id)
+                            .map(|it| it.is_favorite != favorite)
+                            .unwrap_or(true);
+                        if !needs_change {
+                            continue;
+                        }
+                        if self.manager.set_favorite(id, favorite).await.is_ok() {
+                            count += 1;
+                            state.session_unfavorited_ids.retain(|(uid, _)| uid != id);
+                        }
+                    }
+                    state.cached_full_focused = None;
+                    self.reload_stream_into_state(&mut state, true).await?;
+                    effects.push(ShellEffect::ToastFeedback {
+                        message: if count == 0 {
+                            if favorite {
+                                "所选条目已在收藏夹中".to_string()
+                            } else {
+                                "所选条目均未收藏".to_string()
+                            }
+                        } else if favorite {
+                            format!("已批量收藏 {count} 条内容")
+                        } else {
+                            format!("已批量取消收藏 {count} 条内容")
+                        },
+                    });
+                    self.publish_snapshot(&mut state).await;
+                }
+            }
+
+            PresenterAction::MergeSelectedAsQuickNote { separator } => {
+                if !state.selected_ids.is_empty() {
+                    let sep = separator.unwrap_or_else(|| "\n\n".to_string());
+                    let mut pieces = Vec::with_capacity(state.selected_ids.len());
+                    let ids = state.selected_ids.clone();
+                    for id in &ids {
+                        if let Ok(full) = self.resolve_full_item_by_id(&state, id).await {
+                            if let Some(text) = extract_mergeable_text(&full) {
+                                pieces.push(text);
+                            }
+                        }
+                    }
+                    if !pieces.is_empty() {
+                        let count = pieces.len();
+                        let now = (self.now_fn)();
+                        let meta = WindowMetadata {
+                            source_app: "Quick Input".to_string(),
+                            window_title: String::new(),
+                            source_url: None,
+                            is_self: false,
+                        };
+                        let mut item = ClipboardItem::new_text(pieces.join(&sep), meta);
+                        item.created_at = now;
+                        item.updated_at = now;
+                        item.is_favorite = true;
+                        self.manager
+                            .insert_item(&item)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let _ = self.manager.set_favorite(&item.id, true).await;
+                        state.selected_ids.clear();
+                        state.cached_full_focused = None;
+                        self.reload_stream_into_state(&mut state, false).await?;
+                        state.focused_index = (!state.raw_items.is_empty()).then_some(0);
+                        state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: format!("已将 {count} 条内容合并保存为收藏笔记"),
+                        });
+                        self.publish_snapshot(&mut state).await;
+                    } else {
+                        effects.push(ShellEffect::ToastFeedback {
+                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                        });
+                    }
+                }
+            }
+
             PresenterAction::RequestQuickNote => {
                 if let Some(target_id) = resolve_action_target_id_with_top_fallback(&state) {
                     effects.push(ShellEffect::OpenQuickNoteOverlay { item_id: target_id });
@@ -1414,6 +1831,7 @@ impl QollectPresenter {
     ) -> Result<(), String> {
         state.surface_mode = target;
         state.selected_ids.clear();
+        state.session_unfavorited_ids.clear();
         state.focused_index = None;
         state.cached_full_focused = None;
         self.reload_stream_into_state(state, false).await
@@ -1437,11 +1855,25 @@ impl QollectPresenter {
         let filter = state.active_filter().clone();
         let limit = filter.page_limit.clamp(1, MAX_PAGE_LIMIT);
 
-        let text_query = filter.effective_text_query();
+        let tag_facets = self
+            .manager
+            .get_tag_facets(
+                120,
+                surface == SurfaceMode::Collection,
+                filter.workbench_pinned_only,
+            )
+            .await
+            .unwrap_or_default();
+        let available_tags: Vec<String> = tag_facets.iter().map(|f| f.tag.clone()).collect();
+
+        let text_query = filter.effective_text_query_with_known_tags(&available_tags);
         let mut fetched = match surface {
             SurfaceMode::History => {
                 if filter.has_committed_user_filters() {
-                    let core_filters = filter.to_core_search_filters(SurfaceMode::History);
+                    let core_filters = filter.to_core_search_filters_with_known_tags(
+                        SurfaceMode::History,
+                        &available_tags,
+                    );
                     self.manager
                         .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
                         .await
@@ -1455,7 +1887,10 @@ impl QollectPresenter {
             }
             SurfaceMode::Collection => {
                 if filter.has_committed_user_filters() {
-                    let core_filters = filter.to_core_search_filters(SurfaceMode::Collection);
+                    let core_filters = filter.to_core_search_filters_with_known_tags(
+                        SurfaceMode::Collection,
+                        &available_tags,
+                    );
                     self.manager
                         .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
                         .await
@@ -1469,21 +1904,32 @@ impl QollectPresenter {
             }
         };
 
+        // Keep session-unfavorited cards in place during the current Collection view session
+        // so accidental star clicks can be undone with a single click.
+        if surface == SurfaceMode::Collection
+            && !filter.has_committed_user_filters()
+            && !state.session_unfavorited_ids.is_empty()
+        {
+            let mut ordered = state.session_unfavorited_ids.clone();
+            ordered.sort_by_key(|(_, orig_idx)| *orig_idx);
+            let mut still_valid = Vec::new();
+            for (unfav_id, orig_idx) in ordered {
+                if fetched.iter().any(|it| it.id == unfav_id) {
+                    continue;
+                }
+                if let Ok(Some(item)) = self.manager.get_item_by_id(&unfav_id).await {
+                    let pos = orig_idx.min(fetched.len());
+                    fetched.insert(pos, item);
+                    still_valid.push((unfav_id, orig_idx));
+                }
+            }
+            state.session_unfavorited_ids = still_valid;
+        }
+
         let has_more = fetched.len() > limit;
         if fetched.len() > limit {
             fetched.truncate(limit);
         }
-
-        let tag_facets = self
-            .manager
-            .get_tag_facets(
-                120,
-                surface == SurfaceMode::Collection,
-                filter.workbench_pinned_only,
-            )
-            .await
-            .unwrap_or_default();
-        let available_tags: Vec<String> = tag_facets.iter().map(|f| f.tag.clone()).collect();
 
         // Prune selected IDs that are no longer visible in the active stream.
         state
@@ -1545,7 +1991,11 @@ impl QollectPresenter {
             self.manager
                 .copy_plain_text(text)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if !skip_touch {
+                let _ = self.manager.touch(&item.id).await;
+            }
+            Ok(())
         } else {
             self.manager
                 .copy_to_clipboard_ext(item, skip_touch)
@@ -1585,6 +2035,29 @@ impl QollectPresenter {
             light_item
         };
 
+        let file_entries = if full_item.type_ == "file" {
+            let cache_hit = state
+                .cached_file_entries
+                .as_ref()
+                .is_some_and(|(id, _)| id == &full_item.id);
+            if cache_hit {
+                state
+                    .cached_file_entries
+                    .as_ref()
+                    .map(|(_, entries)| entries.clone())
+                    .unwrap_or_default()
+            } else {
+                let raw_paths = full_item.content.clone().unwrap_or_default();
+                let entries = tokio::task::spawn_blocking(move || inspect_file_entries(&raw_paths))
+                    .await
+                    .unwrap_or_default();
+                state.cached_file_entries = Some((full_item.id.clone(), entries.clone()));
+                entries
+            }
+        } else {
+            Vec::new()
+        };
+
         let active_transform_for_item = state
             .active_preview_transform
             .as_ref()
@@ -1597,6 +2070,7 @@ impl QollectPresenter {
             &state.language,
             now_secs,
             active_transform_for_item,
+            file_entries,
         ))
     }
 
@@ -1654,6 +2128,7 @@ impl QollectPresenter {
             preview,
             timeline_offsets,
             has_more: state.has_more,
+            scroll_to_top_seq: state.scroll_to_top_seq,
             last_error: state.last_error.clone(),
         });
 
@@ -1942,6 +2417,7 @@ fn project_preview_model(
     language: &str,
     now_secs: i64,
     requested_transform: Option<TransformRuleId>,
+    file_entries: Vec<FileEntryPreview>,
 ) -> PreviewViewModel {
     let raw_body = item.content.as_deref().unwrap_or_default();
     let (body_text, is_render_truncated) = truncate_for_preview_render(raw_body);
@@ -1981,6 +2457,8 @@ fn project_preview_model(
         item_type: item.type_.clone(),
         body_text,
         is_render_truncated,
+        has_raw_formats: item.has_raw_formats,
+        file_entries,
         ocr_text: item.ocr_text.clone(),
         code_language: item.code_language.clone(),
         user_note: item.user_note.clone(),

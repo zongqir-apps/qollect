@@ -3,10 +3,13 @@ pub mod tray_daemon;
 pub mod win32_paste;
 pub mod window_ctl;
 
+pub use mimalloc::MiMalloc;
+
 pub use hotkey::{
-    is_reserved_system_shortcut, parse_global_hotkey, resolve_startup_hotkey, ParsedGlobalHotkey,
-    DEFAULT_TOGGLE_SHORTCUT, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT,
-    WIN32_MOD_SHIFT, WIN32_MOD_WIN,
+    is_reserved_system_shortcut, parse_global_hotkey, resolve_startup_hotkey,
+    HotkeySuppressionState, ParsedGlobalHotkey, DEFAULT_TOGGLE_SHORTCUT, HOTKEY_POST_KEYUP_DRAIN_MS,
+    HOTKEY_SUPPRESS_MAX_MS, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT, WIN32_MOD_SHIFT,
+    WIN32_MOD_WIN,
 };
 pub use tray_daemon::{
     build_tray_menu_labels, build_tray_tooltip, wake_existing_instance, TrayDaemonEvent,
@@ -15,11 +18,16 @@ pub use tray_daemon::{
 pub use win32_paste::{
     compute_paste_strategy, get_last_external_active_window, is_ignored_shell_class,
     push_mru_entry, record_external_active_window, spawn_foreground_auto_paste,
-    start_external_window_tracker, PasteShortcut, TrackedExternalWindow, MAX_EXTERNAL_WINDOW_MRU,
+    start_external_window_tracker, stop_external_window_tracker, PasteShortcut,
+    TrackedExternalWindow, MAX_EXTERNAL_WINDOW_MRU,
 };
 pub use window_ctl::{
-    acquire_single_instance, choose_window_position_near_cursor, ensure_win32_user_font_installed,
-    hide_win32_hwnd, is_win32_autostart_enabled, is_win32_hwnd_visible_or_unbound,
+    acquire_single_instance, apply_win32_rounded_corners, arm_hotkey_suppression,
+    choose_window_position_near_cursor, choose_window_position_near_cursor_scaled,
+    clamp_win32_hwnd_to_work_area, compute_clamped_physical_popup_size,
+    ensure_win32_user_font_installed, hide_win32_hwnd, hud_window_corner_radius_px,
+    is_win32_autostart_enabled, is_win32_hwnd_foreground, is_win32_hwnd_visible_or_unbound,
+    is_win32_vk_pressed, register_hud_hwnd_and_install_guard, registered_hud_hwnd,
     resolve_default_app_data_dir, set_win32_autostart, set_win32_hwnd_always_on_top,
     should_start_minimized_from_args, show_win32_hwnd_near_cursor, trim_win32_working_set,
     SingleInstanceGuard,
@@ -218,5 +226,103 @@ mod tests {
                 focus_hwnd: 420
             }
         );
+    }
+
+    #[test]
+    fn hotkey_suppression_state_machine_blocks_chord_until_keyup_drain_and_caps_safely() {
+        use crate::hotkey::{
+            HotkeySuppressionState, HOTKEY_POST_KEYUP_DRAIN_MS, HOTKEY_SUPPRESS_MAX_MS,
+        };
+
+        let mut st = HotkeySuppressionState::default();
+        assert!(!st.should_suppress(100, false));
+
+        // Arm on WM_HOTKEY for Alt+X (VK_X = 0x58) at t=1000ms
+        st.arm(0x58, 1000);
+        // While X is still held after Alt is released, WndProc drops WM_CHAR / WM_IME_*
+        assert!(st.should_suppress(1030, true));
+        assert!(st.should_suppress(1120, true));
+        // Unrelated key-up does not cancel X's suppression
+        st.on_key_up(0x12, 1130); // VK_MENU (Alt)
+        assert!(st.should_suppress(1140, true));
+        // X key-up narrows deadline to t + drain window
+        st.on_key_up(0x58, 1150);
+        assert!(st.should_suppress(1150 + HOTKEY_POST_KEYUP_DRAIN_MS, false));
+        assert!(!st.should_suppress(1150 + HOTKEY_POST_KEYUP_DRAIN_MS + 1, false));
+
+        // If WM_KEYUP was eaten by another window, observing !pressed clamps to drain window
+        st.arm(0x58, 2000);
+        assert!(st.should_suppress(2020, false));
+        assert!(st.should_suppress(2020 + HOTKEY_POST_KEYUP_DRAIN_MS, false));
+        assert!(!st.should_suppress(2020 + HOTKEY_POST_KEYUP_DRAIN_MS + 1, false));
+
+        // Hard safety cap prevents stuck suppression even if key stays held forever
+        st.arm(0x58, 3000);
+        assert!(st.should_suppress(3000 + HOTKEY_SUPPRESS_MAX_MS, true));
+        assert!(!st.should_suppress(3000 + HOTKEY_SUPPRESS_MAX_MS + 1, true));
+    }
+
+    #[test]
+    fn single_instance_key_normalization_and_tray_title_share_identical_hash() {
+        use crate::tray_daemon::{instance_window_title_for_key, tray_primary_hud_event};
+        use crate::window_ctl::{normalized_instance_hash, single_instance_mutex_name};
+
+        let a = r"  C:\Users\宗旗\AppData\Roaming\Qollect\  ";
+        let b = r"c:\users\宗旗\appdata\roaming\qollect/";
+        let c = r"C:\Users\宗旗\AppData\Roaming\Qollect";
+
+        let ha = normalized_instance_hash(a);
+        assert_eq!(ha, normalized_instance_hash(b));
+        assert_eq!(ha, normalized_instance_hash(c));
+
+        // Long paths > 96 chars that differ only near the tail must NOT collide.
+        let prefix = "C:\\Users\\VeryLongEnterpriseUserProfileDirectoryName\\AppData\\Roaming\\Organizations\\QollectorWorkspace\\";
+        let p1 = format!("{prefix}profile_alpha");
+        let p2 = format!("{prefix}profile_beta");
+        assert!(p1.len() > 96);
+        assert_ne!(normalized_instance_hash(&p1), normalized_instance_hash(&p2));
+
+        // Mutex name and tray daemon wake window title must embed the exact same 16-hex hash.
+        let expected_hex = format!("{ha:016x}");
+        assert_eq!(
+            single_instance_mutex_name(a),
+            format!("Local\\QollectGpui_{expected_hex}")
+        );
+        assert_eq!(
+            instance_window_title_for_key(b),
+            format!("QollectTrayDaemon_{expected_hex}")
+        );
+
+        // Tray right-click primary item maps snapshot visibility deterministically.
+        assert_eq!(tray_primary_hud_event(true), TrayDaemonEvent::HideHud);
+        assert_eq!(tray_primary_hud_event(false), TrayDaemonEvent::ShowHud);
+    }
+
+    #[test]
+    fn heterogeneous_dpi_popup_sizing_clamps_to_work_area_and_scales_gap_and_avoid_rect() {
+        use crate::window_ctl::{
+            choose_window_position_near_cursor_scaled, compute_clamped_physical_popup_size,
+        };
+
+        // 200% DPI on a compact 1280x720 work area: 760x560 logical -> 1520x1120 raw -> clamped to 1280x720.
+        let (pw, ph) = compute_clamped_physical_popup_size(760, 560, 2.0, 1280, 720);
+        assert_eq!((pw, ph), (1280, 720));
+
+        // 150% DPI on a 2560x1400 work area: 400x520 logical -> 600x780 physical (unclamped).
+        let (pw2, ph2) = compute_clamped_physical_popup_size(400, 520, 1.5, 2560, 1400);
+        assert_eq!((pw2, ph2), (600, 780));
+
+        // Secondary monitor with negative coordinates at 200% DPI: gap scales to 36px,
+        // and final rect remains strictly inside the monitor's work area.
+        let (scr_x, scr_y, scr_w, scr_h) = (-3840, 0, 3840, 2080);
+        let (cx, cy) = (-2000, 1000);
+        let (x, y) = choose_window_position_near_cursor_scaled(
+            cx, cy, 720, 960, scr_x, scr_y, scr_w, scr_h, 2.0,
+        );
+        assert!(x >= scr_x && x + 720 <= scr_x + scr_w);
+        assert!(y >= scr_y && y + 960 <= scr_y + scr_h);
+        // At 200% scale, gap = 36px and avoid_rect is 600x168 around cursor, so the candidate
+        // placed to the right or left must clear the cursor by at least 36px horizontally.
+        assert!((x - cx).abs() >= 36);
     }
 }

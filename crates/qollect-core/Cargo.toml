@@ -9,6 +9,10 @@ description = "Headless core engine for Qollect (SQLite, clipboard capture, OCR,
 name = "qollect_core"
 path = "src/lib.rs"
 
+[features]
+default = ["mcp-server"]
+mcp-server = ["dep:warp"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,7 +30,7 @@ fast_image_resize = { version = "5", features = ["image"] }
 arboard = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 base64 = "0.22"
-warp = "0.3"
+warp = { version = "0.3", optional = true }
 aes-gcm = "0.10"
 zstd = "0.13"
 jieba-rs = { version = "0.8", default-features = false, features = ["default-dict"] }

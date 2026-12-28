@@ -235,7 +235,11 @@ where
                             div()
                                 .text_size(px(11.))
                                 .text_color(palette.text_secondary)
-                                .child("内容超过本地二维码容量（450B）或属于图片/文件。点击确认后，先在本地用随机 256 位密钥加密，再上传密文至中继，解密密钥仅保存在链接 # 后，服务器无法解密。"),
+                                .child(if content_type == "text" && *payload_bytes <= 450 {
+                                    "已开启「强制上传非 ASCII 长文本」，为避免中文二维码过密难以扫码，将先在本地用随机 256 位密钥加密，再上传密文至中继生成精简链接二维码，服务器无法解密。"
+                                } else {
+                                    "内容超过本地二维码容量（450B）或属于图片/文件。点击确认后，先在本地用随机 256 位密钥加密，再上传密文至中继，解密密钥仅保存在链接 # 后，服务器无法解密。"
+                                }),
                         ),
                 )
                 .child(
@@ -269,6 +273,8 @@ where
                     h_flex()
                         .w_full()
                         .pt(px(2.))
+                        .flex_wrap()
+                        .gap(px(6.))
                         .justify_between()
                         .items_center()
                         .child(modal_btn(
@@ -319,7 +325,7 @@ where
                 .py(px(22.))
                 .items_center()
                 .gap(px(10.))
-                .child(lucide_icon("upload-cloud", 24.0, palette.accent))
+                .child(lucide_icon("cloud-upload", 24.0, palette.accent))
                 .child(div().text_size(px(12.)).text_color(palette.text_secondary).child(detail))
                 .child(modal_btn(
                     "btn-share-abort",

@@ -1,8 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
 
+#[cfg(target_os = "windows")]
+use parking_lot::Condvar;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::hotkey::ParsedGlobalHotkey;
 
@@ -132,24 +137,43 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
 
 struct SharedDaemonState {
     events: Mutex<VecDeque<TrayDaemonEvent>>,
+    event_notify: Arc<Notify>,
     menu_snapshot: Mutex<TrayMenuSnapshot>,
     desired_hotkey: Mutex<Option<ParsedGlobalHotkey>>,
     hotkey_registered: AtomicBool,
     stopped: AtomicBool,
+    #[cfg(target_os = "windows")]
+    rebind_reply: (Mutex<Option<Result<(), String>>>, Condvar),
+    #[cfg(target_os = "windows")]
+    shutdown_done: (Mutex<bool>, Condvar),
     #[cfg(target_os = "windows")]
     instance_window_title: Option<String>,
     #[cfg(target_os = "windows")]
     helper_hwnd: std::sync::atomic::AtomicUsize,
 }
 
-#[cfg(target_os = "windows")]
-fn instance_window_title_for_key(instance_key: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in instance_key.to_ascii_lowercase().bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+impl SharedDaemonState {
+    fn enqueue_event(&self, event: TrayDaemonEvent) {
+        if !self.stopped.load(Ordering::SeqCst) {
+            self.events.lock().push_back(event);
+            self.event_notify.notify_one();
+        }
     }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn instance_window_title_for_key(instance_key: &str) -> String {
+    let hash = crate::window_ctl::normalized_instance_hash(instance_key);
     format!("QollectTrayDaemon_{hash:016x}")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn tray_primary_hud_event(is_hud_visible: bool) -> TrayDaemonEvent {
+    if is_hud_visible {
+        TrayDaemonEvent::HideHud
+    } else {
+        TrayDaemonEvent::ShowHud
+    }
 }
 
 /// Wake an already-running Qollect instance scoped by `instance_key` so a second launch
@@ -188,10 +212,15 @@ impl TrayDaemonHandle {
         let _ = instance_key;
         let inner = Arc::new(SharedDaemonState {
             events: Mutex::new(VecDeque::with_capacity(16)),
+            event_notify: Arc::new(Notify::new()),
             menu_snapshot: Mutex::new(initial_snapshot),
             desired_hotkey: Mutex::new(initial_hotkey),
             hotkey_registered: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            #[cfg(target_os = "windows")]
+            rebind_reply: (Mutex::new(None), Condvar::new()),
+            #[cfg(target_os = "windows")]
+            shutdown_done: (Mutex::new(false), Condvar::new()),
             #[cfg(target_os = "windows")]
             instance_window_title: instance_key.map(instance_window_title_for_key),
             #[cfg(target_os = "windows")]
@@ -218,10 +247,15 @@ impl TrayDaemonHandle {
         Self {
             inner: Arc::new(SharedDaemonState {
                 events: Mutex::new(VecDeque::with_capacity(16)),
+                event_notify: Arc::new(Notify::new()),
                 menu_snapshot: Mutex::new(initial_snapshot),
                 desired_hotkey: Mutex::new(initial_hotkey),
                 hotkey_registered: AtomicBool::new(has_hk),
                 stopped: AtomicBool::new(false),
+                #[cfg(target_os = "windows")]
+                rebind_reply: (Mutex::new(None), Condvar::new()),
+                #[cfg(target_os = "windows")]
+                shutdown_done: (Mutex::new(true), Condvar::new()),
                 #[cfg(target_os = "windows")]
                 instance_window_title: None,
                 #[cfg(target_os = "windows")]
@@ -231,9 +265,15 @@ impl TrayDaemonHandle {
     }
 
     pub fn push_event(&self, event: TrayDaemonEvent) {
-        if !self.inner.stopped.load(Ordering::SeqCst) {
-            self.inner.events.lock().push_back(event);
-        }
+        self.inner.enqueue_event(event);
+    }
+
+    pub fn event_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.event_notify)
+    }
+
+    pub fn wake_coordinator(&self) {
+        self.inner.event_notify.notify_one();
     }
 
     pub fn drain_events(&self) -> Vec<TrayDaemonEvent> {
@@ -243,6 +283,10 @@ impl TrayDaemonHandle {
 
     pub fn current_menu_snapshot(&self) -> TrayMenuSnapshot {
         self.inner.menu_snapshot.lock().clone()
+    }
+
+    pub fn current_hotkey(&self) -> Option<ParsedGlobalHotkey> {
+        self.inner.desired_hotkey.lock().clone()
     }
 
     pub fn current_hotkey_label(&self) -> Option<String> {
@@ -268,18 +312,46 @@ impl TrayDaemonHandle {
     }
 
     pub fn rebind_hotkey(&self, next_hotkey: Option<ParsedGlobalHotkey>) {
+        let _ = self.rebind_hotkey_sync(next_hotkey);
+    }
+
+    /// Synchronously apply a new global hotkey on the Win32 daemon thread, rolling back to the
+    /// previous registered hotkey and returning `Err` if `RegisterHotKey` fails due to OS conflict.
+    pub fn rebind_hotkey_sync(
+        &self,
+        next_hotkey: Option<ParsedGlobalHotkey>,
+    ) -> Result<(), String> {
         let has_hk = next_hotkey.is_some();
-        *self.inner.desired_hotkey.lock() = next_hotkey;
         #[cfg(target_os = "windows")]
         {
             if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {
+                let mut reply = self.inner.rebind_reply.0.lock();
+                *reply = None;
+                *self.inner.desired_hotkey.lock() = next_hotkey;
                 imp_win32::post_helper_command(&self.inner, imp_win32::WM_APP_REBIND_HOTKEY);
-            } else {
-                self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_millis(600);
+                while reply.is_none() {
+                    if self
+                        .inner
+                        .rebind_reply
+                        .1
+                        .wait_until(&mut reply, deadline)
+                        .timed_out()
+                    {
+                        break;
+                    }
+                }
+                let result = reply.take().unwrap_or_else(|| {
+                    Err("快捷键应用超时，请关闭托盘菜单后重试".to_string())
+                });
+                self.inner.event_notify.notify_one();
+                return result;
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        *self.inner.desired_hotkey.lock() = next_hotkey;
         self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
+        self.inner.event_notify.notify_one();
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -287,8 +359,21 @@ impl TrayDaemonHandle {
             return;
         }
         self.inner.hotkey_registered.store(false, Ordering::SeqCst);
+        self.inner.event_notify.notify_waiters();
         #[cfg(target_os = "windows")]
-        imp_win32::post_helper_command(&self.inner, imp_win32::WM_APP_SHUTDOWN);
+        {
+            if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {
+                imp_win32::post_helper_command(&self.inner, imp_win32::WM_APP_SHUTDOWN);
+                let mut done = self.inner.shutdown_done.0.lock();
+                if !*done {
+                    let _ = self
+                        .inner
+                        .shutdown_done
+                        .1
+                        .wait_for(&mut done, Duration::from_millis(500));
+                }
+            }
+        }
     }
 }
 
@@ -309,18 +394,20 @@ mod imp_win32 {
         NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
-        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
-        WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+        AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+        GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
+        MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP,
+        WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSW, WS_EX_TOOLWINDOW,
     };
 
     use super::{
-        build_tray_menu_labels, build_tray_tooltip, SharedDaemonState, TrayDaemonEvent,
+        build_tray_menu_labels, build_tray_tooltip, tray_primary_hud_event, SharedDaemonState,
+        TrayDaemonEvent,
     };
     use crate::win32_paste;
 
@@ -330,12 +417,19 @@ mod imp_win32 {
     pub const WM_APP_SHUTDOWN: u32 = WM_APP + 4;
     pub const WM_APP_WAKE_HUD: u32 = WM_APP + 5;
 
+    const DAEMON_WINDOW_CLASS: &str = "QollectGpuiTrayHotkeyDaemon";
+
     pub fn wake_existing_window(window_title: &str) -> bool {
-        let class_wide = encode_wide_null("QollectGpuiTrayDaemonClass");
+        let class_wide = encode_wide_null(DAEMON_WINDOW_CLASS);
         let title_wide = encode_wide_null(window_title);
         unsafe {
             match FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR(title_wide.as_ptr())) {
                 Ok(hwnd) if !hwnd.is_invalid() => {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
                     PostMessageW(Some(hwnd), WM_APP_WAKE_HUD, WPARAM(0), LPARAM(0)).is_ok()
                 }
                 _ => false,
@@ -362,8 +456,10 @@ mod imp_win32 {
         icon_active: HICON,
         icon_paused: HICON,
         hotkey_active: bool,
+        active_hotkey: Option<crate::hotkey::ParsedGlobalHotkey>,
         tray_added: bool,
         wm_taskbar_created: u32,
+        last_tray_lbutton_up: Option<std::time::Instant>,
     }
 
     fn encode_wide_null(s: &str) -> Vec<u16> {
@@ -405,7 +501,7 @@ mod imp_win32 {
     fn register_daemon_class() -> PCWSTR {
         static CLASS_NAME: OnceLock<Vec<u16>> = OnceLock::new();
         let wide = CLASS_NAME.get_or_init(|| {
-            let name = encode_wide_null("QollectGpuiTrayHotkeyDaemon");
+            let name = encode_wide_null(DAEMON_WINDOW_CLASS);
             unsafe {
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
                 let wc = WNDCLASSW {
@@ -421,14 +517,17 @@ mod imp_win32 {
         PCWSTR(wide.as_ptr())
     }
 
-    fn apply_hotkey_binding(hwnd: HWND, ctx: &mut DaemonThreadContext) {
+    fn apply_hotkey_binding(hwnd: HWND, ctx: &mut DaemonThreadContext) -> Result<(), String> {
         unsafe {
-            if ctx.hotkey_active {
+            let previous_hotkey = if ctx.hotkey_active {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE_HUD);
                 ctx.hotkey_active = false;
-            }
+                ctx.active_hotkey.take()
+            } else {
+                None
+            };
             let desired = ctx.shared.desired_hotkey.lock().clone();
-            if let Some(hk) = desired {
+            let outcome = if let Some(hk) = desired {
                 match RegisterHotKey(
                     Some(hwnd),
                     HOTKEY_ID_TOGGLE_HUD,
@@ -437,18 +536,47 @@ mod imp_win32 {
                 ) {
                     Ok(()) => {
                         ctx.hotkey_active = true;
+                        ctx.active_hotkey = Some(hk);
+                        Ok(())
                     }
                     Err(err) => {
                         eprintln!(
                             "[qollect-gpui] Failed to register global hotkey '{}': {err}",
                             hk.display_label
                         );
+                        // Roll back to previous active hotkey so the user is never left without one.
+                        if let Some(prev) = previous_hotkey {
+                            if RegisterHotKey(
+                                Some(hwnd),
+                                HOTKEY_ID_TOGGLE_HUD,
+                                HOT_KEY_MODIFIERS(prev.win32_modifiers),
+                                prev.win32_vk,
+                            )
+                            .is_ok()
+                            {
+                                ctx.hotkey_active = true;
+                                ctx.active_hotkey = Some(prev.clone());
+                                *ctx.shared.desired_hotkey.lock() = Some(prev);
+                            } else {
+                                *ctx.shared.desired_hotkey.lock() = None;
+                            }
+                        } else {
+                            *ctx.shared.desired_hotkey.lock() = None;
+                        }
+                        Err(format!(
+                            "快捷键 {} 已被其他程序占用，已保留原设置",
+                            hk.display_label
+                        ))
                     }
                 }
-            }
+            } else {
+                ctx.active_hotkey = None;
+                Ok(())
+            };
             ctx.shared
                 .hotkey_registered
                 .store(ctx.hotkey_active, Ordering::SeqCst);
+            outcome
         }
     }
 
@@ -552,7 +680,7 @@ mod imp_win32 {
 
             let cmd = selected.0 as usize;
             let event = match cmd {
-                CMD_TOGGLE_HUD => Some(TrayDaemonEvent::ToggleHud),
+                CMD_TOGGLE_HUD => Some(tray_primary_hud_event(snap.is_hud_visible)),
                 CMD_TOGGLE_DENSITY => Some(TrayDaemonEvent::ToggleDensity),
                 CMD_TOGGLE_PAUSE => Some(TrayDaemonEvent::TogglePauseRecording),
                 CMD_OPEN_SETTINGS => Some(TrayDaemonEvent::OpenSettings),
@@ -561,7 +689,7 @@ mod imp_win32 {
                 _ => None,
             };
             if let Some(ev) = event {
-                ctx.shared.events.lock().push_back(ev);
+                ctx.shared.enqueue_event(ev);
             }
         }
     }
@@ -593,17 +721,41 @@ mod imp_win32 {
 
             match msg {
                 WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_TOGGLE_HUD => {
-                    // Capture external foreground window synchronously before HUD takes focus!
-                    win32_paste::record_external_active_window();
-                    ctx.shared.events.lock().push_back(TrayDaemonEvent::ToggleHud);
+                    let vk = ctx
+                        .shared
+                        .desired_hotkey
+                        .lock()
+                        .as_ref()
+                        .map(|hk| hk.win32_vk)
+                        .unwrap_or(0);
+                    crate::window_ctl::arm_hotkey_suppression(vk);
+                    let hud_hwnd = crate::window_ctl::registered_hud_hwnd();
+                    if hud_hwnd != 0 && crate::window_ctl::is_win32_hwnd_foreground(hud_hwnd) {
+                        // 0ms immediate hide only when HUD actually owns foreground focus;
+                        // if covered by another window, bring it to foreground instead of hiding.
+                        crate::window_ctl::hide_win32_hwnd(hud_hwnd, false);
+                        ctx.shared.enqueue_event(TrayDaemonEvent::HideHud);
+                    } else {
+                        // Capture external foreground window synchronously before HUD takes focus!
+                        win32_paste::record_external_active_window();
+                        ctx.shared.enqueue_event(TrayDaemonEvent::ShowHud);
+                    }
                     LRESULT(0)
                 }
                 WM_APP_TRAY_CALLBACK => {
                     let mouse_msg = (lparam.0 as u32) & 0xFFFF;
                     match mouse_msg {
                         WM_LBUTTONUP => {
-                            win32_paste::record_external_active_window();
-                            ctx.shared.events.lock().push_back(TrayDaemonEvent::ToggleHud);
+                            let now = std::time::Instant::now();
+                            let is_rapid_double = ctx
+                                .last_tray_lbutton_up
+                                .map(|prev| now.duration_since(prev) < std::time::Duration::from_millis(350))
+                                .unwrap_or(false);
+                            ctx.last_tray_lbutton_up = Some(now);
+                            if !is_rapid_double {
+                                win32_paste::record_external_active_window();
+                                ctx.shared.enqueue_event(TrayDaemonEvent::ToggleHud);
+                            }
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
                             show_native_context_menu(hwnd, ctx);
@@ -613,7 +765,10 @@ mod imp_win32 {
                     LRESULT(0)
                 }
                 WM_APP_REBIND_HOTKEY => {
-                    apply_hotkey_binding(hwnd, ctx);
+                    let res = apply_hotkey_binding(hwnd, ctx);
+                    let mut reply = ctx.shared.rebind_reply.0.lock();
+                    *reply = Some(res);
+                    ctx.shared.rebind_reply.1.notify_all();
                     LRESULT(0)
                 }
                 WM_APP_SYNC_TRAY => {
@@ -622,7 +777,7 @@ mod imp_win32 {
                 }
                 WM_APP_WAKE_HUD => {
                     win32_paste::record_external_active_window();
-                    ctx.shared.events.lock().push_back(TrayDaemonEvent::ShowHud);
+                    ctx.shared.enqueue_event(TrayDaemonEvent::ShowHud);
                     LRESULT(0)
                 }
                 WM_APP_SHUTDOWN => {
@@ -654,8 +809,10 @@ mod imp_win32 {
             icon_active: decode_png_hicon(ACTIVE_PNG_BYTES),
             icon_paused: decode_png_hicon(PAUSED_PNG_BYTES),
             hotkey_active: false,
+            active_hotkey: None,
             tray_added: false,
             wm_taskbar_created,
+            last_tray_lbutton_up: None,
         });
 
         let title_wide = shared
@@ -689,7 +846,7 @@ mod imp_win32 {
         };
 
         shared.helper_hwnd.store(hwnd.0 as usize, Ordering::SeqCst);
-        apply_hotkey_binding(hwnd, &mut boxed_ctx);
+        let _ = apply_hotkey_binding(hwnd, &mut boxed_ctx);
         upsert_tray_icon(hwnd, &mut boxed_ctx, true);
 
         unsafe {
@@ -706,6 +863,9 @@ mod imp_win32 {
             if !boxed_ctx.icon_paused.is_invalid() {
                 let _ = DestroyIcon(boxed_ctx.icon_paused);
             }
+            let mut done = shared.shutdown_done.0.lock();
+            *done = true;
+            shared.shutdown_done.1.notify_all();
         }
     }
 }

@@ -12,15 +12,18 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, MouseButton, Window, WindowControlArea, div, px};
 use qollect_presenter::{EmailRelayConfig, PresenterAction};
 
-use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSmartEscape};
+use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
 use crate::theme::{MacHudPalette, lucide_icon};
 
 pub struct EmailModalState {
     pub item_id: String,
     pub item_summary: String,
     pub config_mode: bool,
+    pub is_sending: bool,
+    pub send_error: Option<String>,
     pub enabled: bool,
     pub encryption: String,
+    pub base_config: EmailRelayConfig,
     pub recipients: Entity<InputState>,
     pub subject: Entity<InputState>,
     pub note: Entity<InputState>,
@@ -56,7 +59,16 @@ impl EmailModalState {
         let smtp_host = mk("smtp.exmail.qq.com", cfg.smtp_host.clone(), window, cx);
         let smtp_port = mk("465", cfg.smtp_port.to_string(), window, cx);
         let username = mk("SMTP 登录账号 (通常同发件人邮箱)", cfg.username.clone(), window, cx);
-        let password = mk("SMTP 密码/授权码 (保持 •••••••• 不变)", cfg.password.clone(), window, cx);
+        let has_saved_password = !cfg.password.is_empty();
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(if has_saved_password {
+                    "已保存密码/授权码，留空保持不变"
+                } else {
+                    "SMTP 密码 / 授权码"
+                })
+                .masked(true)
+        });
         let from_address = mk("发件人邮箱", cfg.from_address.clone(), window, cx);
         let default_recipients = mk("默认收件人 (逗号分隔)", cfg.default_recipients.join(", "), window, cx);
 
@@ -71,8 +83,11 @@ impl EmailModalState {
             item_id,
             item_summary,
             config_mode,
+            is_sending: false,
+            send_error: None,
             enabled: cfg.enabled || config_mode,
             encryption: if cfg.encryption.is_empty() { "tls".to_string() } else { cfg.encryption.clone() },
+            base_config: cfg.clone(),
             recipients,
             subject,
             note,
@@ -99,20 +114,22 @@ impl EmailModalState {
 
     pub fn build_config(&self, cx: &App) -> EmailRelayConfig {
         let port = self.smtp_port.read(cx).value().trim().parse::<u16>().unwrap_or(465);
-        EmailRelayConfig {
-            enabled: self.enabled,
-            smtp_host: self.smtp_host.read(cx).value().trim().to_string(),
-            smtp_port: port,
-            encryption: self.encryption.clone(),
-            allow_insecure_certs: false,
-            username: self.username.read(cx).value().trim().to_string(),
-            password: self.password.read(cx).value().to_string(),
-            from_address: self.from_address.read(cx).value().trim().to_string(),
-            from_name: "Qollect".to_string(),
-            default_recipients: split_emails(&self.default_recipients.read(cx).value()),
-            send_to_self_by_default: true,
-            subject_prefix: "[Qollect] ".to_string(),
-        }
+        let entered_pass = self.password.read(cx).value().to_string();
+        let password = if entered_pass.is_empty() {
+            self.base_config.password.clone()
+        } else {
+            entered_pass
+        };
+        let mut cfg = self.base_config.clone();
+        cfg.enabled = self.enabled;
+        cfg.smtp_host = self.smtp_host.read(cx).value().trim().to_string();
+        cfg.smtp_port = port;
+        cfg.encryption = self.encryption.clone();
+        cfg.username = self.username.read(cx).value().trim().to_string();
+        cfg.password = password;
+        cfg.from_address = self.from_address.read(cx).value().trim().to_string();
+        cfg.default_recipients = split_emails(&self.default_recipients.read(cx).value());
+        cfg
     }
 }
 
@@ -136,14 +153,15 @@ pub fn render_email_modal<V: 'static, F>(
 where
     F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
-    let field = |label: &'static str, input: &Entity<InputState>, id: &'static str| {
+    let field = |label: &'static str, input: &Entity<InputState>, id: &'static str, secret: bool| {
+        let inp = Input::new(input).id(id).appearance(false).bordered(false).w_full();
         v_flex().w_full().gap(px(4.))
             .child(div().text_size(px(11.)).text_color(palette.text_secondary).child(label))
             .child(
                 div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.))
                     .bg(palette.input_bg).border_1().border_color(palette.input_border)
                     .flex().items_center()
-                    .child(Input::new(input).id(id).appearance(false).bordered(false).w_full()),
+                    .child(if secret { inp.mask_toggle() } else { inp }),
             )
     };
 
@@ -164,6 +182,8 @@ where
 
     let ev_close = on_event.clone();
     let ev_esc = on_event.clone();
+    let ev_ctrl_enter = on_event.clone();
+    let is_cfg = modal.config_mode;
     let ev_mode = on_event.clone();
     let ev_enc = on_event.clone();
     let ev_en = on_event.clone();
@@ -182,6 +202,10 @@ where
         .on_action(cx.listener(move |this, _: &HudSmartEscape, window, cx| {
             cx.stop_propagation();
             ev_esc(this, EmailModalEvent::Close, window, cx);
+        }))
+        .on_action(cx.listener(move |this, _: &HudSaveQuickNote, window, cx| {
+            cx.stop_propagation();
+            ev_ctrl_enter(this, if is_cfg { EmailModalEvent::SaveConfig } else { EmailModalEvent::SendNow }, window, cx);
         }))
         .child(
             h_flex().w_full().h(px(42.)).px(px(14.)).items_center().justify_between()
@@ -217,16 +241,16 @@ where
                 ),
         )
         .child(if modal.config_mode {
-            v_flex().flex_1().w_full().p(px(14.)).gap(px(8.)).overflow_hidden()
+            v_flex().id("email-config-scroll").flex_1().w_full().p(px(14.)).gap(px(8.)).overflow_y_scroll()
                 .child(
                     h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(field("SMTP 服务器", &modal.smtp_host, "email-smtp-host")))
-                        .child(div().w(px(74.)).child(field("端口", &modal.smtp_port, "email-smtp-port"))),
+                        .child(div().flex_1().child(field("SMTP 服务器", &modal.smtp_host, "email-smtp-host", false)))
+                        .child(div().w(px(74.)).child(field("端口", &modal.smtp_port, "email-smtp-port", false))),
                 )
-                .child(field("发件人邮箱", &modal.from_address, "email-from"))
-                .child(field("登录账号", &modal.username, "email-user"))
-                .child(field("授权码 / 密码", &modal.password, "email-pass"))
-                .child(field("默认收件人", &modal.default_recipients, "email-default-recips"))
+                .child(field("发件人邮箱", &modal.from_address, "email-from", false))
+                .child(field("登录账号", &modal.username, "email-user", false))
+                .child(field("授权码 / 密码", &modal.password, "email-pass", true))
+                .child(field("默认收件人", &modal.default_recipients, "email-default-recips", false))
                 .child(
                     h_flex().w_full().items_center().gap(px(8.)).pt(px(2.))
                         .child(
@@ -251,27 +275,34 @@ where
                         ),
                 )
         } else {
-            v_flex().flex_1().w_full().p(px(14.)).gap(px(10.)).overflow_hidden()
+            v_flex().id("email-send-scroll").flex_1().w_full().p(px(14.)).gap(px(10.)).overflow_y_scroll()
                 .child(
                     div().w_full().p(px(8.)).rounded(px(7.)).bg(palette.input_bg).border_1().border_color(palette.hairline)
                         .text_size(px(11.5)).text_color(palette.text_secondary).truncate()
                         .child(format!("待发内容: {}", modal.item_summary)),
                 )
-                .child(field("收件人", &modal.recipients, "email-recipients"))
-                .child(field("邮件主题 (可选)", &modal.subject, "email-subject"))
-                .child(field("附言备注 (可选)", &modal.note, "email-note"))
+                .child(field("收件人", &modal.recipients, "email-recipients", false))
+                .child(field("邮件主题 (可选)", &modal.subject, "email-subject", false))
+                .child(field("附言备注 (可选)", &modal.note, "email-note", false))
+                .when_some(modal.send_error.clone(), |col, err| {
+                    col.child(
+                        div().w_full().p(px(8.)).rounded(px(7.)).bg(palette.danger_hover_bg)
+                            .text_size(px(11.)).text_color(palette.danger_fg).child(err),
+                    )
+                })
         })
         .child(
             h_flex().w_full().h(px(46.)).px(px(14.)).items_center().justify_between()
                 .border_t_1().border_color(palette.hairline)
-                .child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child("Esc 返回剪贴板"))
+                .child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child("Ctrl+Enter 发送 · Esc 返回"))
                 .child(if modal.config_mode {
                     h_flex().items_center().gap(px(6.))
                         .child(pill_btn("btn-email-test", "测试连接", false, EmailModalEvent::TestConnection, &on_event, cx))
                         .child(pill_btn("btn-email-save-cfg", "保存配置", true, EmailModalEvent::SaveConfig, &on_event, cx))
                 } else {
+                    let send_lbl = if modal.is_sending { "发送中..." } else if modal.send_error.is_some() { "重试发送" } else { "立即发送" };
                     h_flex().items_center().gap(px(6.))
-                        .child(pill_btn("btn-email-send", "立即发送", true, EmailModalEvent::SendNow, &on_event, cx))
+                        .child(pill_btn("btn-email-send", send_lbl, true, EmailModalEvent::SendNow, &on_event, cx))
                 }),
         )
         .into_any_element()

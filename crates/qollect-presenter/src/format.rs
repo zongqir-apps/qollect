@@ -62,8 +62,28 @@ pub struct LinkSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSummary {
     pub primary_name: String,
+    pub primary_ext: Option<String>,
+    pub primary_is_dir: bool,
     pub total_count: usize,
     pub paths: Vec<String>,
+}
+
+/// Map a file extension / folder flag to a crisp Lucide icon name.
+pub fn file_icon_for_ext(ext: Option<&str>, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "folder";
+    }
+    match ext.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => "image",
+        "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => "music",
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => "video",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => "file-archive",
+        "xls" | "xlsx" | "csv" | "tsv" | "ods" => "file-spreadsheet",
+        "json" | "yaml" | "yml" | "toml" | "xml" => "braces",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "cs"
+        | "sh" | "ps1" | "sql" | "html" | "css" | "scss" => "file-code",
+        _ => "file-text",
+    }
 }
 
 /// Truncate UTF-8 text safely at character boundaries without panicking on CJK or Emoji.
@@ -145,16 +165,22 @@ pub fn format_exact_local_time(timestamp_secs: i64) -> String {
 }
 
 pub fn classify_timeline_bucket(timestamp_secs: i64, now_secs: i64) -> TimelineBucket {
-    const DAY_SECS: i64 = 86_400;
-    let now_day = now_secs.div_euclid(DAY_SECS);
-    let item_day = timestamp_secs.div_euclid(DAY_SECS);
-    let day_diff = now_day - item_day;
+    let day_diff = match (
+        Local.timestamp_opt(now_secs, 0).single(),
+        Local.timestamp_opt(timestamp_secs, 0).single(),
+    ) {
+        (Some(now_dt), Some(item_dt)) => (now_dt.date_naive() - item_dt.date_naive()).num_days(),
+        _ => {
+            const DAY_SECS: i64 = 86_400;
+            now_secs.div_euclid(DAY_SECS) - timestamp_secs.div_euclid(DAY_SECS)
+        }
+    };
 
     if day_diff <= 0 {
         TimelineBucket::Today
     } else if day_diff == 1 {
         TimelineBucket::Yesterday
-    } else if day_diff <= 7 {
+    } else if day_diff < 7 {
         TimelineBucket::Last7Days
     } else {
         TimelineBucket::Older
@@ -180,6 +206,33 @@ pub fn classify_timeline_tone(timestamp_secs: i64, now_secs: i64) -> TimelineTon
     }
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn parse_link_summary(raw: &str) -> Option<LinkSummary> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -196,7 +249,7 @@ pub fn parse_link_summary(raw: &str) -> Option<LinkSummary> {
     let path = if parsed.path() == "/" {
         String::new()
     } else {
-        parsed.path().to_string()
+        percent_decode_utf8(parsed.path())
     };
     Some(LinkSummary { domain, path })
 }
@@ -209,15 +262,27 @@ pub fn parse_file_summary(raw: &str) -> Option<FileSummary> {
         .map(ToString::to_string)
         .collect();
     let first = paths.first()?;
+    let trailing_sep = first.ends_with('/') || first.ends_with('\\');
     let trimmed_first = first.trim_end_matches(['/', '\\']);
     let primary_name = trimmed_first
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(trimmed_first)
         .to_string();
+    let primary_ext = if trailing_sep {
+        None
+    } else {
+        primary_name
+            .rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 8)
+            .map(|(_, ext)| ext.to_ascii_uppercase())
+    };
+    let primary_is_dir = trailing_sep || primary_ext.is_none();
 
     Some(FileSummary {
         primary_name,
+        primary_ext,
+        primary_is_dir,
         total_count: paths.len(),
         paths,
     })
@@ -489,9 +554,36 @@ pub fn extract_quick_entities(text: &str) -> Vec<QuickEntity> {
     };
 
     let lower = bounded.to_lowercase();
-    let has_otp_context = ["验证码", "校验码", "动态码", "code", "otp", "verification", "passcode"]
-        .iter()
-        .any(|kw| lower.contains(kw));
+    let has_otp_word = |needle: &str| {
+        lower.match_indices(needle).any(|(idx, _)| {
+            let before_ok = lower[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let after_ok = lower[idx + needle.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            before_ok && after_ok
+        })
+    };
+    let has_otp_context = [
+        "验证码",
+        "校验码",
+        "动态码",
+        "安全码",
+        "一次性密码",
+        "verification code",
+        "verify code",
+        "auth code",
+        "login code",
+        "security code",
+        "passcode",
+        "one-time",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+        || has_otp_word("otp");
     let has_meeting_context = [
         "会议号",
         "腾讯会议",

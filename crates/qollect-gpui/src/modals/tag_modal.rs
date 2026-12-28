@@ -8,7 +8,8 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{AnyElement, Context, Entity, MouseButton, Subscription, Window, div, px};
 use qollect_presenter::TagFacet;
 
-use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha};
+use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HUD_TAG_FILTER_CONTEXT, HudSaveQuickNote, HudSmartEscape};
+use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha, text_tooltip};
 
 /// Split raw DB tag (`"AI:沟通技巧"` or `"工作"`) into `(clean_label, is_ai)`.
 pub fn parse_display_tag(raw: &str) -> (&str, bool) {
@@ -22,6 +23,7 @@ pub fn parse_display_tag(raw: &str) -> (&str, bool) {
 
 pub struct TagPickerState {
     pub item_ids: Vec<String>,
+    pub is_batch_mode: bool,
     pub selected_tags: Vec<String>,
     pub ai_candidates: Vec<String>,
     pub input: Entity<InputState>,
@@ -36,25 +38,29 @@ impl TagPickerState {
         cx: &mut Context<V>,
         on_enter: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
+        let is_batch_mode = item_ids.len() > 1;
         let (mut selected_tags, mut ai_candidates) = (Vec::new(), Vec::new());
-        for raw in raw_existing_tags {
-            let (label, is_ai) = parse_display_tag(raw);
-            if label.is_empty() { continue; }
-            if is_ai {
-                if !ai_candidates.iter().any(|t: &String| t.eq_ignore_ascii_case(label)) { ai_candidates.push(label.to_string()); }
-            } else if !selected_tags.iter().any(|t: &String| t.eq_ignore_ascii_case(label)) {
-                selected_tags.push(label.to_string());
+        if !is_batch_mode {
+            for raw in raw_existing_tags {
+                let (label, is_ai) = parse_display_tag(raw);
+                if label.is_empty() { continue; }
+                if is_ai {
+                    if !ai_candidates.iter().any(|t: &String| t.eq_ignore_ascii_case(label)) { ai_candidates.push(label.to_string()); }
+                } else if !selected_tags.iter().any(|t: &String| t.eq_ignore_ascii_case(label)) {
+                    selected_tags.push(label.to_string());
+                }
             }
+            ai_candidates.retain(|ai| !selected_tags.iter().any(|u| u.eq_ignore_ascii_case(ai)));
         }
-        ai_candidates.retain(|ai| !selected_tags.iter().any(|u| u.eq_ignore_ascii_case(ai)));
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入或点选标签，Enter 添加..."));
+        let ph = if is_batch_mode { "输入要追加的标签（保留原有标签）..." } else { "输入或点选标签，Enter 添加..." };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         let sub = cx.subscribe_in(&input, window, move |view, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => cx.notify(),
             InputEvent::PressEnter { .. } => on_enter(view, window, cx),
             _ => {}
         });
         input.update(cx, |i, cx| i.focus(window, cx));
-        Self { item_ids, selected_tags, ai_candidates, input, _sub: sub }
+        Self { item_ids, is_batch_mode, selected_tags, ai_candidates, input, _sub: sub }
     }
 
     pub fn add_draft_tokens(&mut self, window: &mut Window, cx: &mut gpui_kit::App) -> bool {
@@ -107,13 +113,16 @@ where
     F: Fn(&mut V, TagPickerEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
     let q = picker.input.read(cx).value().trim().to_lowercase();
-    let can_ai = picker.item_ids.len() == 1;
-    let suggested: Vec<&TagFacet> = facets.iter().filter(|f| q.is_empty() || f.tag.to_lowercase().contains(&q)).take(18).collect();
-    let (on_bg, on_x, on_ai, on_save) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
+    let can_ai = !picker.is_batch_mode;
+    let title = if picker.is_batch_mode { format!("批量追加标签 ({} 条)", picker.item_ids.len()) } else { "标签".to_string() };
+    let suggested: Vec<&TagFacet> = facets.iter().filter(|f| q.is_empty() || f.tag.to_lowercase().contains(&q)).take(36).collect();
+    let (on_bg, on_esc, on_ctrl_enter, on_x, on_ai, on_save) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
 
-    div().id("hud-quick-overlay").occlude().absolute().inset_0().size_full()
+    div().id("hud-quick-overlay").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full()
         .bg(rgba_alpha(0x000000, if palette.is_dark { 0.36 } else { 0.16 }))
         .flex().items_center().justify_center().px(px(14.))
+        .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, TagPickerEvent::Close, w, cx); }))
+        .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| { cx.stop_propagation(); on_ctrl_enter(v, TagPickerEvent::Save, w, cx); }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, TagPickerEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
@@ -122,8 +131,8 @@ where
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex().w_full().items_center().justify_between()
-                        .child(h_flex().items_center().gap(px(5.)).child(lucide_icon("tag", 12.5, palette.accent)).child(div().text_size(px(12.)).font_semibold().text_color(palette.text_primary).child("标签")))
-                        .child(div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(99.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer()
+                        .child(h_flex().items_center().gap(px(5.)).child(lucide_icon("tag", 12.5, palette.accent)).child(div().text_size(px(12.)).font_semibold().text_color(palette.text_primary).child(title)))
+                        .child(div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(99.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip("关闭 (Esc)"))
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, TagPickerEvent::Close, w, cx); }))
                             .child(lucide_icon("x", 11.5, palette.text_secondary))),
                 )
@@ -131,7 +140,7 @@ where
                     col.child(h_flex().w_full().flex_wrap().gap(px(4.)).children(picker.selected_tags.iter().enumerate().map(|(ix, t)| {
                         let (rem, cb) = (t.clone(), on_event.clone());
                         h_flex().id(("tag-picked", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(99.))
-                            .bg(palette.accent_soft_bg).text_size(px(11.)).text_color(palette.accent).cursor_pointer()
+                            .bg(palette.accent_soft_bg).text_size(px(12.)).text_color(palette.accent).cursor_pointer()
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, TagPickerEvent::ToggleTag(rem.clone()), w, cx); }))
                             .child(t.clone()).child(lucide_icon("x", 9.5, palette.accent))
                     })))
@@ -149,7 +158,7 @@ where
                         })))
                 })
                 .when(!suggested.is_empty(), |col| {
-                    col.child(h_flex().w_full().max_h(px(104.)).overflow_hidden().flex_wrap().gap(px(4.)).children(suggested.into_iter().enumerate().map(|(ix, f)| {
+                    col.child(h_flex().id("tag-picker-suggest-scroll").w_full().max_h(px(108.)).overflow_y_scroll().flex_wrap().gap(px(4.)).children(suggested.into_iter().enumerate().map(|(ix, f)| {
                         let active = picker.selected_tags.iter().any(|t| t.eq_ignore_ascii_case(&f.tag));
                         let (tv, cb) = (f.tag.clone(), on_event.clone());
                         h_flex().id(("tag-suggest", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(99.))
@@ -157,7 +166,7 @@ where
                             .text_size(px(10.5)).text_color(if active { palette.accent } else { palette.text_secondary }).cursor_pointer()
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, TagPickerEvent::ToggleTag(tv.clone()), w, cx); }))
                             .when(f.is_ai_only, |r| r.child(lucide_icon("sparkles", 9.0, palette.text_tertiary)))
-                            .child(f.tag.clone()).child(div().text_size(px(9.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
+                            .child(f.tag.clone()).child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
                     })))
                 })
                 .child(
@@ -187,7 +196,7 @@ where
     let visible: Vec<&TagFacet> = facets.iter().filter(|f| q.is_empty() || f.tag.to_lowercase().contains(&q)).take(32).collect();
     let (on_mode, on_clear) = (on_event.clone(), on_event.clone());
 
-    v_flex().id("hud-tag-filter-panel").w_full().px(px(12.)).pb(px(7.)).gap(px(5.))
+    v_flex().id("hud-tag-filter-panel").key_context(HUD_TAG_FILTER_CONTEXT).w_full().px(px(12.)).pb(px(7.)).gap(px(5.))
         .child(
             h_flex().w_full().items_center().gap(px(5.))
                 .child(h_flex().flex_1().min_w_0().h(px(24.)).px(px(7.)).gap(px(4.)).items_center().rounded(px(6.)).bg(palette.input_bg).border_1().border_color(palette.input_border)
@@ -195,7 +204,7 @@ where
                     .child(Input::new(search_input).id("hud-tag-filter-search").appearance(false).bordered(false).w_full()))
                 .child(div().id("btn-tag-match-mode").h(px(24.)).px(px(6.)).rounded(px(6.))
                     .bg(if tag_match_all { palette.accent_soft_bg } else { palette.chip_bg })
-                    .text_size(px(10.)).font_semibold().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })
+                    .text_size(px(10.5)).font_semibold().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })
                     .flex().items_center().justify_center().cursor_pointer()
                     .on_click(cx.listener(move |v, _, w, cx| on_mode(v, TagFilterEvent::ToggleMatchMode, w, cx)))
                     .child(if tag_match_all { "AND" } else { "OR" }))
@@ -206,7 +215,7 @@ where
                 )),
         )
         .child(
-            h_flex().w_full().max_h(px(86.)).overflow_hidden().flex_wrap().items_center().gap(px(4.))
+            h_flex().id("hud-tag-filter-scroll").w_full().max_h(px(92.)).overflow_y_scroll().flex_wrap().items_center().gap(px(4.))
                 .children(visible.into_iter().enumerate().map(|(ix, f)| {
                     let selected = selected_tags.iter().any(|t| t.eq_ignore_ascii_case(&f.tag));
                     let (ts, cb) = (f.tag.clone(), on_event.clone());
@@ -216,7 +225,7 @@ where
                         .text_size(px(10.5)).text_color(if selected { palette.accent } else { palette.text_secondary }).cursor_pointer()
                         .on_click(cx.listener(move |v, _, w, cx| cb(v, TagFilterEvent::ToggleTag(ts.clone()), w, cx)))
                         .when(f.is_ai_only, |r| r.child(lucide_icon("sparkles", 9.0, if selected { palette.accent } else { palette.text_tertiary })))
-                        .child(f.tag.clone()).child(div().text_size(px(9.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
+                        .child(f.tag.clone()).child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
                 })),
         )
         .into_any_element()

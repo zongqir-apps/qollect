@@ -18,6 +18,7 @@ pub struct ChatContextCaptureState {
     wechat_enabled: AtomicBool,
     wecom_enabled: AtomicBool,
     mode: parking_lot::RwLock<String>,
+    notify: tokio::sync::Notify,
 }
 
 impl ChatContextCaptureState {
@@ -36,38 +37,63 @@ impl ChatContextCaptureState {
             wechat_enabled: AtomicBool::new(wechat_enabled),
             wecom_enabled: AtomicBool::new(wecom_enabled),
             mode: parking_lot::RwLock::new(mode),
+            notify: tokio::sync::Notify::new(),
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
+        self.notify.notify_one();
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 
     pub fn set_targets(&self, wechat_enabled: bool, wecom_enabled: bool) {
-        self.wechat_enabled.store(wechat_enabled, Ordering::Relaxed);
-        self.wecom_enabled.store(wecom_enabled, Ordering::Relaxed);
+        self.wechat_enabled.store(wechat_enabled, Ordering::Release);
+        self.wecom_enabled.store(wecom_enabled, Ordering::Release);
+        self.notify.notify_one();
     }
 
     pub fn is_wechat_enabled(&self) -> bool {
-        self.wechat_enabled.load(Ordering::Relaxed)
+        self.wechat_enabled.load(Ordering::Acquire)
     }
 
     pub fn is_wecom_enabled(&self) -> bool {
-        self.wecom_enabled.load(Ordering::Relaxed)
+        self.wecom_enabled.load(Ordering::Acquire)
     }
 
     pub fn set_mode(&self, mode: &str) {
         let mut m = self.mode.write();
         *m = mode.to_string();
+        drop(m);
+        self.notify.notify_one();
     }
 
     pub fn mode(&self) -> String {
         self.mode.read().clone()
     }
+}
+
+fn matches_chat_app(source_app: &str, wechat_enabled: bool, wecom_enabled: bool) -> bool {
+    let app = source_app.trim().to_lowercase();
+    if app.is_empty() {
+        return false;
+    }
+    let is_wecom = app.contains("企业微信") || app.contains("wxwork") || app.contains("wecom");
+    let is_wechat =
+        !is_wecom && (app.contains("微信") || app.contains("wechat") || app.contains("weixin"));
+    (wechat_enabled && is_wechat) || (wecom_enabled && is_wecom)
+}
+
+fn is_app_allowed_by_state(state: &ChatContextCaptureState, source_app: &str) -> bool {
+    state.is_enabled()
+        && matches_chat_app(
+            source_app,
+            state.is_wechat_enabled(),
+            state.is_wecom_enabled(),
+        )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,18 +159,7 @@ mod platform_impl {
         wechat_enabled: bool,
         wecom_enabled: bool,
     ) -> bool {
-        let app = source_app.trim().to_lowercase();
-        if app.is_empty() {
-            return false;
-        }
-        let is_wecom = app.contains("企业微信") || app.contains("wxwork") || app.contains("wecom");
-        let is_wechat =
-            !is_wecom && (app.contains("微信") || app.contains("wechat") || app.contains("weixin"));
-        (wechat_enabled && is_wechat) || (wecom_enabled && is_wecom)
-    }
-
-    pub fn is_chat_target(source_app: &str, window_title: &str) -> bool {
-        is_chat_target_filtered(source_app, window_title, true, true)
+        super::matches_chat_app(source_app, wechat_enabled, wecom_enabled)
     }
 
     /// Atomically verify that `hwnd_val` actually belongs to an enabled messaging executable
@@ -192,19 +207,21 @@ mod platform_impl {
         }
     }
 
-    pub fn is_hwnd_chat_process(hwnd_val: isize) -> bool {
-        is_hwnd_chat_process_filtered(hwnd_val, true, true)
+    pub fn capture_window_filtered(
+        hwnd_val: isize,
+        wechat_enabled: bool,
+        wecom_enabled: bool,
+    ) -> Option<WindowCaptureResult> {
+        capture_window_if_changed_filtered(hwnd_val, None, wechat_enabled, wecom_enabled)
     }
 
-    pub fn capture_window(hwnd_val: isize) -> Option<WindowCaptureResult> {
-        capture_window_if_changed(hwnd_val, None)
-    }
-
-    pub fn capture_window_if_changed(
+    pub fn capture_window_if_changed_filtered(
         hwnd_val: isize,
         skip_jpeg_if_hash: Option<&str>,
+        wechat_enabled: bool,
+        wecom_enabled: bool,
     ) -> Option<WindowCaptureResult> {
-        if !is_hwnd_chat_process(hwnd_val) {
+        if !is_hwnd_chat_process_filtered(hwnd_val, wechat_enabled, wecom_enabled) {
             return None;
         }
         unsafe {
@@ -379,6 +396,9 @@ async fn dispatch_chat_snapshot(
     title: String,
     jpeg_data: Vec<u8>,
 ) {
+    if manager.is_capture_suppressed() || !is_app_allowed_by_state(&state, &app_name) {
+        return;
+    }
     let Ok(permit) = SNAPSHOT_DISPATCH_SEMAPHORE.clone().try_acquire_owned() else {
         println!("[ChatContextCapture] Dropping snapshot: upload concurrency cap reached");
         return;
@@ -501,19 +521,64 @@ pub fn start_chat_context_monitor(
             let mut pending_app = String::new();
             let mut pending_title = String::new();
 
+            let mut last_collector_check_at: Option<Instant> = None;
+            let mut collector_ready_cached = false;
+
             loop {
-                tokio::time::sleep(MONITOR_POLL_INTERVAL).await;
+                let sleep_dur = if state.is_enabled()
+                    && (state.is_wechat_enabled() || state.is_wecom_enabled())
+                {
+                    MONITOR_POLL_INTERVAL
+                } else {
+                    Duration::from_millis(2500)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = state.notify.notified() => {}
+                }
 
                 if manager.is_shutting_down() {
                     break;
                 }
 
-                if !state.is_enabled() || manager.is_capture_suppressed() {
+                // Re-read authoritative switch state AFTER waking up so toggling on/off takes effect immediately.
+                let enabled_now = state.is_enabled()
+                    && (state.is_wechat_enabled() || state.is_wecom_enabled());
+                if !enabled_now || manager.is_capture_suppressed() {
+                    dirty = false;
+                    pending_jpeg = None;
+                    pending_app.clear();
+                    pending_title.clear();
+                    last_hwnd = None;
+                    last_app.clear();
+                    last_title.clear();
+                    last_hash.clear();
+                    last_sample.clear();
+                    capture_breaker.reset();
+                    upload_breaker.reset();
+                    continue;
+                }
+
+                let should_refresh_collector = last_collector_check_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if should_refresh_collector {
+                    collector_ready_cached = manager
+                        .load_collector_config()
+                        .await
+                        .ok()
+                        .map(|c| {
+                            c.enabled
+                                && !c.endpoint.trim().is_empty()
+                                && !c.token.trim().is_empty()
+                        })
+                        .unwrap_or(false);
+                    last_collector_check_at = Some(Instant::now());
+                }
+                if !collector_ready_cached {
                     dirty = false;
                     pending_jpeg = None;
                     last_hwnd = None;
-                    capture_breaker.reset();
-                    upload_breaker.reset();
                     continue;
                 }
 
@@ -533,16 +598,33 @@ pub fn start_chat_context_monitor(
                         wecom_on,
                     )
                 {
-                    if let Some(old_hwnd) = last_hwnd {
-                        if capture_breaker.allow_attempt() {
-                            if let Some(fresh) = tokio::task::spawn_blocking(move || platform_impl::capture_window(old_hwnd)).await.ok().flatten() {
-                                capture_breaker.record_success();
-                                if fresh.hash != last_hash {
-                                    pending_jpeg = Some(fresh.jpeg_bytes);
-                                    dirty = true;
+                    let drain_app = if pending_app.is_empty() {
+                        last_app.clone()
+                    } else {
+                        pending_app.clone()
+                    };
+                    let drain_allowed = !manager.is_capture_suppressed()
+                        && is_app_allowed_by_state(&state, &drain_app);
+                    if drain_allowed {
+                        if let Some(old_hwnd) = last_hwnd {
+                            if capture_breaker.allow_attempt() {
+                                if let Some(fresh) = tokio::task::spawn_blocking(move || {
+                                    platform_impl::capture_window_filtered(
+                                        old_hwnd, wechat_on, wecom_on,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                {
+                                    capture_breaker.record_success();
+                                    if fresh.hash != last_hash {
+                                        pending_jpeg = Some(fresh.jpeg_bytes);
+                                        dirty = true;
+                                    }
+                                } else {
+                                    capture_breaker.cancel_probe();
                                 }
-                            } else {
-                                capture_breaker.cancel_probe();
                             }
                         }
                     }
@@ -558,10 +640,26 @@ pub fn start_chat_context_monitor(
                             } else {
                                 std::mem::take(&mut pending_title)
                             };
-                            dispatch_chat_snapshot(manager.clone(), state.clone(), upload_breaker.clone(), app, title, jpeg_data).await;
+                            // Re-verify master + target switch before uploading buffered snapshot.
+                            if !manager.is_capture_suppressed()
+                                && is_app_allowed_by_state(&state, &app)
+                            {
+                                dispatch_chat_snapshot(
+                                    manager.clone(),
+                                    state.clone(),
+                                    upload_breaker.clone(),
+                                    app,
+                                    title,
+                                    jpeg_data,
+                                )
+                                .await;
+                            }
                         }
                         dirty = false;
                     }
+                    pending_jpeg = None;
+                    pending_app.clear();
+                    pending_title.clear();
                     last_hwnd = None;
                     last_app.clear();
                     last_title.clear();
@@ -583,16 +681,33 @@ pub fn start_chat_context_monitor(
 
                 // Scenario 2: Switched to another chat window (different HWND Window Switch Drain)
                 if last_hwnd != Some(hwnd_val) {
-                    if let Some(old_hwnd) = last_hwnd {
-                        if capture_breaker.allow_attempt() {
-                            if let Some(fresh) = tokio::task::spawn_blocking(move || platform_impl::capture_window(old_hwnd)).await.ok().flatten() {
-                                capture_breaker.record_success();
-                                if fresh.hash != last_hash {
-                                    pending_jpeg = Some(fresh.jpeg_bytes);
-                                    dirty = true;
+                    let drain_app = if pending_app.is_empty() {
+                        last_app.clone()
+                    } else {
+                        pending_app.clone()
+                    };
+                    let drain_allowed = !manager.is_capture_suppressed()
+                        && is_app_allowed_by_state(&state, &drain_app);
+                    if drain_allowed {
+                        if let Some(old_hwnd) = last_hwnd {
+                            if capture_breaker.allow_attempt() {
+                                if let Some(fresh) = tokio::task::spawn_blocking(move || {
+                                    platform_impl::capture_window_filtered(
+                                        old_hwnd, wechat_on, wecom_on,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                                {
+                                    capture_breaker.record_success();
+                                    if fresh.hash != last_hash {
+                                        pending_jpeg = Some(fresh.jpeg_bytes);
+                                        dirty = true;
+                                    }
+                                } else {
+                                    capture_breaker.cancel_probe();
                                 }
-                            } else {
-                                capture_breaker.cancel_probe();
                             }
                         }
                     }
@@ -608,10 +723,26 @@ pub fn start_chat_context_monitor(
                             } else {
                                 std::mem::take(&mut pending_title)
                             };
-                            dispatch_chat_snapshot(manager.clone(), state.clone(), upload_breaker.clone(), app, title, jpeg_data).await;
+                            // Re-verify master + target switch before uploading buffered snapshot.
+                            if !manager.is_capture_suppressed()
+                                && is_app_allowed_by_state(&state, &app)
+                            {
+                                dispatch_chat_snapshot(
+                                    manager.clone(),
+                                    state.clone(),
+                                    upload_breaker.clone(),
+                                    app,
+                                    title,
+                                    jpeg_data,
+                                )
+                                .await;
+                            }
                         }
                         dirty = false;
                     }
+                    pending_jpeg = None;
+                    pending_app.clear();
+                    pending_title.clear();
                     last_hwnd = Some(hwnd_val);
                     last_app = metadata.source_app.clone();
                     last_title = metadata.window_title.clone();
@@ -630,9 +761,11 @@ pub fn start_chat_context_monitor(
                     Some(last_hash.clone())
                 };
                 let capture = tokio::task::spawn_blocking(move || {
-                    platform_impl::capture_window_if_changed(
+                    platform_impl::capture_window_if_changed_filtered(
                         hwnd_val,
                         prev_hash_for_capture.as_deref(),
+                        wechat_on,
+                        wecom_on,
                     )
                 })
                 .await
@@ -698,7 +831,13 @@ pub fn start_chat_context_monitor(
         #[cfg(not(target_os = "windows"))]
         {
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = state.notify.notified() => {}
+                }
+                if manager.is_shutting_down() {
+                    break;
+                }
             }
         }
     });
@@ -778,7 +917,14 @@ pub async fn probe_chat_context(
             }
         };
 
-        let is_target = platform_impl::is_chat_target(&metadata.source_app, &metadata.window_title);
+        let wechat_on = state.is_wechat_enabled();
+        let wecom_on = state.is_wecom_enabled();
+        let is_target = platform_impl::is_chat_target_filtered(
+            &metadata.source_app,
+            &metadata.window_title,
+            wechat_on,
+            wecom_on,
+        );
         if !is_target {
             return Ok(ChatContextProbeResult {
                 is_chat_target: false,
@@ -799,7 +945,7 @@ pub async fn probe_chat_context(
             });
         }
         let hwnd_val = match platform_impl::get_foreground_hwnd() {
-            Some(v) if platform_impl::is_hwnd_chat_process(v) => v,
+            Some(v) if platform_impl::is_hwnd_chat_process_filtered(v, wechat_on, wecom_on) => v,
             _ => {
                 return Ok(ChatContextProbeResult {
                     is_chat_target: false,
@@ -821,7 +967,9 @@ pub async fn probe_chat_context(
             }
         };
 
-        let capture = tokio::task::spawn_blocking(move || platform_impl::capture_window(hwnd_val))
+        let capture = tokio::task::spawn_blocking(move || {
+            platform_impl::capture_window_filtered(hwnd_val, wechat_on, wecom_on)
+        })
             .await
             .ok()
             .flatten();
@@ -1057,5 +1205,58 @@ pub async fn probe_chat_context(
                 }),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_switch_guard_checks_master_and_per_target_flags() {
+        let state = ChatContextCaptureState::new_with_targets(true, true, false, "local_ocr".into());
+        assert!(is_app_allowed_by_state(&state, "WeChat.exe"));
+        assert!(is_app_allowed_by_state(&state, "微信"));
+        assert!(!is_app_allowed_by_state(&state, "WXWork.exe"));
+        assert!(!is_app_allowed_by_state(&state, "企业微信"));
+        assert!(!is_app_allowed_by_state(&state, "Code.exe"));
+
+        state.set_targets(false, true);
+        assert!(!is_app_allowed_by_state(&state, "WeChat.exe"));
+        assert!(is_app_allowed_by_state(&state, "WXWork.exe"));
+
+        state.set_enabled(false);
+        assert!(!is_app_allowed_by_state(&state, "WXWork.exe"));
+    }
+
+    #[tokio::test]
+    async fn state_toggle_and_target_changes_wake_notify_immediately() {
+        let state = Arc::new(ChatContextCaptureState::new_with_targets(
+            false,
+            true,
+            false,
+            "local_ocr".into(),
+        ));
+        let waiter = Arc::clone(&state);
+        let h1 = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+                _ = waiter.notify.notified() => waiter.is_enabled(),
+            }
+        });
+        tokio::task::yield_now().await;
+        state.set_enabled(true);
+        assert!(h1.await.unwrap());
+
+        let waiter2 = Arc::clone(&state);
+        let h2 = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+                _ = waiter2.notify.notified() => waiter2.is_wecom_enabled(),
+            }
+        });
+        tokio::task::yield_now().await;
+        state.set_targets(true, true);
+        assert!(h2.await.unwrap());
     }
 }

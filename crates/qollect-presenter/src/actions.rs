@@ -81,7 +81,15 @@ pub enum PresenterAction {
     ConfirmPaste { plain_text_only: bool },
     /// Merge all `selected_ids` with `separator` (default `"\n"`), copy as plain text, and paste.
     ConfirmMergeSelectedPaste { separator: Option<String> },
-    /// 1-click copy & paste of a quick-extracted entity (OTP code, meeting ID, URL, email).
+    /// Merge all `selected_ids` with `separator` (default `"\n\n"`) and copy WITHOUT hiding HUD.
+    CopyMergedSelected { separator: Option<String> },
+    /// Copy focused item (or merged selected items if multi-select >= 2) WITHOUT hiding HUD (`Ctrl+C`).
+    CopyFocusedOrSelected,
+    /// Remove a single entry from recent searches.
+    RemoveRecentSearch(String),
+    /// Clear all persisted recent searches.
+    ClearRecentSearches,
+    /// 1-click copy of a quick-extracted entity (OTP code, meeting ID, URL, email) WITHOUT hiding HUD.
     PasteQuickEntity { value: String },
     /// Toggle transformed preview display for the focused item (`None` resets to raw text).
     TogglePreviewTransform { rule_id: Option<TransformRuleId> },
@@ -161,6 +169,20 @@ pub enum PresenterAction {
     SetItemTags {
         item_id: String,
         tags: Vec<String>,
+    },
+    /// Incrementally append tags to multiple items WITHOUT overwriting their existing tags or AI tags.
+    BatchAddItemTags {
+        item_ids: Vec<String>,
+        tags: Vec<String>,
+    },
+    /// Batch set/unset `is_favorite` for multiple selected items.
+    BatchSetFavorite {
+        item_ids: Vec<String>,
+        favorite: bool,
+    },
+    /// Merge selected items into a new favorite quick-note card without hiding the HUD.
+    MergeSelectedAsQuickNote {
+        separator: Option<String>,
     },
     /// Open quick note overlay (`F2`).
     RequestQuickNote,

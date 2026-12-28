@@ -1,10 +1,101 @@
 use qollect_core::core::models::{DateRange, SearchFilters, TagFacet};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Mutex;
+
+static UI_STATE_IO_LOCK: Mutex<()> = Mutex::new(());
+
+use qollect_core::core::safe_open::FileEntryPreview;
 
 use crate::format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, TimelineBucket, TimelineTone,
 };
 use crate::transforms::{TransformOption, TransformRuleId};
+
+/// Persisted lightweight UI layout preferences (`<data_dir>/gpui_ui_state.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UiLayoutPrefs {
+    #[serde(default)]
+    pub density: WindowDensity,
+    #[serde(default)]
+    pub normal_width: Option<f32>,
+    #[serde(default)]
+    pub normal_height: Option<f32>,
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
+    #[serde(default)]
+    pub collection_recent_searches: Vec<String>,
+    #[serde(default)]
+    pub quick_note_draft: String,
+    #[serde(default)]
+    pub quick_note_bg: Option<String>,
+    #[serde(default)]
+    pub glass_opacity: Option<f32>,
+}
+
+impl Default for UiLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            density: WindowDensity::Normal,
+            normal_width: None,
+            normal_height: None,
+            recent_searches: Vec::new(),
+            collection_recent_searches: Vec::new(),
+            quick_note_draft: String::new(),
+            quick_note_bg: None,
+            glass_opacity: None,
+        }
+    }
+}
+
+pub fn load_ui_layout_prefs(data_dir: &Path) -> UiLayoutPrefs {
+    let _guard = UI_STATE_IO_LOCK.lock().ok();
+    load_ui_layout_prefs_unlocked(data_dir)
+}
+
+fn load_ui_layout_prefs_unlocked(data_dir: &Path) -> UiLayoutPrefs {
+    let path = data_dir.join("gpui_ui_state.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ui_layout_prefs(data_dir: &Path, prefs: &UiLayoutPrefs) {
+    let _guard = UI_STATE_IO_LOCK.lock().ok();
+    save_ui_layout_prefs_unlocked(data_dir, prefs);
+}
+
+fn save_ui_layout_prefs_unlocked(data_dir: &Path, prefs: &UiLayoutPrefs) {
+    let path = data_dir.join("gpui_ui_state.json");
+    let tmp = data_dir.join(format!(
+        "gpui_ui_state.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        if std::fs::write(&tmp, json).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+}
+
+/// Atomically load, mutate, and persist `gpui_ui_state.json` under an in-process lock
+/// so concurrent background saves never clobber sibling preference fields.
+pub fn update_ui_layout_prefs(data_dir: &Path, mutate: impl FnOnce(&mut UiLayoutPrefs)) {
+    let _guard = UI_STATE_IO_LOCK.lock().ok();
+    let mut prefs = load_ui_layout_prefs_unlocked(data_dir);
+    mutate(&mut prefs);
+    save_ui_layout_prefs_unlocked(data_dir, &prefs);
+}
 
 pub const DEFAULT_PAGE_SIZE: usize = 60;
 pub const MAX_PAGE_LIMIT: usize = 1_000;
@@ -70,14 +161,22 @@ fn is_hex_color_literal(s: &str) -> bool {
     matches!(s.len(), 3 | 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Split `#tag` tokens (excluding CSS hex colors like `#34C759`) from free-text keywords.
+/// Split `#tag` tokens (excluding CSS hex colors like `#34C759` unless matching a known tag) from free-text keywords.
 pub fn parse_inline_tag_query(raw: &str) -> (Vec<String>, String) {
+    parse_inline_tag_query_with_known_tags(raw, &[])
+}
+
+pub fn parse_inline_tag_query_with_known_tags(
+    raw: &str,
+    known_tags: &[String],
+) -> (Vec<String>, String) {
     let mut tags = Vec::new();
     let mut text_parts = Vec::new();
     for tok in raw.split_whitespace() {
         if let Some(rest) = tok.strip_prefix('#') {
             let clean = rest.trim_matches(|c: char| matches!(c, ',' | '，' | ';' | '；'));
-            if !clean.is_empty() && !is_hex_color_literal(clean) {
+            let is_known_tag = known_tags.iter().any(|t| t.eq_ignore_ascii_case(clean));
+            if !clean.is_empty() && (is_known_tag || !is_hex_color_literal(clean)) {
                 if !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(clean)) {
                     tags.push(clean.to_string());
                 }
@@ -91,13 +190,30 @@ pub fn parse_inline_tag_query(raw: &str) -> (Vec<String>, String) {
 
 /// If the search input ends with an active `#prefix` token, return `Some(prefix)` for live autocomplete.
 pub fn extract_trailing_tag_prefix(raw: &str) -> Option<&str> {
+    extract_trailing_tag_prefix_with_known_tags(raw, &[])
+}
+
+pub fn extract_trailing_tag_prefix_with_known_tags<'a>(
+    raw: &'a str,
+    known_tags: &[String],
+) -> Option<&'a str> {
     if raw.ends_with(char::is_whitespace) {
         return None;
     }
     let last_tok = raw.split_whitespace().last()?;
     let rest = last_tok.strip_prefix('#')?;
     if !rest.is_empty() && is_hex_color_literal(rest) {
-        return None;
+        let rest_lower = rest.to_lowercase();
+        let matches_known = known_tags.iter().any(|t| {
+            let clean = t
+                .strip_prefix("AI:")
+                .or_else(|| t.strip_prefix("ai:"))
+                .unwrap_or(t);
+            clean.to_lowercase().starts_with(&rest_lower)
+        });
+        if !matches_known {
+            return None;
+        }
     }
     Some(rest)
 }
@@ -165,12 +281,25 @@ impl StreamFilterState {
         parse_inline_tag_query(self.committed_query.trim()).1
     }
 
+    pub fn effective_text_query_with_known_tags(&self, known_tags: &[String]) -> String {
+        parse_inline_tag_query_with_known_tags(self.committed_query.trim(), known_tags).1
+    }
+
     pub fn to_core_search_filters(&self, surface: SurfaceMode) -> SearchFilters {
+        self.to_core_search_filters_with_known_tags(surface, &[])
+    }
+
+    pub fn to_core_search_filters_with_known_tags(
+        &self,
+        surface: SurfaceMode,
+        known_tags: &[String],
+    ) -> SearchFilters {
         let mut tag_filter = Vec::new();
         let mut source_filter = Vec::new();
         let mut type_tag_filter = Vec::new();
 
-        let (inline_tags, _) = parse_inline_tag_query(self.committed_query.trim());
+        let (inline_tags, _) =
+            parse_inline_tag_query_with_known_tags(self.committed_query.trim(), known_tags);
         for raw_tag in self.selected_tags.iter().chain(inline_tags.iter()) {
             let trimmed = raw_tag.trim();
             if trimmed.is_empty() {
@@ -216,7 +345,20 @@ impl StreamFilterState {
         if trimmed.is_empty() {
             return;
         }
-        self.recent_searches.retain(|existing| existing != trimmed);
+        let lower = trimmed.to_lowercase();
+        if let Some(first) = self.recent_searches.first() {
+            let first_lower = first.to_lowercase();
+            // Backspace shrinking of the most recent query (e.g. "kubernetes" -> "kuber")
+            // should not pollute recent search history.
+            if first_lower.starts_with(&lower) && lower.len() < first_lower.len() {
+                return;
+            }
+            if lower.starts_with(&first_lower) && lower.len() > first_lower.len() {
+                self.recent_searches.remove(0);
+            }
+        }
+        self.recent_searches
+            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
         self.recent_searches.insert(0, trimmed.to_string());
         if self.recent_searches.len() > MAX_RECENT_SEARCHES {
             self.recent_searches.truncate(MAX_RECENT_SEARCHES);
@@ -298,6 +440,9 @@ pub struct PreviewViewModel {
     pub item_type: String,
     pub body_text: String,
     pub is_render_truncated: bool,
+    pub has_raw_formats: bool,
+    #[serde(skip)]
+    pub file_entries: Vec<FileEntryPreview>,
     pub ocr_text: Option<String>,
     pub code_language: Option<String>,
     pub user_note: Option<String>,
@@ -335,6 +480,7 @@ pub struct ViewSnapshot {
     pub preview: Option<PreviewViewModel>,
     pub timeline_offsets: TimelineGroupOffsets,
     pub has_more: bool,
+    pub scroll_to_top_seq: u64,
     pub last_error: Option<String>,
 }
 
@@ -356,6 +502,7 @@ impl Default for ViewSnapshot {
             preview: None,
             timeline_offsets: TimelineGroupOffsets::default(),
             has_more: false,
+            scroll_to_top_seq: 0,
             last_error: None,
         }
     }

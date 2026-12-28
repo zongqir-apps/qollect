@@ -62,11 +62,11 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          shared-key: "qollect-windows-build"
-          save-if: ${{ github.ref == 'refs/heads/dev-fav' || startsWith(github.ref, 'refs/tags/gpui-v') }}
+          shared-key: "qollect-gpui-windows-release"
+          save-if: ${{ github.ref == 'refs/heads/dev-fav' }}
 
-      - name: Run pure-Rust workspace unit & GPUI headless UI tests
-        run: cargo test --manifest-path Cargo.toml --workspace --lib
+      - name: Run Windows host FFI unit tests (release profile)
+        run: cargo test --manifest-path Cargo.toml --release -p qollect-host --lib
 
       - name: Build release qollect-gpui.exe
         run: cargo build --manifest-path Cargo.toml --release -p qollect-gpui --bin qollect-gpui

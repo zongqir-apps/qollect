@@ -260,8 +260,54 @@ pub fn open_local_file_safely(raw_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Safely open an existing local non-UNC directory (e.g. app data dir) in the OS file manager.
+/// Unlike `open_local_file_safely`, this permits opening the app's own data directory itself
+/// while strictly rejecting files, scripts, executables, and UNC/network paths.
+pub fn open_directory_safely(dir_path: &Path) -> Result<(), String> {
+    let raw = dir_path.to_string_lossy();
+    let canonical = canonicalize_non_unc_path(&raw)?;
+    if !canonical.is_dir() {
+        return Err("Target path is not a directory".to_string());
+    }
+    if is_dangerous_executable_path(&canonical) {
+        return Err("Opening executable bundle directories directly is blocked for security".to_string());
+    }
+    let canonical_str = canonical.to_string_lossy();
+    let clean_display = canonical_str
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(&canonical_str);
+
+    #[cfg(target_os = "windows")]
+    {
+        return shell_execute_open(clean_display);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(clean_display)
+            .spawn()
+            .map_err(|e| format!("Failed to open directory: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(clean_display)
+            .spawn()
+            .map_err(|e| format!("Failed to open directory: {}", e))?;
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
 /// Reveal an existing local file or image inside the OS file manager (selecting the target on Windows/macOS).
 pub fn reveal_path_in_explorer(path: &Path) -> Result<(), String> {
+    let canonical = canonicalize_non_unc_path(&path.to_string_lossy())?;
+    let path = canonical.as_path();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -354,6 +400,47 @@ fn is_previewable_text_extension(ext: &str) -> bool {
     )
 }
 
+/// Return the longest prefix length of `buf` that does not split a trailing multi-byte UTF-8
+/// codepoint (e.g. when reading a fixed 4KB byte window of a UTF-8 file containing CJK text).
+fn utf8_safe_prefix_len(buf: &[u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    match std::str::from_utf8(buf) {
+        Ok(_) => return buf.len(),
+        Err(err) if err.error_len().is_none() => return err.valid_up_to(),
+        Err(_) => {}
+    }
+    let len = buf.len();
+    let max_back = len.min(3);
+    let mut start = len - 1;
+    let mut cont_count = 0usize;
+    while cont_count < max_back && (buf[start] & 0xC0) == 0x80 {
+        if start == 0 {
+            return len;
+        }
+        start -= 1;
+        cont_count += 1;
+    }
+    let lead = buf[start];
+    let expected_len = if lead & 0x80 == 0x00 {
+        1
+    } else if lead & 0xE0 == 0xC0 {
+        2
+    } else if lead & 0xF0 == 0xE0 {
+        3
+    } else if lead & 0xF8 == 0xF0 {
+        4
+    } else {
+        return len;
+    };
+    if expected_len > 1 && len - start < expected_len {
+        start
+    } else {
+        len
+    }
+}
+
 pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
     use std::io::Read as _;
 
@@ -381,8 +468,9 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                 .map(|d| d.to_string_lossy().to_string())
                 .unwrap_or_default();
 
-            // Never touch UNC/network paths during passive preview inspection.
-            if clean.starts_with("\\\\") || clean.starts_with("//") {
+            // Canonicalize upfront to reject UNC/network paths (including symlinks resolving to UNC)
+            // and normalize Windows `\\?\` prefixes before sensitive app-data containment checks.
+            let Ok(canonical) = canonicalize_non_unc_path(clean) else {
                 return FileEntryPreview {
                     path: clean.to_string(),
                     name,
@@ -392,28 +480,30 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                     size_bytes: 0,
                     text_snippet: None,
                 };
-            }
+            };
 
-            match std::fs::metadata(p) {
+            match std::fs::metadata(&canonical) {
                 Ok(meta) => {
                     let is_dir = meta.is_dir();
                     let size_bytes = if is_dir { 0 } else { meta.len() };
                     let text_snippet = if allow_text_snippet
                         && !is_dir
                         && size_bytes > 0
-                        && !is_sensitive_app_data_path(p)
-                        && p.extension()
+                        && !is_sensitive_app_data_path(&canonical)
+                        && canonical
+                            .extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(is_previewable_text_extension)
                     {
-                        std::fs::File::open(p).ok().and_then(|mut f| {
+                        std::fs::File::open(&canonical).ok().and_then(|mut f| {
                             let mut buf = vec![0u8; (size_bytes as usize).min(4096)];
                             let n = f.read(&mut buf).ok()?;
                             buf.truncate(n);
                             if buf.contains(&0) {
                                 return None;
                             }
-                            let text = String::from_utf8_lossy(&buf).trim().to_string();
+                            let safe_len = utf8_safe_prefix_len(&buf);
+                            let text = String::from_utf8_lossy(&buf[..safe_len]).trim().to_string();
                             (!text.is_empty()).then_some(text)
                         })
                     } else {
@@ -567,5 +657,45 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn utf8_safe_prefix_len_never_splits_trailing_multibyte_chars() {
+        assert_eq!(utf8_safe_prefix_len(b""), 0);
+        assert_eq!(utf8_safe_prefix_len(b"ascii"), 5);
+
+        let zh = "中文测试".as_bytes(); // 12 bytes (4 x 3)
+        assert_eq!(utf8_safe_prefix_len(zh), 12);
+        assert_eq!(utf8_safe_prefix_len(&zh[..11]), 9); // 2 bytes of 4th char trimmed
+        assert_eq!(utf8_safe_prefix_len(&zh[..10]), 9); // 1 byte of 4th char trimmed
+        assert_eq!(utf8_safe_prefix_len(&zh[..9]), 9);
+
+        let emoji = "hi🚀".as_bytes(); // 2 + 4 = 6 bytes
+        assert_eq!(utf8_safe_prefix_len(emoji), 6);
+        assert_eq!(utf8_safe_prefix_len(&emoji[..5]), 2);
+        assert_eq!(utf8_safe_prefix_len(&emoji[..4]), 2);
+        assert_eq!(utf8_safe_prefix_len(&emoji[..3]), 2);
+
+        // Earlier invalid byte + truncated trailing UTF-8 char
+        let mixed = [0xFF, b'a', 0xE4, 0xB8];
+        assert_eq!(utf8_safe_prefix_len(&mixed), 2);
+    }
+
+    #[test]
+    fn inspect_file_entries_truncates_4kb_cjk_preview_without_replacement_char() {
+        let path = std::env::temp_dir().join(format!("qollect_utf8_preview_{}.txt", uuid::Uuid::new_v4()));
+        // 4096 % 3 == 1, so repeating 3-byte Chinese chars splits mid-character at 4096 bytes.
+        let body = "剪".repeat(2000); // 6000 bytes
+        std::fs::write(&path, body.as_bytes()).unwrap();
+
+        let entries = inspect_file_entries(&path.to_string_lossy());
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].exists);
+        let snippet = entries[0].text_snippet.as_deref().expect("text snippet");
+        assert!(!snippet.contains('\u{FFFD}'));
+        assert!(snippet.len() <= 4096);
+        assert_eq!(snippet.len() % 3, 0);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

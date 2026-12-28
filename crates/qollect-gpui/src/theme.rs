@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use gpui_kit::component::{Icon, Theme, ThemeMode};
-use gpui_kit::{App, BoxShadow, Hsla, SharedString, Styled as _, Window, px, rgba};
+use gpui_kit::{App, AppContext as _, BoxShadow, Hsla, SharedString, Styled as _, Window, px, rgba};
 
 pub const MIN_GLASS_OPACITY: f32 = 0.72;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
@@ -115,6 +115,8 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
         theme.font_family = family;
     }
     if theme.is_dark() {
+        theme.colors.foreground = rgba_alpha(0xECECF0, 1.0);
+        theme.colors.muted_foreground = rgba_alpha(0x8A8A92, 1.0);
         theme.colors.primary = rgba_alpha(0x0A84FF, 1.0);
         theme.colors.primary_hover = rgba_alpha(0x409CFF, 1.0);
         theme.colors.primary_active = rgba_alpha(0x0071E3, 1.0);
@@ -124,16 +126,23 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
         theme.colors.input = rgba_alpha(0xFFFFFF, 0.10);
         theme.colors.selection = rgba_alpha(0x0A84FF, 0.28);
     } else {
+        theme.colors.foreground = rgba_alpha(0x36363C, 1.0);
+        theme.colors.muted_foreground = rgba_alpha(0x888890, 1.0);
         theme.colors.primary = rgba_alpha(0x007AFF, 1.0);
         theme.colors.primary_hover = rgba_alpha(0x0066D6, 1.0);
         theme.colors.primary_active = rgba_alpha(0x0055B3, 1.0);
         theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
         theme.colors.ring = rgba_alpha(0x007AFF, 0.25);
-        theme.colors.border = rgba_alpha(0x000000, 0.07);
-        theme.colors.input = rgba_alpha(0x000000, 0.09);
+        theme.colors.border = rgba_alpha(0x000000, 0.065);
+        theme.colors.input = rgba_alpha(0x000000, 0.075);
         theme.colors.selection = rgba_alpha(0x007AFF, 0.16);
     }
-    theme.radius = px(8.);
+    // Keep gpui-component `Root`'s full-window square backdrop fully transparent so our
+    // GPU-antialiased rounded HUD/Settings container never exposes opaque corner triangles.
+    theme.tokens.background = rgba_alpha(0x000000, 0.0).into();
+    theme.radius = px(10.);
+    let is_dark = theme.is_dark();
+    qollect_host::apply_win32_rounded_corners(qollect_host::registered_hud_hwnd(), is_dark);
 }
 
 /// Render a crisp Lucide SVG icon bundled inside `gpui_kit::assets::AllAssets`.
@@ -144,16 +153,38 @@ pub fn lucide_icon(name: &'static str, size_px: f32, color: Hsla) -> Icon {
         .text_color(color)
 }
 
+/// Lightweight text tooltip closure compatible with GPUI's `.tooltip(...)`.
+pub fn text_tooltip(
+    label: impl Into<String>,
+) -> impl Fn(&mut gpui_kit::Window, &mut App) -> gpui_kit::AnyView + 'static {
+    let text = label.into();
+    move |_window, cx| {
+        let t = text.clone();
+        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(t)).into()
+    }
+}
+
+/// High-contrast checkmark color for card background swatch circles in both light & dark modes.
+pub fn card_bg_swatch_check_color(bg_id: &str, is_dark: bool) -> Hsla {
+    if bg_id == "default" {
+        if is_dark { rgba_alpha(0xECECF0, 1.0) } else { rgba_alpha(0x1D1D1F, 1.0) }
+    } else {
+        rgba_alpha(0x1D1D1F, 0.92)
+    }
+}
+
 /// Bright, ultra-clean palette matching the reference screenshots 1:1.
 #[derive(Debug, Clone, Copy)]
 pub struct MacHudPalette {
     pub is_dark: bool,
     pub window_bg: Hsla,
+    pub window_border: Hsla,
     pub drawer_bg: Hsla,
     pub input_bg: Hsla,
     pub input_border: Hsla,
     pub hairline: Hsla,
     pub icon_circle_bg: Hsla,
+    pub icon_muted: Hsla,
     pub row_hover_bg: Hsla,
     pub row_focused_bg: Hsla,
     pub row_selected_bg: Hsla,
@@ -185,11 +216,13 @@ impl MacHudPalette {
             Self {
                 is_dark: true,
                 window_bg: rgba_alpha(0x1E1E22, g * 0.96),
-                drawer_bg: rgba_alpha(0x232327, 0.99),
+                window_border: rgba_alpha(0xFFFFFF, 0.10),
+                drawer_bg: rgba_alpha(0x28282E, 0.99),
                 input_bg: rgba_alpha(0x2A2A2F, 0.92),
                 input_border: rgba_alpha(0xFFFFFF, 0.11),
                 hairline: rgba_alpha(0xFFFFFF, 0.06),
                 icon_circle_bg: rgba_alpha(0xFFFFFF, 0.08),
+                icon_muted: rgba_alpha(0x94949C, 1.0),
                 row_hover_bg: rgba_alpha(0xFFFFFF, 0.045),
                 row_focused_bg: rgba_alpha(0x0A84FF, 0.12),
                 row_selected_bg: rgba_alpha(0x83D84A, 0.16),
@@ -205,9 +238,9 @@ impl MacHudPalette {
                 favorite_row_border: rgba_alpha(0xFF9F0A, 0.16),
                 danger_hover_bg: rgba_alpha(0xFF453A, 0.18),
                 danger_fg: rgba_alpha(0xFF453A, 1.0),
-                text_primary: rgba_alpha(0xF5F5F7, 1.0),
-                text_secondary: rgba_alpha(0xA1A1A6, 1.0),
-                text_tertiary: rgba_alpha(0x8E8E93, 1.0),
+                text_primary: rgba_alpha(0xECECF0, 1.0),
+                text_secondary: rgba_alpha(0xA6A6AE, 1.0),
+                text_tertiary: rgba_alpha(0x8A8A92, 1.0),
                 text_on_accent: rgba_alpha(0xFFFFFF, 1.0),
                 drawer_shadow_main: rgba_alpha(0x000000, 0.42),
                 drawer_shadow_edge: rgba_alpha(0x000000, 0.25),
@@ -217,29 +250,31 @@ impl MacHudPalette {
             Self {
                 is_dark: false,
                 window_bg: rgba_alpha(0xFFFFFF, g * 0.98),
+                window_border: rgba_alpha(0x000000, 0.085),
                 drawer_bg: rgba_alpha(0xFFFFFF, 1.0),
-                input_bg: rgba_alpha(0xFAFAFC, 0.96),
-                input_border: rgba_alpha(0x000000, 0.10),
-                hairline: rgba_alpha(0x000000, 0.048),
-                icon_circle_bg: rgba_alpha(0x000000, 0.045),
-                row_hover_bg: rgba_alpha(0x000000, 0.025),
-                row_focused_bg: rgba_alpha(0x007AFF, 0.045),
+                input_bg: rgba_alpha(0x000000, 0.028),
+                input_border: rgba_alpha(0x000000, 0.075),
+                hairline: rgba_alpha(0x000000, 0.045),
+                icon_circle_bg: rgba_alpha(0x000000, 0.04),
+                icon_muted: rgba_alpha(0x86868F, 1.0),
+                row_hover_bg: rgba_alpha(0x000000, 0.022),
+                row_focused_bg: rgba_alpha(0x007AFF, 0.042),
                 row_selected_bg: rgba_alpha(0x83D84A, 0.12),
                 collection_card_bg: rgba_alpha(0xFFFDF8, 0.98),
-                collection_card_border: rgba_alpha(0x000000, 0.075),
-                hover_pill_bg: rgba_alpha(0x000000, 0.05),
-                chip_bg: rgba_alpha(0x000000, 0.045),
+                collection_card_border: rgba_alpha(0x000000, 0.07),
+                hover_pill_bg: rgba_alpha(0x000000, 0.048),
+                chip_bg: rgba_alpha(0x000000, 0.042),
                 accent: rgba_alpha(0x007AFF, 1.0),
-                accent_soft_bg: rgba_alpha(0x007AFF, 0.09),
+                accent_soft_bg: rgba_alpha(0x007AFF, 0.085),
                 favorite_gold: rgba_alpha(0xD97706, 1.0),
-                favorite_soft_bg: rgba_alpha(0xFF9500, 0.12),
-                favorite_row_bg: rgba_alpha(0xFF9500, 0.065),
-                favorite_row_border: rgba_alpha(0xF59E0B, 0.14),
+                favorite_soft_bg: rgba_alpha(0xFF9500, 0.11),
+                favorite_row_bg: rgba_alpha(0xFF9500, 0.06),
+                favorite_row_border: rgba_alpha(0xF59E0B, 0.13),
                 danger_hover_bg: rgba_alpha(0xFF3B30, 0.10),
                 danger_fg: rgba_alpha(0xDC2626, 1.0),
-                text_primary: rgba_alpha(0x222226, 1.0),
-                text_secondary: rgba_alpha(0x636369, 1.0),
-                text_tertiary: rgba_alpha(0x8E8E93, 1.0),
+                text_primary: rgba_alpha(0x36363C, 1.0),
+                text_secondary: rgba_alpha(0x6E6E77, 1.0),
+                text_tertiary: rgba_alpha(0x787882, 1.0),
                 text_on_accent: rgba_alpha(0xFFFFFF, 1.0),
                 drawer_shadow_main: rgba_alpha(0x000000, 0.10),
                 drawer_shadow_edge: rgba_alpha(0x000000, 0.05),

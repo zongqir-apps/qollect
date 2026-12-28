@@ -145,7 +145,13 @@ pub fn lookup_cached_share(cache_key: &str) -> Option<UploadedShareResult> {
     guard.retain(|_, entry| entry.expires_at > now);
     if let Some(entry) = guard.get_mut(cache_key) {
         entry.last_used = now;
-        return Some(entry.result.clone());
+        let mut res = entry.result.clone();
+        res.ttl_seconds = entry
+            .expires_at
+            .saturating_duration_since(now)
+            .as_secs()
+            .max(1);
+        return Some(res);
     }
     None
 }
@@ -356,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn ram_share_cache_stores_and_retrieves_entries() {
+    fn ram_share_cache_stores_and_retrieves_entries_with_remaining_ttl() {
         let key = format!("test-cache-{}", uuid::Uuid::new_v4());
         let sample = UploadedShareResult {
             download_url: "https://qollect-share.zongqir.com/s/abc#key".into(),
@@ -367,5 +373,23 @@ mod tests {
         let hit = lookup_cached_share(&key).expect("cache hit");
         assert_eq!(hit.download_url, sample.download_url);
         assert_eq!(hit.qr_png_bytes, sample.qr_png_bytes);
+        // store_cached_share trims 30s safety buffer from 600s -> <= 570s remaining
+        assert!(hit.ttl_seconds >= 1 && hit.ttl_seconds <= 570);
+
+        // Sub-second remaining expiry must floor to at least 1s rather than 0s
+        let short_key = format!("test-cache-short-{}", uuid::Uuid::new_v4());
+        {
+            let now = Instant::now();
+            SHARE_CACHE.lock().insert(
+                short_key.clone(),
+                CachedShareEntry {
+                    result: sample,
+                    expires_at: now + Duration::from_millis(400),
+                    last_used: now,
+                },
+            );
+        }
+        let short_hit = lookup_cached_share(&short_key).expect("short cache hit");
+        assert_eq!(short_hit.ttl_seconds, 1);
     }
 }

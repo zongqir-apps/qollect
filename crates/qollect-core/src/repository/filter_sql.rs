@@ -179,7 +179,7 @@ pub fn push_common_search_filters(
 
         if !source_filters.is_empty() {
             if pushed_group {
-                qb.push(" OR ");
+                qb.push(" AND ");
             }
             qb.push("(");
             for (idx, source) in source_filters.into_iter().enumerate() {
@@ -206,7 +206,7 @@ pub fn push_common_search_filters(
 
         if !type_tag_filters.is_empty() {
             if pushed_group {
-                qb.push(" OR ");
+                qb.push(" AND ");
             }
             qb.push("(");
             for (idx, item_type) in type_tag_filters.into_iter().enumerate() {
@@ -285,5 +285,26 @@ mod tests {
         assert!(sql.contains("is_favorite = ?"));
         assert!(sql.contains("is_pinned = ?"));
         assert!(sql.contains("created_at >= ? AND created_at <= ?"));
+    }
+
+    #[test]
+    fn joins_distinct_filter_dimensions_with_and_while_preserving_intra_group_semantics() {
+        let filters = SearchFilters {
+            tag_filter: Some(vec!["tag_a".to_string(), "tag_b".to_string()]),
+            tag_match_all: Some(false),
+            source_filter: Some(vec!["Chrome".to_string(), "Code".to_string()]),
+            type_tag_filter: Some(vec!["link".to_string()]),
+            ..Default::default()
+        };
+
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM clipboard_items WHERE is_deleted = 0");
+        push_common_search_filters(&mut qb, &filters, &DIRECT_COLUMNS);
+        let sql = qb.sql();
+
+        // Cross-dimension groups must connect with `) AND (`, never `) OR (` between tag/source/type groups.
+        assert_eq!(sql.matches(") AND (").count(), 2, "expected 2 cross-dimension AND joiners: {sql}");
+        assert!(sql.contains(")) OR (json_valid(tags)"));
+        assert!(sql.contains(")) AND ((json_valid(metadata)"));
+        assert!(sql.contains(")) AND (LOWER(type) = ?)"));
     }
 }

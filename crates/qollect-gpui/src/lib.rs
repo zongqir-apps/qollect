@@ -8,6 +8,7 @@ pub mod host;
 pub mod hud_view;
 pub mod keymap;
 pub mod modals;
+pub mod preview;
 pub mod settings;
 pub mod theme;
 
@@ -300,7 +301,7 @@ mod tests {
             "HUD thin-shell budget exceeded: {hud_prod_lines} LOC >= {MAX_HUD_SHELL_NON_TEST_LOC} LOC"
         );
 
-        for subdir in ["settings", "modals"] {
+        for subdir in ["settings", "modals", "preview"] {
             let sub_path = src_dir.join(subdir);
             let mut sub_prod_lines = 0usize;
             for entry in std::fs::read_dir(&sub_path).expect("read qollect-gpui subdir") {
@@ -346,17 +347,17 @@ mod tests {
             );
             assert!(window.try_find("hud-preview-pane").is_some());
 
-            // Click 1-click OTP quick entity button on top card (`839204`)
+            // Click 1-click OTP quick entity button on top card (`839204`) -> copies WITHOUT hiding HUD!
             window.click(("card-entity", 0usize), cx);
         })
         .unwrap();
 
         cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
-            rig.shell_host.auto_paste_count() == 1
+            !rig.clipboard.take_written().is_empty()
         })
         .await;
-        assert_eq!(rig.shell_host.hide_count(), 1);
-        assert_eq!(rig.clipboard.take_written(), vec!["839204"]);
+        assert_eq!(rig.shell_host.hide_count(), 0);
+        assert_eq!(rig.shell_host.auto_paste_count(), 0);
 
         // Switch to Collection tab and toggle Mini density via real GPUI button clicks
         cx.update_window(window.into(), |_, window, cx| {
@@ -403,9 +404,31 @@ mod tests {
             Arc::clone(&rig.shell_host),
         );
 
+        // Regression proof: on HUD wake, focus rests on root (no active input_handler / IME),
+        // so stray hotkey characters like 'x' cannot leak into the search box until the user
+        // explicitly enters search via click, '/', or Ctrl+F.
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("hud-search-input", cx);
+            window.input("x", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(hud.read(cx).snapshot().active_filter.input_query, "");
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("ctrl-f", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-preview-pane").is_none()
+        })
+        .await;
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
             window.input("34C759", cx);
         })
         .unwrap();
@@ -428,6 +451,16 @@ mod tests {
                 .find("hud-status-summary")
                 .label()
                 .is_some_and(|l| l.contains("cards=2|"))
+        })
+        .await;
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click(("hud-card", 0usize), cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("btn-preview-note").is_some()
         })
         .await;
 
@@ -626,10 +659,21 @@ mod tests {
         })
         .unwrap();
 
-        // 1-click OCR OTP extracted directly from the screenshot (`718293`) -> pastes & hides HUD,
-        // which must ALSO purge 100% of decoded images from `RetainAllImageCache`!
+        // 1-click OCR OTP extracted directly from the screenshot (`718293`) -> copies WITHOUT hiding HUD!
         cx.update_window(window.into(), |_, window, cx| {
             window.click(("preview-entity", 0usize), cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+            !rig.clipboard.take_written().is_empty()
+        })
+        .await;
+        assert_eq!(rig.shell_host.hide_count(), 0);
+
+        // Hiding the HUD via SetPanelVisible(false) must purge 100% of decoded images from RetainAllImageCache!
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx));
         })
         .unwrap();
 
@@ -637,10 +681,6 @@ mod tests {
             !hud.read(cx).snapshot().is_panel_visible && hud.read(cx).cached_image_count(cx) == 0
         })
         .await;
-
-        assert_eq!(rig.clipboard.take_written(), vec!["718293"]);
-        assert_eq!(rig.shell_host.hide_count(), 1);
-        assert_eq!(rig.shell_host.auto_paste_count(), 1);
     }
 
     #[gpui_kit::test]
@@ -680,12 +720,11 @@ mod tests {
 
         cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
             window.try_find("hud-preview-transforms").is_some()
-                && window.try_find(("preview-transform-paste", 0usize)).is_some()
                 && window.try_find(("preview-transform-toggle", 0usize)).is_some()
         })
         .await;
 
-        // Click primary transform pill ("格式化 JSON") -> previews in-place AND copies WITHOUT closing HUD!
+        // Click flat transform icon button ("格式化 JSON") -> previews in-place AND copies WITHOUT closing HUD!
         cx.update_window(window.into(), |_, window, cx| {
             window.click(("preview-transform-toggle", 0usize), cx);
         })
@@ -704,21 +743,20 @@ mod tests {
         assert_eq!(preview_copied.len(), 1);
         assert!(preview_copied[0].contains("\n  \"tool\": \"Qollect\""));
 
-        // Click the adjacent paste icon -> copies formatted JSON, hides HUD, triggers auto-paste
+        // Click reset banner ("切回原文") -> reverts preview back to raw JSON without closing HUD!
         cx.update_window(window.into(), |_, window, cx| {
-            window.click(("preview-transform-paste", 0usize), cx);
+            window.click("btn-preview-reset-transform", cx);
         })
         .unwrap();
 
-        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
-            !hud.read(cx).snapshot().is_panel_visible
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window
+                .try_find("hud-preview-body")
+                .and_then(|node| node.label().map(|s| s.to_string()))
+                .is_some_and(|text| text == compact_json)
         })
         .await;
-
-        let written = rig.clipboard.take_written();
-        assert_eq!(written.len(), 1);
-        assert!(written[0].contains("\n  \"tool\": \"Qollect\""));
-        assert_eq!(rig.shell_host.hide_count(), 1);
-        assert_eq!(rig.shell_host.auto_paste_count(), 1);
+        assert!(hud.read_with(cx, |v, _| v.snapshot().is_panel_visible));
+        assert_eq!(rig.shell_host.hide_count(), 0);
     }
 }

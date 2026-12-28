@@ -1,15 +1,22 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Entity, Window, px, size};
 use qollect_core::core::app_lock::AppLockState;
 use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_host::{
-    TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, hide_win32_hwnd,
-    is_win32_hwnd_visible_or_unbound, record_external_active_window, set_win32_hwnd_always_on_top,
-    show_win32_hwnd_near_cursor, spawn_foreground_auto_paste, trim_win32_working_set,
+    TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, apply_win32_rounded_corners,
+    hide_win32_hwnd, is_win32_hwnd_visible_or_unbound, record_external_active_window,
+    register_hud_hwnd_and_install_guard, set_win32_hwnd_always_on_top, show_win32_hwnd_near_cursor,
+    spawn_foreground_auto_paste, trim_win32_working_set,
 };
 use qollect_presenter::{PresenterAction, WindowDensity};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -18,6 +25,7 @@ use crate::hud_view::QollectHudView;
 use crate::settings::SettingsRuntimeHandles;
 
 pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
+pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(180);
 
 /// Window pixel dimensions `(width, height)` for each HUD density mode:
 /// - `Mini`: exact legacy compact dimensions (`320x450`, matching `windowLayoutStorage.js`)
@@ -37,6 +45,11 @@ pub trait HudShellHost: Send + Sync + 'static {
     fn on_trigger_foreground_auto_paste(&self);
     fn set_always_on_top(&self, _always_on_top: bool) {}
     fn is_always_on_top(&self) -> bool {
+        false
+    }
+    fn clamp_to_work_area(&self, _logical_w: f32, _logical_h: f32) {}
+    fn mark_blur_hidden(&self) {}
+    fn was_blur_hidden_within(&self, _window_ms: u64) -> bool {
         false
     }
     fn is_window_visible(&self) -> bool {
@@ -60,19 +73,47 @@ pub struct NativeShellHost {
     native_hwnd: AtomicUsize,
     always_on_top: AtomicBool,
     trim_state: Arc<IdleTrimState>,
+    last_blur_hidden_ms: AtomicU64,
     exit_requested: AtomicBool,
+}
+
+/// Apply Win32 rounded corners + soft border tint to any GPUI window (HUD or Settings).
+pub fn apply_window_rounding_for_gpui_window(window: &Window, is_dark: bool) {
+    if let Ok(wh) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win32) = wh.as_raw() {
+            apply_win32_rounded_corners(win32.hwnd.get() as usize, is_dark);
+        }
+    }
 }
 
 impl NativeShellHost {
     pub fn new(manager: Arc<ClipboardManager>, initial_visible: bool) -> Arc<Self> {
+        let trim_state = Arc::new(IdleTrimState {
+            visible: AtomicBool::new(initial_visible),
+            sleep_generation: AtomicU64::new(0),
+        });
+        let janitor_mgr = Arc::clone(&manager);
+        let janitor_state = Arc::clone(&trim_state);
+        qollect_core::async_rt::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if janitor_mgr.is_shutting_down() {
+                    break;
+                }
+                if !janitor_state.visible.load(Ordering::SeqCst)
+                    && qollect_core::core::tokenizer::is_loaded()
+                {
+                    janitor_mgr.shrink_database_memory().await;
+                    trim_win32_working_set();
+                }
+            }
+        });
         Arc::new(Self {
             manager,
             native_hwnd: AtomicUsize::new(0),
             always_on_top: AtomicBool::new(false),
-            trim_state: Arc::new(IdleTrimState {
-                visible: AtomicBool::new(initial_visible),
-                sleep_generation: AtomicU64::new(0),
-            }),
+            trim_state,
+            last_blur_hidden_ms: AtomicU64::new(0),
             exit_requested: AtomicBool::new(false),
         })
     }
@@ -83,6 +124,7 @@ impl NativeShellHost {
             if let RawWindowHandle::Win32(win32) = wh.as_raw() {
                 let raw = win32.hwnd.get() as usize;
                 self.native_hwnd.store(raw, Ordering::SeqCst);
+                register_hud_hwnd_and_install_guard(raw);
                 if !self.trim_state.visible.load(Ordering::SeqCst) {
                     hide_win32_hwnd(raw, false);
                 }
@@ -157,6 +199,16 @@ impl NativeShellHost {
             }
             manager.shrink_database_memory().await;
             trim_win32_working_set();
+
+            // Stage 2 deep tray sleep trim: reclaim any heap allocated by background capture/sync.
+            tokio::time::sleep(DEEP_IDLE_MEMORY_TRIM_DELAY).await;
+            if trim_state.sleep_generation.load(Ordering::SeqCst) != target_gen
+                || trim_state.visible.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            manager.shrink_database_memory().await;
+            trim_win32_working_set();
         });
     }
 }
@@ -175,8 +227,18 @@ impl HudShellHost for NativeShellHost {
 
     fn on_hide_window(&self) {
         self.trim_state.visible.store(false, Ordering::SeqCst);
-        hide_win32_hwnd(self.native_hwnd.load(Ordering::SeqCst), false);
+        hide_win32_hwnd(self.native_hwnd.load(Ordering::SeqCst), true);
         self.schedule_debounced_idle_memory_trim();
+    }
+
+    fn mark_blur_hidden(&self) {
+        self.last_blur_hidden_ms
+            .store(monotonic_ms().max(1), Ordering::SeqCst);
+    }
+
+    fn was_blur_hidden_within(&self, window_ms: u64) -> bool {
+        let prev = self.last_blur_hidden_ms.load(Ordering::SeqCst);
+        prev != 0 && monotonic_ms().saturating_sub(prev) <= window_ms
     }
 
     fn on_trigger_foreground_auto_paste(&self) {
@@ -186,6 +248,14 @@ impl HudShellHost for NativeShellHost {
     fn set_always_on_top(&self, always_on_top: bool) {
         self.always_on_top.store(always_on_top, Ordering::SeqCst);
         set_win32_hwnd_always_on_top(self.native_hwnd.load(Ordering::SeqCst), always_on_top);
+    }
+
+    fn clamp_to_work_area(&self, logical_w: f32, logical_h: f32) {
+        qollect_host::clamp_win32_hwnd_to_work_area(
+            self.native_hwnd.load(Ordering::SeqCst),
+            logical_w.round() as i32,
+            logical_h.round() as i32,
+        );
     }
 
     fn is_always_on_top(&self) -> bool {
@@ -306,18 +376,26 @@ pub fn attach_resident_daemon_coordinator(
     on_quit: Rc<dyn Fn(&mut Window, &mut App)>,
     cx: &mut App,
 ) {
+    let _ = hotkey_label;
     if let Some(ref native_host) = native_host_opt {
         native_host.bind_gpui_window(window);
+        apply_window_rounding_for_gpui_window(window, cx.theme().is_dark());
         if !native_host.is_window_visible() {
             // Cold `--minimized` tray boot should also run the 15s idle memory trim so SQLite
             // caches and Windows working-set pages shrink cleanly without waiting for a hide event.
             native_host.schedule_debounced_idle_memory_trim();
         }
+        // Enable non-pinned blur-hide on real desktop windows (exempt while Settings is open).
+        let settings_for_blur = settings_handles.clone();
+        hud.update(cx, |view, cx| {
+            view.enable_blur_auto_hide(settings_for_blur, window, cx);
+        });
     }
 
     let host_for_close = Arc::clone(&shell_host);
     let native_for_close = native_host_opt.clone();
     let hud_for_close = hud.downgrade();
+    let tray_for_close = tray_daemon.clone();
     window.on_window_should_close(cx, move |window, cx| {
         if host_for_close.is_exit_requested() {
             return true;
@@ -330,22 +408,19 @@ pub fn attach_resident_daemon_coordinator(
         let _ = hud_for_close.update(cx, |view, cx| {
             view.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx);
         });
+        tray_for_close.wake_coordinator();
         false
     });
 
     let hud_weak = hud.downgrade();
+    let event_notify = tray_daemon.event_notifier();
+    let presenter_for_sync = Arc::clone(hud.read(cx).presenter());
+    let mut presenter_watch = presenter_for_sync.subscribe();
+    let _ = presenter_watch.borrow_and_update();
     window
         .spawn(cx, async move |cx| {
             let mut last_synced: Option<TrayMenuSnapshot> = None;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(25))
-                    .await;
-
-                if tray_daemon.is_stopped() {
-                    break;
-                }
-
                 let events = tray_daemon.drain_events();
                 let mut quit_triggered = false;
 
@@ -366,7 +441,7 @@ pub fn attach_resident_daemon_coordinator(
                                         window,
                                         cx,
                                     );
-                                } else {
+                                } else if !shell_host.was_blur_hidden_within(380) {
                                     show_hud_on_ui_thread(
                                         &shell_host,
                                         native_host_opt.as_ref(),
@@ -377,26 +452,22 @@ pub fn attach_resident_daemon_coordinator(
                                 }
                             }
                             TrayDaemonEvent::ShowHud => {
-                                if !shell_host.is_window_visible() {
-                                    show_hud_on_ui_thread(
-                                        &shell_host,
-                                        native_host_opt.as_ref(),
-                                        &hud_entity,
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                show_hud_on_ui_thread(
+                                    &shell_host,
+                                    native_host_opt.as_ref(),
+                                    &hud_entity,
+                                    window,
+                                    cx,
+                                );
                             }
                             TrayDaemonEvent::HideHud => {
-                                if shell_host.is_window_visible() {
-                                    hide_hud_on_ui_thread(
-                                        &shell_host,
-                                        native_host_opt.as_ref(),
-                                        &hud_entity,
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                hide_hud_on_ui_thread(
+                                    &shell_host,
+                                    native_host_opt.as_ref(),
+                                    &hud_entity,
+                                    window,
+                                    cx,
+                                );
                             }
                             TrayDaemonEvent::ToggleDensity => {
                                 hud_entity.update(cx, |view, cx| {
@@ -437,6 +508,7 @@ pub fn attach_resident_daemon_coordinator(
                             }
                             TrayDaemonEvent::QuitApp => {
                                 shell_host.request_exit();
+                                qollect_host::stop_external_window_tracker();
                                 tray_daemon.shutdown();
                                 qollect_core::platform::stop_platform_clipboard_listener();
                                 let mgr_for_shutdown = Arc::clone(&manager);
@@ -458,12 +530,10 @@ pub fn attach_resident_daemon_coordinator(
                         }
                     }
 
-                    let snap = hud_entity.read(cx).snapshot();
-                    let live_hotkey_label =
-                        tray_daemon.current_hotkey_label().or_else(|| hotkey_label.clone());
+                    let snap = presenter_for_sync.snapshot();
                     let next_menu = TrayMenuSnapshot {
                         language: snap.language.clone(),
-                        hotkey_label: live_hotkey_label,
+                        hotkey_label: tray_daemon.current_hotkey_label(),
                         is_hud_visible: shell_host.is_window_visible(),
                         is_paused: manager.is_paused(),
                         is_mini_density: snap.density == WindowDensity::Mini,
@@ -475,8 +545,17 @@ pub fn attach_resident_daemon_coordinator(
                     }
                 });
 
-                if step_ok.is_err() || quit_triggered {
+                if step_ok.is_err() || quit_triggered || tray_daemon.is_stopped() {
                     break;
+                }
+
+                // Event-driven wake (0Hz CPU idle in tray): sleep until a tray/hotkey event
+                // or presenter snapshot change arrives.
+                tokio::select! {
+                    _ = event_notify.notified() => {}
+                    _ = presenter_watch.changed() => {
+                        let _ = presenter_watch.borrow_and_update();
+                    }
                 }
             }
         })
@@ -491,6 +570,10 @@ fn show_hud_on_ui_thread(
     cx: &mut App,
 ) {
     let density = hud.read(cx).snapshot().density;
+    hud.update(cx, |view, cx| {
+        view.mark_shown_now();
+        view.focus_root(window, cx);
+    });
     if let Some(native_host) = native_host_opt {
         native_host.show_window_near_cursor(window, density);
     } else {
@@ -510,6 +593,9 @@ fn hide_hud_on_ui_thread(
     window: &mut Window,
     cx: &mut App,
 ) {
+    hud.update(cx, |view, cx| {
+        view.focus_root(window, cx);
+    });
     if let Some(native_host) = native_host_opt {
         native_host.hide_window_to_tray(true);
     } else {

@@ -15,21 +15,24 @@ const CAPTURE_SETTLE_DELAY: Duration = Duration::from_millis(900);
 
 pub struct InputCaptureState {
     enabled: AtomicBool,
+    notify: tokio::sync::Notify,
 }
 
 impl InputCaptureState {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            notify: tokio::sync::Notify::new(),
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
+        self.notify.notify_one();
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 }
 
@@ -42,11 +45,66 @@ struct FocusedTextSnapshot {
 #[derive(Clone)]
 struct PendingCapture {
     element_id: String,
+    /// Text present in the control on the very first focused frame (often a rich-editor
+    /// placeholder such as "今天帮你做些什么？@ 添加上下文，/调用技能与指令").
+    /// Returning to this text after typing means the input was submitted/cleared, NOT new user text.
+    initial_text: String,
     text: String,
     metadata: WindowMetadata,
     changed_at: Instant,
     dirty: bool,
     saved_item_id: Option<String>,
+}
+
+/// Detect common AI/IM rich-editor placeholder prompts leaked via UIA `UITextPattern`
+/// so empty chat composers are never recorded as clipboard history.
+fn is_likely_editor_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > 80 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let has_slash_at_hint = (trimmed.contains('@') && trimmed.contains('/'))
+        && (trimmed.contains("上下文")
+            || trimmed.contains("技能")
+            || trimmed.contains("指令")
+            || trimmed.contains("命令")
+            || lower.contains("context")
+            || lower.contains("command"));
+    let starts_prompt_placeholder = trimmed.starts_with("今天帮你做些什么")
+        || trimmed.starts_with("有什么可以帮你")
+        || trimmed.starts_with("请输入")
+        || trimmed.starts_with("输入消息")
+        || lower.starts_with("ask anything")
+        || lower.starts_with("type a message")
+        || lower.starts_with("message ");
+    has_slash_at_hint || (starts_prompt_placeholder && trimmed.chars().count() <= 40)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTransition {
+    NoChange,
+    FlushAndResetAsCleared,
+    MarkDirty,
+}
+
+fn evaluate_same_element_transition(
+    initial_text: &str,
+    previous_text: &str,
+    next_text: &str,
+) -> PendingTransition {
+    if previous_text == next_text {
+        return PendingTransition::NoChange;
+    }
+    let next_trimmed = next_text.trim();
+    if next_trimmed.is_empty()
+        || (!initial_text.trim().is_empty() && next_trimmed == initial_text.trim())
+        || is_likely_editor_placeholder(next_trimmed)
+    {
+        PendingTransition::FlushAndResetAsCleared
+    } else {
+        PendingTransition::MarkDirty
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -144,7 +202,11 @@ async fn flush_pending_capture(
     pending: &mut PendingCapture,
     store_breaker: &crate::core::circuit_breaker::CircuitBreaker,
 ) {
-    if !pending.dirty || pending.text.trim().is_empty() || !store_breaker.allow_attempt() {
+    if !pending.dirty
+        || pending.text.trim().is_empty()
+        || is_likely_editor_placeholder(&pending.text)
+        || !store_breaker.allow_attempt()
+    {
         return;
     }
 
@@ -189,12 +251,21 @@ pub fn start_input_capture_monitor(manager: Arc<ClipboardManager>, state: Arc<In
         let mut pending: Option<PendingCapture> = None;
 
         loop {
-            tokio::time::sleep(CAPTURE_POLL_INTERVAL).await;
+            let sleep_dur = if state.is_enabled() {
+                CAPTURE_POLL_INTERVAL
+            } else {
+                Duration::from_millis(2500)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = state.notify.notified() => {}
+            }
 
             if manager.is_shutting_down() {
                 break;
             }
 
+            // Re-read authoritative switch state AFTER wakeup so toggling off/on takes effect immediately.
             if !state.is_enabled() || manager.is_capture_suppressed() {
                 pending = None;
                 uia_breaker.reset();
@@ -222,6 +293,10 @@ pub fn start_input_capture_monitor(manager: Arc<ClipboardManager>, state: Arc<In
                         continue;
                     }
                 };
+            if !state.is_enabled() || manager.is_capture_suppressed() {
+                pending = None;
+                continue;
+            }
             let now = Instant::now();
 
             let Some(snapshot) = snapshot else {
@@ -243,19 +318,35 @@ pub fn start_input_capture_monitor(manager: Arc<ClipboardManager>, state: Arc<In
 
             match pending.as_mut() {
                 Some(previous) if previous.element_id == snapshot.element_id => {
-                    if previous.text != snapshot.text {
-                        if snapshot.text.trim().is_empty() {
+                    match evaluate_same_element_transition(
+                        &previous.initial_text,
+                        &previous.text,
+                        &snapshot.text,
+                    ) {
+                        PendingTransition::FlushAndResetAsCleared => {
+                            // User submitted/cleared the box (now empty or back to placeholder):
+                            // persist the real text typed right before clear, then reset without
+                            // ever saving the placeholder string.
                             flush_pending_capture(&manager, previous, &store_breaker).await;
                             previous.saved_item_id = None;
+                            previous.text = snapshot.text;
+                            previous.metadata = metadata;
+                            previous.changed_at = now;
+                            previous.dirty = false;
                         }
-                        previous.text = snapshot.text;
-                        previous.metadata = metadata;
-                        previous.changed_at = now;
-                        previous.dirty = !previous.text.trim().is_empty();
-                    } else if previous.dirty
-                        && now.duration_since(previous.changed_at) >= CAPTURE_SETTLE_DELAY
-                    {
-                        flush_pending_capture(&manager, previous, &store_breaker).await;
+                        PendingTransition::MarkDirty => {
+                            previous.text = snapshot.text;
+                            previous.metadata = metadata;
+                            previous.changed_at = now;
+                            previous.dirty = true;
+                        }
+                        PendingTransition::NoChange => {
+                            if previous.dirty
+                                && now.duration_since(previous.changed_at) >= CAPTURE_SETTLE_DELAY
+                            {
+                                flush_pending_capture(&manager, previous, &store_breaker).await;
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -264,6 +355,7 @@ pub fn start_input_capture_monitor(manager: Arc<ClipboardManager>, state: Arc<In
                     }
                     pending = Some(PendingCapture {
                         element_id: snapshot.element_id,
+                        initial_text: snapshot.text.clone(),
                         text: snapshot.text,
                         metadata,
                         changed_at: now,
@@ -274,4 +366,45 @@ pub fn start_input_capture_monitor(manager: Arc<ClipboardManager>, state: Arc<In
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_reset_flushes_user_input_instead_of_recording_placeholder() {
+        let placeholder = "今天帮你做些什么？@ 添加上下文，/调用技能与指令";
+        assert!(is_likely_editor_placeholder(placeholder));
+        assert!(!is_likely_editor_placeholder("帮我查一下这个接口为什么报 502"));
+
+        assert_eq!(
+            evaluate_same_element_transition(placeholder, placeholder, "帮我改一下圆角"),
+            PendingTransition::MarkDirty
+        );
+        assert_eq!(
+            evaluate_same_element_transition(placeholder, "帮我改一下圆角", placeholder),
+            PendingTransition::FlushAndResetAsCleared
+        );
+        assert_eq!(
+            evaluate_same_element_transition("任意自定义占位符", "用户真实输入", "任意自定义占位符"),
+            PendingTransition::FlushAndResetAsCleared
+        );
+    }
+
+    #[tokio::test]
+    async fn toggle_notifies_monitor_waiter_immediately() {
+        let state = Arc::new(InputCaptureState::new(false));
+        let waiter = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+                _ = waiter.notify.notified() => waiter.is_enabled(),
+            }
+        });
+        tokio::task::yield_now().await;
+        state.set_enabled(true);
+        let enabled_after_wake = handle.await.unwrap();
+        assert!(enabled_after_wake);
+    }
 }

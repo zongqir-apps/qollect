@@ -24,6 +24,16 @@ use tokio::sync::Semaphore;
 
 const CLIPBOARD_ROLLBACK_SUPPRESSION_WINDOW_MS: u128 = 900;
 const MAX_PENDING_AI_TASKS: usize = 16;
+const MAX_BACKUP_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+const IMAGE_PATH_KEYS: [&str; 4] = ["original", "thumbnail", "raw", "thumb"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub filename: String,
+}
 
 struct PendingAiTaskGuard(Arc<AtomicUsize>);
 impl Drop for PendingAiTaskGuard {
@@ -36,7 +46,6 @@ impl Drop for PendingAiTaskGuard {
 struct ClipboardTransitionState {
     previous_hash: Option<String>,
     last_hash: Option<String>,
-    last_source_app: Option<String>,
     last_seen_at_ms: u128,
 }
 
@@ -62,6 +71,7 @@ pub struct ClipboardManager {
     app_handle: SharedEventSink,
     app_lock: Arc<crate::core::app_lock::AppLockState>,
     pub paused: Arc<AtomicBool>,
+    auto_translate_suppressed: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     last_cleanup_at: Arc<AtomicI64>,
     ui_search_generation: Arc<AtomicU64>,
@@ -108,6 +118,7 @@ impl ClipboardManager {
             app_handle,
             app_lock,
             paused: Arc::new(AtomicBool::new(false)),
+            auto_translate_suppressed: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             last_cleanup_at: Arc::new(AtomicI64::new(0)),
             ui_search_generation: Arc::new(AtomicU64::new(0)),
@@ -118,6 +129,11 @@ impl ClipboardManager {
 
     pub fn pause(&self) {
         self.paused.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_auto_translate_suppressed(&self, suppressed: bool) {
+        self.auto_translate_suppressed
+            .store(suppressed, Ordering::Relaxed);
     }
 
     pub fn resume(&self) {
@@ -180,10 +196,32 @@ impl ClipboardManager {
         if self.is_capture_suppressed() {
             return Ok(String::new());
         }
+        let general_config = self.load_general_config().await.unwrap_or_default();
+        if general_config.filter_noise_digits_enabled
+            && crate::core::content_policy::is_disposable_micro_noise(&content)
+        {
+            return Ok(String::new());
+        }
+
         let item = ClipboardItem::new_text(content, metadata);
-        // Repeated text entered at different times is still meaningful input history.
-        let item_id = item.id.clone();
-        self.insert_item(&item).await?;
+        let item_id = if general_config.collapse_duplicate_items_enabled {
+            self.insert_item_dedup_touch(&item).await?
+        } else {
+            // Even when global duplicate folding is disabled, avoid spamming identical
+            // back-to-back input snapshots from repeated focus/placeholder cycles.
+            if let Ok(recent) = self.repository.get_recent(1).await {
+                if let Some(latest) = recent.first() {
+                    if latest.content_hash == item.content_hash {
+                        let _ = self.repository.touch(&latest.id).await;
+                        self.app_handle.emit(CoreEvent::ClipboardChanged);
+                        return Ok(latest.id.clone());
+                    }
+                }
+            }
+            let id = item.id.clone();
+            self.insert_item(&item).await?;
+            id
+        };
         self.app_handle.emit(CoreEvent::ClipboardChanged);
         Ok(item_id)
     }
@@ -301,6 +339,7 @@ impl ClipboardManager {
         let app_handle = self.app_handle.clone();
         let app_lock = self.app_lock.clone();
         let paused = self.paused.clone();
+        let auto_translate_suppressed = self.auto_translate_suppressed.clone();
         let shutting_down = self.shutting_down.clone();
         let last_cleanup_at = self.last_cleanup_at.clone();
         let chunk_buffer = self.chunk_buffer.clone();
@@ -321,6 +360,7 @@ impl ClipboardManager {
             let app_handle = app_handle.clone();
             let app_lock = app_lock.clone();
             let paused = paused.clone();
+            let auto_translate_suppressed = auto_translate_suppressed.clone();
             let shutting_down = shutting_down.clone();
             let last_cleanup_at = last_cleanup_at.clone();
             let chunk_buffer = chunk_buffer.clone();
@@ -358,6 +398,7 @@ impl ClipboardManager {
                     transition_state,
                     app_handle,
                     app_lock,
+                    auto_translate_suppressed,
                     chunk_buffer,
                     platform,
                 )
@@ -556,6 +597,7 @@ impl ClipboardManager {
         transition_state: Arc<Mutex<ClipboardTransitionState>>,
         app_handle: SharedEventSink,
         app_lock: Arc<crate::core::app_lock::AppLockState>,
+        auto_translate_suppressed: Arc<AtomicBool>,
         chunk_buffer: Arc<Mutex<std::collections::HashMap<String, ChunkSession>>>,
         _platform: Arc<dyn PlatformClipboard>,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -833,7 +875,6 @@ impl ClipboardManager {
                         let transition = Self::analyze_clipboard_transition(
                             &transition_state,
                             &image_hash,
-                            &source_app,
                         );
                         if transition.suppress_rollback_duplicate {
                             println!(
@@ -992,7 +1033,6 @@ impl ClipboardManager {
         let transition = Self::analyze_clipboard_transition(
             &transition_state,
             &content_hash,
-            &source_app,
         );
 
         let repo_lock = &repo;
@@ -1127,6 +1167,7 @@ impl ClipboardManager {
         let ocr_semaphore_clone = ocr_semaphore.clone();
         let app_handle_clone = app_handle.clone();
         let app_lock_clone = app_lock.clone();
+        let auto_translate_suppressed_clone = auto_translate_suppressed.clone();
 
         if inserted_new_item {
             tokio::spawn(async move {
@@ -1362,6 +1403,7 @@ impl ClipboardManager {
                         let service = AIService::new(ai_config.clone());
                         let should_translate = item_type == "text"
                             && ai_config.auto_translate_enabled
+                            && !auto_translate_suppressed_clone.load(Ordering::Relaxed)
                             && crate::core::translation_guard::should_auto_translate(
                                 content,
                                 &ai_config.auto_translate_source_lang,
@@ -1622,19 +1664,17 @@ impl ClipboardManager {
     fn analyze_clipboard_transition(
         state: &Arc<Mutex<ClipboardTransitionState>>,
         content_hash: &str,
-        source_app: &str,
     ) -> ClipboardTransitionDecision {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        Self::analyze_clipboard_transition_at(state, content_hash, source_app, now_ms)
+        Self::analyze_clipboard_transition_at(state, content_hash, now_ms)
     }
 
     fn analyze_clipboard_transition_at(
         state: &Arc<Mutex<ClipboardTransitionState>>,
         content_hash: &str,
-        source_app: &str,
         now_ms: u128,
     ) -> ClipboardTransitionDecision {
         let mut state = state.lock();
@@ -1651,7 +1691,6 @@ impl ClipboardManager {
 
         state.previous_hash = state.last_hash.clone();
         state.last_hash = Some(content_hash.to_string());
-        state.last_source_app = Some(source_app.to_string());
         state.last_seen_at_ms = now_ms;
 
         ClipboardTransitionDecision {
@@ -1818,8 +1857,13 @@ impl ClipboardManager {
 
                 let image_dir = self.image_dir.clone();
                 let canonical_img = tokio::task::spawn_blocking(move || {
+                    let resolved_path = if std::path::Path::new(&image_path).is_absolute() {
+                        image_path
+                    } else {
+                        image_dir.join(&image_path).to_string_lossy().to_string()
+                    };
                     let canonical =
-                        crate::core::safe_open::canonicalize_non_unc_path(&image_path)?;
+                        crate::core::safe_open::canonicalize_non_unc_path(&resolved_path)?;
                     if !crate::core::safe_open::is_path_within_dir(&canonical, &image_dir) {
                         return Err("Image path outside managed image directory".to_string());
                     }
@@ -2172,6 +2216,30 @@ impl ClipboardManager {
         Ok(())
     }
 
+    /// Resolve and canonicalize an image path strictly within `self.image_dir`
+    /// (blocking UNC shares, path traversal, and symlinks escaping the managed image folder).
+    fn resolve_managed_image_path(&self, raw_path: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("原图路径为空".to_string());
+        }
+        let candidate = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            self.image_dir.join(trimmed)
+        };
+        let canonical =
+            crate::core::safe_open::canonicalize_non_unc_path(&candidate.to_string_lossy())
+                .map_err(|_| "原图文件不存在或路径受限".to_string())?;
+        if !crate::core::safe_open::is_path_within_dir(&canonical, &self.image_dir) {
+            return Err("图片路径超出受管图片目录，已安全拒绝".to_string());
+        }
+        if !canonical.is_file() {
+            return Err("原图文件已被移动或不是有效文件".to_string());
+        }
+        Ok(canonical)
+    }
+
     /// Manually run OCR against an image clipboard item, persist `ocr_text`, and notify subscribers.
     pub async fn recognize_image_and_update(&self, item_id: &str) -> Result<String, String> {
         let item = self
@@ -2186,21 +2254,19 @@ impl ClipboardManager {
             .image_paths
             .as_deref()
             .ok_or_else(|| "图片路径信息缺失".to_string())?;
-        let parsed: serde_json::Value =
-            serde_json::from_str(img_json).map_err(|_| "无法解析图片路径".to_string())?;
-        let rel = parsed
-            .get("original")
-            .or_else(|| parsed.get("thumbnail"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "原图文件不存在".to_string())?;
-        let full_path = if Path::new(rel).is_absolute() {
-            PathBuf::from(rel)
+        let rel = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(img_json) {
+            parsed
+                .get("original")
+                .or_else(|| parsed.get("raw"))
+                .or_else(|| parsed.get("thumbnail"))
+                .or_else(|| parsed.get("thumb"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| "原图文件不存在".to_string())?
         } else {
-            self.image_dir.join(rel)
+            img_json.trim().to_string()
         };
-        if !full_path.is_file() {
-            return Err("原图文件已被移动或清理".to_string());
-        }
+        let full_path = self.resolve_managed_image_path(&rel)?;
 
         let ocr_cfg = self.load_ocr_config().await.unwrap_or_default();
         let service = crate::ocr::OcrService::new(ocr_cfg)
@@ -2222,10 +2288,7 @@ impl ClipboardManager {
 
     /// Save a timestamped copy of a clipboard image into the user's Downloads directory and return its path.
     pub fn save_image_copy_to_downloads(&self, image_path: &str) -> Result<PathBuf, String> {
-        let src = PathBuf::from(image_path);
-        if !src.is_file() {
-            return Err("原图文件不存在".to_string());
-        }
+        let src = self.resolve_managed_image_path(image_path)?;
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
@@ -2581,25 +2644,34 @@ impl ClipboardManager {
         code_language::populate_local_code_language(item);
     }
 
-    /// Delete image files (original + thumbnail) strictly confined inside `image_dir`.
+    /// Delete image files (original + thumbnail + legacy raw/thumb) strictly confined inside `image_dir`.
     fn cleanup_image_files(image_dir: &Path, item_type: &str, image_paths: Option<&str>) {
         if item_type != "image" {
             return;
         }
         let remove_if_contained = |candidate: &str| {
-            let path = Path::new(candidate);
-            if !crate::core::safe_open::is_path_within_dir(path, image_dir) {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
                 return;
             }
-            if let Err(e) = std::fs::remove_file(path) {
+            let raw_path = Path::new(trimmed);
+            let resolved = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                image_dir.join(raw_path)
+            };
+            if !crate::core::safe_open::is_path_within_dir(&resolved, image_dir) {
+                return;
+            }
+            if let Err(e) = std::fs::remove_file(&resolved) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[Delete] failed to delete {}: {}", candidate, e);
+                    eprintln!("[Delete] failed to delete {}: {}", trimmed, e);
                 }
             }
         };
         if let Some(paths_str) = image_paths {
             if let Ok(paths) = serde_json::from_str::<serde_json::Value>(paths_str) {
-                for key in &["original", "thumbnail"] {
+                for key in &IMAGE_PATH_KEYS {
                     if let Some(p) = paths[key].as_str() {
                         remove_if_contained(p);
                     }
@@ -2828,6 +2900,357 @@ impl ClipboardManager {
         repo.insert_raw_formats(item_id, formats).await
     }
 
+    fn is_safe_backup_image_filename(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "."
+            && trimmed != ".."
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && !trimmed.contains("..")
+            && !trimmed.contains(':')
+            && !trimmed.chars().any(|c| c.is_control())
+    }
+
+    fn relativize_image_path_for_export(
+        raw: &str,
+        image_dir: &Path,
+        canonical_image_dir: Option<&Path>,
+    ) -> String {
+        let trimmed = raw.trim();
+        if Self::is_safe_backup_image_filename(trimmed) {
+            return trimmed.to_string();
+        }
+        let path = Path::new(trimmed);
+        if let Some(canon_base) = canonical_image_dir {
+            let candidate = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                image_dir.join(path)
+            };
+            if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+                if let Ok(rel) = canon_file.strip_prefix(canon_base) {
+                    if let Some(rel_str) = rel.to_str() {
+                        if Self::is_safe_backup_image_filename(rel_str) {
+                            return rel_str.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(rel) = path.strip_prefix(image_dir) {
+            if let Some(rel_str) = rel.to_str() {
+                if Self::is_safe_backup_image_filename(rel_str) {
+                    return rel_str.to_string();
+                }
+            }
+        }
+        trimmed.to_string()
+    }
+
+    fn sanitize_item_for_backup_export(
+        item: &mut ClipboardItem,
+        image_dir: &Path,
+        canonical_image_dir: Option<&Path>,
+    ) {
+        item.metadata = crate::core::models::scrub_sensitive_metadata(item.metadata.as_deref());
+        if let Some(paths_str) = item.image_paths.as_deref() {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(paths_str) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    let mut changed = false;
+                    for key in IMAGE_PATH_KEYS {
+                        if let Some(slot) = obj.get_mut(key) {
+                            let next_opt = slot.as_str().and_then(|val| {
+                                let next = Self::relativize_image_path_for_export(
+                                    val,
+                                    image_dir,
+                                    canonical_image_dir,
+                                );
+                                (next != val).then_some(next)
+                            });
+                            if let Some(next) = next_opt {
+                                *slot = serde_json::Value::String(next);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        item.image_paths = serde_json::to_string(&parsed).ok();
+                    }
+                }
+            } else {
+                let next = Self::relativize_image_path_for_export(
+                    paths_str,
+                    image_dir,
+                    canonical_image_dir,
+                );
+                if next != paths_str {
+                    item.image_paths = Some(next);
+                }
+            }
+        }
+    }
+
+    fn sanitize_imported_backup_item(
+        raw: &ClipboardItem,
+        image_dir: &Path,
+    ) -> Option<ClipboardItem> {
+        let mut item = raw.clone();
+        let now = chrono::Utc::now().timestamp();
+        item.id = uuid::Uuid::new_v4().to_string();
+        item.is_deleted = false;
+        item.pin_order = None;
+        item.favorite_order = None;
+        item.has_raw_formats = false;
+        item.content_truncated = false;
+        item.ocr_truncated = false;
+        item.content_updated = false;
+        item.metadata = crate::core::models::scrub_sensitive_metadata(item.metadata.as_deref());
+        if item.created_at <= 0 {
+            item.created_at = now;
+        }
+        if item.updated_at <= 0 {
+            item.updated_at = item.created_at;
+        }
+
+        if item.type_ == "image" {
+            let paths_str = item.image_paths.as_deref()?.trim();
+            if paths_str.is_empty() {
+                return None;
+            }
+            let mut verified_file: Option<PathBuf> = None;
+            let sanitized_paths = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(paths_str)
+            {
+                let obj = parsed.as_object()?;
+                let mut clean_map = serde_json::Map::new();
+                for key in IMAGE_PATH_KEYS {
+                    if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+                        let fname = val.trim();
+                        if !Self::is_safe_backup_image_filename(fname) {
+                            continue;
+                        }
+                        let candidate = image_dir.join(fname);
+                        if crate::core::safe_open::is_path_within_dir(&candidate, image_dir)
+                            && candidate.is_file()
+                        {
+                            if verified_file.is_none() {
+                                verified_file = Some(candidate);
+                            }
+                            clean_map.insert(
+                                key.to_string(),
+                                serde_json::Value::String(fname.to_string()),
+                            );
+                        }
+                    }
+                }
+                if clean_map.is_empty() {
+                    return None;
+                }
+                serde_json::to_string(&serde_json::Value::Object(clean_map)).ok()?
+            } else {
+                if !Self::is_safe_backup_image_filename(paths_str) {
+                    return None;
+                }
+                let candidate = image_dir.join(paths_str);
+                if !crate::core::safe_open::is_path_within_dir(&candidate, image_dir)
+                    || !candidate.is_file()
+                {
+                    return None;
+                }
+                verified_file = Some(candidate);
+                paths_str.to_string()
+            };
+
+            let disk_file = verified_file?;
+            item.image_paths = Some(sanitized_paths);
+
+            let hash_valid = item.content_hash.len() == 64
+                && item.content_hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if !hash_valid {
+                let bytes = std::fs::read(&disk_file).ok()?;
+                item.content_hash = ClipboardItem::calculate_image_hash(&bytes);
+            }
+        } else {
+            item.image_paths = None;
+            if item.type_ == "file" {
+                let content = item.content.as_deref()?;
+                if content.trim().is_empty() {
+                    return None;
+                }
+                item.content_hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+            } else if let Some(content) = item.content.as_deref() {
+                item.content_hash = ClipboardItem::calculate_text_hash(content);
+            } else if item.content_hash.trim().is_empty() {
+                return None;
+            }
+        }
+
+        Self::populate_local_code_language(&mut item);
+        Some(item)
+    }
+
+    /// Export all active items to `<data_dir>/backups/qollect-backup-YYYYMMDD-HHMMSS.json`.
+    /// Scrubs sensitive metadata (`share_cache`), relativizes managed `image_paths`, and writes atomically.
+    pub async fn export_backup_to_default_dir(&self) -> Result<(usize, PathBuf), String> {
+        let mut items = self.get_all_items().await.map_err(|e| e.to_string())?;
+        let count = items.len();
+        let backup_dir = self.app_dir.join("backups");
+        let image_dir = self.image_dir.clone();
+        let path = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+            let canonical_image_dir = std::fs::canonicalize(&image_dir).ok();
+            for item in &mut items {
+                Self::sanitize_item_for_backup_export(
+                    item,
+                    &image_dir,
+                    canonical_image_dir.as_deref(),
+                );
+            }
+
+            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let path = backup_dir.join(format!("qollect-backup-{ts}.json"));
+            let tmp_path = backup_dir.join(format!(
+                ".qollect-backup-{ts}-{}.tmp",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            let json =
+                serde_json::to_string_pretty(&items).map_err(|e| format!("序列化失败: {e}"))?;
+            std::fs::write(&tmp_path, json).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("写入临时备份失败: {e}")
+            })?;
+            if let Err(err) = std::fs::rename(&tmp_path, &path) {
+                #[cfg(target_os = "windows")]
+                {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                        if std::fs::rename(&tmp_path, &path).is_ok() {
+                            return Ok::<_, String>(path);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("原子落盘备份失败: {err}"));
+            }
+            Ok::<_, String>(path)
+        })
+        .await
+        .map_err(|e| format!("导出任务失败: {e}"))??;
+        Ok((count, path))
+    }
+
+    /// Deduplicate-import items from the latest `.json` file inside `<data_dir>/backups/`,
+    /// returning detailed `(imported, skipped, failed, filename)` counts without swallowing DB errors.
+    pub async fn import_latest_backup_report(&self) -> Result<BackupImportReport, String> {
+        let backup_dir = self.app_dir.join("backups");
+        let image_dir = self.image_dir.clone();
+        let (filename, sanitized_items, pre_skipped) = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+
+            let mut files: Vec<(Option<std::time::SystemTime>, String, PathBuf)> =
+                std::fs::read_dir(&backup_dir)
+                    .map_err(|_| {
+                        "未找到 backups 目录，请先导出备份或把备份 JSON 放进数据目录/backups"
+                            .to_string()
+                    })?
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if !p.is_file() {
+                            return None;
+                        }
+                        let is_json = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+                        if !is_json {
+                            return None;
+                        }
+                        let modified = e.metadata().ok().and_then(|m| m.modified().ok());
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        Some((modified, name, p))
+                    })
+                    .collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let (_, fname, latest) = files
+                .pop()
+                .ok_or_else(|| "backups 目录中暂无 .json 备份文件".to_string())?;
+
+            let meta =
+                std::fs::metadata(&latest).map_err(|e| format!("读取备份文件信息失败: {e}"))?;
+            if meta.len() > MAX_BACKUP_IMPORT_BYTES {
+                return Err("备份文件超过 64MB 安全上限，已拒绝导入".to_string());
+            }
+            let file =
+                std::fs::File::open(&latest).map_err(|e| format!("打开备份文件失败: {e}"))?;
+            let mut raw_bytes = Vec::new();
+            file.take(MAX_BACKUP_IMPORT_BYTES + 1)
+                .read_to_end(&mut raw_bytes)
+                .map_err(|e| format!("读取备份失败: {e}"))?;
+            if raw_bytes.len() as u64 > MAX_BACKUP_IMPORT_BYTES {
+                return Err("备份文件超过 64MB 安全上限，已拒绝导入".to_string());
+            }
+
+            let raw_items: Vec<ClipboardItem> = serde_json::from_slice(&raw_bytes)
+                .map_err(|e| format!("备份 JSON 格式无效: {e}"))?;
+
+            let mut sanitized = Vec::with_capacity(raw_items.len());
+            let mut pre_skipped = 0usize;
+            let mut batch_hashes = std::collections::HashSet::new();
+            for raw in &raw_items {
+                match Self::sanitize_imported_backup_item(raw, &image_dir) {
+                    Some(clean) if batch_hashes.insert(clean.content_hash.clone()) => {
+                        sanitized.push(clean);
+                    }
+                    _ => {
+                        pre_skipped += 1;
+                    }
+                }
+            }
+
+            Ok::<_, String>((fname, sanitized, pre_skipped))
+        })
+        .await
+        .map_err(|e| format!("导入任务失败: {e}"))??;
+
+        let mut imported = 0usize;
+        let mut skipped = pre_skipped;
+        let mut failed = 0usize;
+        for item in &sanitized_items {
+            match self.insert_item_if_not_exists(item).await {
+                Ok(true) => imported += 1,
+                Ok(false) => skipped += 1,
+                Err(err) => {
+                    failed += 1;
+                    eprintln!("[BackupImport] failed to insert item {}: {}", item.id, err);
+                }
+            }
+        }
+
+        Ok(BackupImportReport {
+            imported,
+            skipped,
+            failed,
+            filename,
+        })
+    }
+
+    /// Deduplicate-import items from the latest `.json` file inside `<data_dir>/backups/`.
+    pub async fn import_latest_backup_from_default_dir(&self) -> Result<(usize, String), String> {
+        let report = self.import_latest_backup_report().await?;
+        if report.failed > 0 && report.imported == 0 {
+            return Err(format!(
+                "从 {} 导入失败（{} 条写入出错，{} 条跳过）",
+                report.filename, report.failed, report.skipped
+            ));
+        }
+        Ok((report.imported, report.filename))
+    }
+
     /// Clear all clipboard data (all history/FTS/tags/raw formats/collector/sync tables,
     /// SQLite freelist/WAL pages via VACUUM, saved images, and pre-migration `.bak` snapshots).
     pub async fn clear_all_data(&self) -> Result<(), String> {
@@ -2975,19 +3398,13 @@ mod tests {
     fn suppresses_short_rollback_duplicate_for_a_b_a_pattern() {
         let state = make_state();
 
-        let first = ClipboardManager::analyze_clipboard_transition_at(
-            &state, "hash-a", "IME", 10_000,
-        );
+        let first = ClipboardManager::analyze_clipboard_transition_at(&state, "hash-a", 10_000);
         assert!(!first.suppress_rollback_duplicate);
 
-        let second = ClipboardManager::analyze_clipboard_transition_at(
-            &state, "hash-b", "IME", 10_120,
-        );
+        let second = ClipboardManager::analyze_clipboard_transition_at(&state, "hash-b", 10_120);
         assert!(!second.suppress_rollback_duplicate);
 
-        let third = ClipboardManager::analyze_clipboard_transition_at(
-            &state, "hash-a", "IME", 10_260,
-        );
+        let third = ClipboardManager::analyze_clipboard_transition_at(&state, "hash-a", 10_260);
         assert!(third.suppress_rollback_duplicate);
     }
 
@@ -2995,12 +3412,10 @@ mod tests {
     fn does_not_suppress_late_return_to_previous_hash() {
         let state = make_state();
 
-        ClipboardManager::analyze_clipboard_transition_at(&state, "hash-a", "IME", 30_000);
-        ClipboardManager::analyze_clipboard_transition_at(&state, "hash-b", "IME", 30_120);
+        ClipboardManager::analyze_clipboard_transition_at(&state, "hash-a", 30_000);
+        ClipboardManager::analyze_clipboard_transition_at(&state, "hash-b", 30_120);
 
-        let third = ClipboardManager::analyze_clipboard_transition_at(
-            &state, "hash-a", "IME", 31_500,
-        );
+        let third = ClipboardManager::analyze_clipboard_transition_at(&state, "hash-a", 31_500);
         assert!(!third.suppress_rollback_duplicate);
     }
 
@@ -3129,5 +3544,205 @@ mod tests {
         // Short / noise content rejects trigger
         assert!(!ClipboardManager::should_trigger_ai_enrichment("好的"));
         assert!(!ClipboardManager::should_trigger_ai_enrichment("8080"));
+    }
+
+    struct DummyClipboard;
+
+    #[async_trait::async_trait]
+    impl PlatformClipboard for DummyClipboard {
+        fn register_listener(&self, _callback: ClipboardCallback) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+        async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
+            Err(ClipboardError::UnsupportedType)
+        }
+        async fn set_content(&self, _content: ClipboardContent) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+        fn get_active_window_info(&self) -> Result<WindowMetadata, ClipboardError> {
+            Ok(WindowMetadata {
+                source_app: "Test".to_string(),
+                window_title: "Test".to_string(),
+                source_url: None,
+                is_self: false,
+            })
+        }
+        async fn clear(&self) -> Result<(), ClipboardError> {
+            Ok(())
+        }
+    }
+
+    async fn build_test_manager(root: &Path) -> ClipboardManager {
+        std::fs::create_dir_all(root).unwrap();
+        let db_path = root.join("qollect.db");
+        let repo = ClipboardRepository::new(db_path).await.unwrap();
+        let config_repo = Arc::new(ConfigRepository::new(repo.pool().clone()));
+        ClipboardManager::new(
+            Arc::new(DummyClipboard),
+            repo,
+            config_repo,
+            root.to_path_buf(),
+            Arc::new(Mutex::new(AIConfig::default())),
+            Arc::new(Mutex::new(None)),
+            crate::events::noop_event_sink(),
+            Arc::new(crate::core::app_lock::AppLockState::new(false)),
+        )
+    }
+
+    #[test]
+    fn cleanup_image_files_handles_relative_legacy_and_blocks_traversal() {
+        let root = std::env::temp_dir().join(format!("qollect_img_clean_{}", uuid::Uuid::new_v4()));
+        let image_dir = root.join("images");
+        std::fs::create_dir_all(&image_dir).unwrap();
+
+        let f_orig = image_dir.join("orig.png");
+        let f_thumb = image_dir.join("thumb.png");
+        let f_raw = image_dir.join("raw.png");
+        let f_legacy_thumb = image_dir.join("legacy_thumb.png");
+        let outside = root.join("outside.png");
+        for f in [&f_orig, &f_thumb, &f_raw, &f_legacy_thumb, &outside] {
+            std::fs::write(f, b"png").unwrap();
+        }
+
+        let json = serde_json::json!({
+            "original": "orig.png",
+            "thumbnail": f_thumb.to_string_lossy().to_string(),
+            "raw": "raw.png",
+            "thumb": "legacy_thumb.png",
+        })
+        .to_string();
+        ClipboardManager::cleanup_image_files(&image_dir, "image", Some(&json));
+        assert!(!f_orig.exists());
+        assert!(!f_thumb.exists());
+        assert!(!f_raw.exists());
+        assert!(!f_legacy_thumb.exists());
+
+        let traversal = serde_json::json!({
+            "original": "../outside.png",
+            "raw": outside.to_string_lossy().to_string(),
+        })
+        .to_string();
+        ClipboardManager::cleanup_image_files(&image_dir, "image", Some(&traversal));
+        assert!(outside.exists(), "files outside image_dir must never be deleted");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn backup_export_scrubs_secrets_relativizes_images_and_import_blocks_ghosts_and_traversal() {
+        let root = std::env::temp_dir().join(format!("qollect_backup_sec_{}", uuid::Uuid::new_v4()));
+        let manager = build_test_manager(&root).await;
+
+        let real_img = manager.image_dir().join("valid_img.png");
+        std::fs::write(&real_img, b"fake-png-bytes").unwrap();
+        let outside_img = root.join("outside_secret.png");
+        std::fs::write(&outside_img, b"secret").unwrap();
+
+        // Out-of-bounds image copy must be rejected
+        assert!(manager
+            .save_image_copy_to_downloads(&outside_img.to_string_lossy())
+            .is_err());
+        assert!(manager
+            .save_image_copy_to_downloads("../outside_secret.png")
+            .is_err());
+
+        let meta = WindowMetadata {
+            source_app: "VSCode".to_string(),
+            window_title: "main.rs".to_string(),
+            source_url: None,
+            is_self: false,
+        };
+        let mut text_item = ClipboardItem::new_text("hello backup world".to_string(), meta.clone());
+        text_item.metadata = Some(
+            serde_json::json!({
+                "source_app": "VSCode",
+                "share_cache": { "url": "https://relay.example.com/s/1#secret-key" }
+            })
+            .to_string(),
+        );
+        manager.insert_item(&text_item).await.unwrap();
+
+        let mut img_item = ClipboardItem::new_image(
+            real_img.to_string_lossy().to_string(),
+            real_img.to_string_lossy().to_string(),
+            meta.clone(),
+        );
+        img_item.image_paths = Some(
+            serde_json::json!({
+                "original": real_img.to_string_lossy().to_string(),
+                "thumbnail": real_img.to_string_lossy().to_string(),
+            })
+            .to_string(),
+        );
+        manager.insert_item(&img_item).await.unwrap();
+
+        let (exported_count, backup_path) = manager.export_backup_to_default_dir().await.unwrap();
+        assert_eq!(exported_count, 2);
+        assert!(backup_path.is_file());
+
+        let exported_raw = std::fs::read_to_string(&backup_path).unwrap();
+        assert!(
+            !exported_raw.contains("share_cache"),
+            "export must scrub share_cache secret"
+        );
+        let exported_items: Vec<ClipboardItem> = serde_json::from_str(&exported_raw).unwrap();
+        let exported_img = exported_items.iter().find(|i| i.type_ == "image").unwrap();
+        let exported_paths: serde_json::Value =
+            serde_json::from_str(exported_img.image_paths.as_deref().unwrap()).unwrap();
+        assert_eq!(exported_paths["original"], "valid_img.png");
+        assert_eq!(exported_paths["thumbnail"], "valid_img.png");
+
+        // Build a crafted import backup with:
+        // 1) Edited text reusing an existing DB item `id` (different content -> new UUID must allow import)
+        // 2) Ghost image whose file does not exist in image_dir (must be skipped)
+        // 3) Traversal image pointing outside image_dir (must be skipped)
+        // 4) Deleted + ordered text item (flags must be sanitized on import)
+        let mut edited_same_id = text_item.clone();
+        edited_same_id.content = Some("edited backup text with same old id".to_string());
+        edited_same_id.is_deleted = true;
+        edited_same_id.pin_order = Some(9);
+        edited_same_id.favorite_order = Some(5);
+
+        let mut ghost_image = img_item.clone();
+        ghost_image.id = uuid::Uuid::new_v4().to_string();
+        ghost_image.content_hash = "a".repeat(64);
+        ghost_image.image_paths = Some(serde_json::json!({ "original": "missing_ghost.png" }).to_string());
+
+        let mut traversal_image = img_item.clone();
+        traversal_image.id = uuid::Uuid::new_v4().to_string();
+        traversal_image.content_hash = "b".repeat(64);
+        traversal_image.image_paths =
+            Some(serde_json::json!({ "original": "../outside_secret.png" }).to_string());
+
+        // Write a newer backup file so mtime selection picks it cleanly across NTFS/APFS/ext4
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let crafted_path = root.join("backups").join("aaa-newer-crafted.json");
+        std::fs::write(
+            &crafted_path,
+            serde_json::to_string(&vec![edited_same_id, ghost_image, traversal_image]).unwrap(),
+        )
+        .unwrap();
+
+        let report = manager.import_latest_backup_report().await.unwrap();
+        assert_eq!(report.filename, "aaa-newer-crafted.json");
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.failed, 0);
+
+        let edited_hash = ClipboardItem::calculate_text_hash("edited backup text with same old id");
+        let imported_item = manager
+            .find_by_hash(&edited_hash)
+            .await
+            .unwrap()
+            .expect("edited item imported with fresh UUID");
+        assert_ne!(imported_item.id, text_item.id);
+        assert!(!imported_item.is_deleted);
+        assert_eq!(imported_item.pin_order, None);
+        assert_eq!(imported_item.favorite_order, None);
+        assert!(manager.find_by_hash(&"a".repeat(64)).await.unwrap().is_none());
+        assert!(manager.find_by_hash(&"b".repeat(64)).await.unwrap().is_none());
+
+        manager.prepare_shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

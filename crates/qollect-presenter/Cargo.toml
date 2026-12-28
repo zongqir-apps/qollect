@@ -10,7 +10,7 @@ name = "qollect_presenter"
 path = "src/lib.rs"
 
 [dependencies]
-qollect-core = { path = "../qollect-core" }
+qollect-core = { path = "../qollect-core", default-features = false }
 parking_lot = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }

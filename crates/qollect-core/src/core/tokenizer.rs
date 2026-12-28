@@ -50,8 +50,10 @@ fn truncate_for_fts(text: &str) -> &str {
 }
 
 /// Tokenize text for FTS5 indexing: segment with jieba, join with spaces.
-/// For CJK tokens longer than 1 char, also emit individual characters
-/// so that single-character searches can match.
+/// - For multi-char CJK words, emit whole word + adjacent CJK bigrams + individual characters
+///   so both single-char and 2-char subword queries match directly via FTS5.
+/// - For ASCII camelCase / snake_case identifiers (e.g. `getAuthToken`), also emit lowercase
+///   sub-tokens (`get`, `auth`, `token`) while preserving the original identifier.
 pub fn tokenize(text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -66,16 +68,78 @@ pub fn tokenize(text: &str) -> String {
                 continue;
             }
             tokens.push(w.to_string());
-            // For multi-char CJK words, also index individual characters
             let chars: Vec<char> = w.chars().collect();
             if chars.len() > 1 && chars.iter().any(|c| is_cjk(*c)) {
+                // Adjacent CJK bigrams for subword recall (skip duplicating 2-char whole words)
+                for pair in chars.windows(2) {
+                    if is_cjk(pair[0]) && is_cjk(pair[1]) {
+                        let mut bigram = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
+                        bigram.push(pair[0]);
+                        bigram.push(pair[1]);
+                        if bigram != w {
+                            tokens.push(bigram);
+                        }
+                    }
+                }
+                // Individual characters for single-char recall
                 for ch in &chars {
                     tokens.push(ch.to_string());
+                }
+            } else {
+                for sub in split_camel_case_tokens(w) {
+                    tokens.push(sub);
                 }
             }
         }
         tokens.join(" ")
     })
+}
+
+fn split_camel_case_tokens(word: &str) -> Vec<String> {
+    if !word.is_ascii() || word.len() < 2 {
+        return Vec::new();
+    }
+    let bytes = word.as_bytes();
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+
+    let push_part = |parts: &mut Vec<String>, slice: &str| {
+        if !slice.is_empty() {
+            let lower = slice.to_ascii_lowercase();
+            if !lower.eq_ignore_ascii_case(word) && !parts.contains(&lower) {
+                parts.push(lower);
+            }
+        }
+    };
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'_' {
+            push_part(&mut parts, &word[start..i]);
+            start = i + 1;
+            i += 1;
+            continue;
+        }
+        if i > start {
+            let prev = bytes[i - 1];
+            let curr = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                || (prev.is_ascii_digit() && curr.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase()
+                    && curr.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase()));
+            if boundary {
+                push_part(&mut parts, &word[start..i]);
+                start = i;
+            }
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        push_part(&mut parts, &word[start..]);
+    }
+    parts
 }
 
 fn is_cjk(c: char) -> bool {
@@ -158,5 +222,36 @@ mod tests {
         let rebuilt = tokenize_for_query("剪贴板测试");
         assert!(is_loaded());
         assert!(!rebuilt.is_empty());
+    }
+
+    #[test]
+    fn emits_cjk_bigrams_and_preserves_whole_word_and_unigrams() {
+        let out = tokenize("人工智能");
+        let parts: Vec<&str> = out.split_whitespace().collect();
+        assert!(parts.contains(&"人工智能"));
+        assert!(parts.contains(&"人工"));
+        assert!(parts.contains(&"工智"));
+        assert!(parts.contains(&"智能"));
+        assert!(parts.contains(&"人"));
+        assert!(parts.contains(&"工"));
+        assert!(parts.contains(&"智"));
+        assert!(parts.contains(&"能"));
+    }
+
+    #[test]
+    fn splits_ascii_camel_case_and_acronyms_while_preserving_original() {
+        let out = tokenize("getAuthToken HTTPSConnection parseJSONData");
+        let parts: Vec<&str> = out.split_whitespace().collect();
+        assert!(parts.contains(&"getAuthToken"));
+        assert!(parts.contains(&"get"));
+        assert!(parts.contains(&"auth"));
+        assert!(parts.contains(&"token"));
+        assert!(parts.contains(&"HTTPSConnection"));
+        assert!(parts.contains(&"https"));
+        assert!(parts.contains(&"connection"));
+        assert!(parts.contains(&"parseJSONData"));
+        assert!(parts.contains(&"parse"));
+        assert!(parts.contains(&"json"));
+        assert!(parts.contains(&"data"));
     }
 }

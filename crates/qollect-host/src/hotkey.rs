@@ -8,6 +8,8 @@ pub const WIN32_MOD_WIN: u32 = 0x0008;
 pub const WIN32_MOD_NOREPEAT: u32 = 0x4000;
 
 pub const DEFAULT_TOGGLE_SHORTCUT: &str = "alt+x";
+pub const HOTKEY_SUPPRESS_MAX_MS: u64 = 450;
+pub const HOTKEY_POST_KEYUP_DRAIN_MS: u64 = 60;
 
 /// Parsed global hotkey specification ready for Win32 `RegisterHotKey` and tray UI display.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,51 @@ pub struct ParsedGlobalHotkey {
     pub win32_modifiers: u32,
     /// Win32 virtual-key code (`VK_*`).
     pub win32_vk: u32,
+}
+
+/// Deterministic state machine for Win32 `WndProc`-level global hotkey character & IME suppression.
+/// Armed synchronously on `WM_HOTKEY` (both open and close) and held until the trigger key is
+/// released plus a short post-keyup drain window (capped at `HOTKEY_SUPPRESS_MAX_MS`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotkeySuppressionState {
+    pub suppressed_vk: u32,
+    pub deadline_ms: u64,
+    pub key_released: bool,
+}
+
+impl HotkeySuppressionState {
+    pub fn arm(&mut self, vk: u32, now_ms: u64) {
+        self.suppressed_vk = vk;
+        self.deadline_ms = now_ms.saturating_add(HOTKEY_SUPPRESS_MAX_MS);
+        self.key_released = false;
+    }
+
+    pub fn on_key_up(&mut self, vk: u32, now_ms: u64) {
+        if self.deadline_ms == 0 || (self.suppressed_vk != 0 && vk != self.suppressed_vk) {
+            return;
+        }
+        self.key_released = true;
+        let drain_deadline = now_ms.saturating_add(HOTKEY_POST_KEYUP_DRAIN_MS);
+        if drain_deadline < self.deadline_ms {
+            self.deadline_ms = drain_deadline;
+        }
+    }
+
+    /// Evaluate whether an arriving `WM_CHAR` / `WM_IME_*` message should be suppressed at `WndProc`.
+    pub fn should_suppress(&mut self, now_ms: u64, trigger_vk_still_pressed: bool) -> bool {
+        if self.deadline_ms == 0 || now_ms > self.deadline_ms {
+            *self = Self::default();
+            return false;
+        }
+        if !self.key_released && !trigger_vk_still_pressed {
+            self.key_released = true;
+            let drain_deadline = now_ms.saturating_add(HOTKEY_POST_KEYUP_DRAIN_MS);
+            if drain_deadline < self.deadline_ms {
+                self.deadline_ms = drain_deadline;
+            }
+        }
+        now_ms <= self.deadline_ms
+    }
 }
 
 const RESERVED_WINDOWS_CHORDS: &[&str] = &[

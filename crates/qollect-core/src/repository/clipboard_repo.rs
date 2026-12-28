@@ -195,14 +195,14 @@ impl ClipboardRepository {
             .busy_timeout(Duration::from_secs(5))
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .pragma("cache_size", "-4000")
+            .pragma("cache_size", "-2000")
             .pragma("temp_store", "MEMORY")
-            .pragma("mmap_size", "16777216");
+            .pragma("mmap_size", "4194304");
 
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
-            .max_connections(3)
-            .idle_timeout(Some(Duration::from_secs(90)))
+            .max_connections(2)
+            .idle_timeout(Some(Duration::from_secs(45)))
             .connect_with(options)
             .await?;
 
@@ -309,8 +309,12 @@ impl ClipboardRepository {
         })
     }
 
-    /// Release unused SQLite page-cache memory when the UI enters background sleep.
+    /// Release unused SQLite page-cache & WAL buffer memory when the UI enters background sleep.
     pub async fn shrink_memory(&self) {
+        let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .persistent(false)
+            .execute(&self.pool)
+            .await;
         let _ = sqlx::query("PRAGMA shrink_memory")
             .persistent(false)
             .execute(&self.pool)
@@ -1465,18 +1469,20 @@ impl ClipboardRepository {
                 }
             }
 
-            // Always run LIKE fallback if FTS failed OR query had zero indexable FTS tokens
-            // (e.g. single-char emoji/symbols like 🔥/¥/✓), even if notes matched partially.
-            if !fts_failed && !fts_skipped_no_tokens && !merged_items.is_empty() {
-                Self::rank_search_results(&mut merged_items, query);
-                merged_items.truncate(limit as usize);
+            // Short-circuit only when FTS succeeded with indexable tokens AND either we already
+            // filled `limit` results or the query is a single character (handled by FTS5 prefix='1 2 3').
+            // When `merged_items.len() < limit` and `query.chars().count() >= 2`, supplement with
+            // bounded LIKE fallback and deduplicate by `id` so CJK subwords, camelCase slices, and
+            // mid-word OCR substrings are still recalled even when FTS returned partial hits.
+            if !fts_failed
+                && !fts_skipped_no_tokens
+                && (merged_items.len() >= limit as usize || query.chars().count() < 2)
+            {
+                if !merged_items.is_empty() {
+                    Self::rank_search_results(&mut merged_items, query);
+                    merged_items.truncate(limit as usize);
+                }
                 return Ok(merged_items);
-            }
-
-            // Single-character alphanumeric queries are answered by FTS5 prefix='1 2 3' + CJK tokens;
-            // only fall back to LIKE for 1-char queries when FTS failed or had no indexable tokens.
-            if !fts_failed && !fts_skipped_no_tokens && query.chars().count() < 2 {
-                return Ok(vec![]);
             }
             if is_search_cancelled(cancel_token) {
                 return Ok(vec![]);
@@ -1593,13 +1599,12 @@ impl ClipboardRepository {
                 }
             }
 
-            if !fts_failed && !fts_skipped_no_tokens && !merged_ids.is_empty() {
+            if !fts_failed
+                && !fts_skipped_no_tokens
+                && (merged_ids.len() >= limit as usize || query.chars().count() < 2)
+            {
                 merged_ids.truncate(limit as usize);
                 return Ok(merged_ids);
-            }
-
-            if !fts_failed && !fts_skipped_no_tokens && query.chars().count() < 2 {
-                return Ok(vec![]);
             }
             if is_search_cancelled(cancel_token) {
                 return Ok(vec![]);
@@ -2063,7 +2068,9 @@ impl ClipboardRepository {
 
     pub async fn find_by_id(&self, id: &str) -> Result<Option<ClipboardItem>, sqlx::Error> {
         let item = sqlx::query_as::<_, ClipboardItem>(
-            "SELECT * FROM clipboard_items WHERE id = ? AND is_deleted = 0 LIMIT 1",
+            "SELECT clipboard_items.*, \
+             EXISTS(SELECT 1 FROM clipboard_raw_formats WHERE item_id = clipboard_items.id) AS has_raw_formats \
+             FROM clipboard_items WHERE id = ? AND is_deleted = 0 LIMIT 1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -2351,7 +2358,8 @@ impl ClipboardRepository {
 
     /// FTS index version — bump this when tokenizer logic or FTS schema changes to trigger rebuild.
     /// v6: adds `clipboard_fts_map(item_id -> fts_rowid)` for O(log N) VACUUM-safe FTS deletes/updates.
-    const FTS_VERSION: i64 = 6;
+    /// v7: adds CJK adjacent bigram tokens and ASCII camelCase/snake_case subword tokens.
+    const FTS_VERSION: i64 = 7;
 
     async fn delete_fts_entry_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -3305,6 +3313,112 @@ mod tests {
         assert!(dir.join("qollect.db.pre-v9.bak").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_supplements_fts_with_bounded_like_dedup_and_enforces_cross_dimension_and() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_repo_like_merge_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = ClipboardRepository::new(db_path.clone()).await.unwrap();
+
+        // Item 0: matches FTS directly on `"AuthToken"*` so `merged_items` is non-empty before LIKE fallback
+        let fts_direct_item = ClipboardItem::new_text(
+            "AuthToken direct match".to_string(),
+            test_metadata("Code.exe"),
+        );
+        // Item 1: matches FTS on camelCase subtokens ("auth"/"token") and LIKE on "AuthToken"
+        let camel_item = ClipboardItem::new_text(
+            "fn getAuthToken() -> String".to_string(),
+            test_metadata("Code.exe"),
+        );
+        // Item 2: OCR mid-word substring "xyzAuthToken999" that FTS whole-token won't match for "AuthToken"
+        let mut ocr_sub_item = ClipboardItem::new_text(
+            "[Image: shot.png]".to_string(),
+            test_metadata("SnippingTool.exe"),
+        );
+        ocr_sub_item.type_ = "image".to_string();
+        ocr_sub_item.ocr_text = Some("header xyzAuthToken999 footer".to_string());
+
+        // Item 3: CJK multi-char word for bigram search
+        let cjk_item = ClipboardItem::new_text(
+            "人工智能驱动的剪贴板工具".to_string(),
+            test_metadata("Chrome.exe"),
+        );
+
+        repo.insert(&fts_direct_item).await.unwrap();
+        repo.insert(&camel_item).await.unwrap();
+        repo.insert(&ocr_sub_item).await.unwrap();
+        repo.insert(&cjk_item).await.unwrap();
+
+        // Even though FTS already returned `fts_direct_item`, `merged_items.len() < limit` must still
+        // run bounded LIKE fallback to recall `camel_item` & `ocr_sub_item`, deduplicated by id.
+        let hits = repo
+            .search("AuthToken", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        let hit_ids: Vec<&str> = hits.iter().map(|i| i.id.as_str()).collect();
+        assert!(hit_ids.contains(&fts_direct_item.id.as_str()));
+        assert!(hit_ids.contains(&camel_item.id.as_str()));
+        assert!(hit_ids.contains(&ocr_sub_item.id.as_str()));
+        let unique_ids: HashSet<&str> = hit_ids.iter().copied().collect();
+        assert_eq!(unique_ids.len(), hit_ids.len(), "merged results must be deduplicated");
+
+        // CamelCase subword recall via FTS5
+        let auth_hits = repo
+            .search("auth", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(auth_hits.iter().any(|i| i.id == camel_item.id));
+
+        // CJK bigram recall ("工智" inside "人工智能")
+        let bigram_hits = repo
+            .search("工智", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(bigram_hits.iter().any(|i| i.id == cjk_item.id));
+
+        // Cross-dimension filter AND semantics: tag_filter AND source_filter AND type_tag_filter
+        let mut match_all_dims = ClipboardItem::new_text(
+            "https://example.com/docs".to_string(),
+            test_metadata("Chrome.exe"),
+        );
+        match_all_dims.tags = Some(serde_json::json!(["docs"]).to_string());
+
+        let mut wrong_source = ClipboardItem::new_text(
+            "https://example.com/other".to_string(),
+            test_metadata("Code.exe"),
+        );
+        wrong_source.tags = Some(serde_json::json!(["docs"]).to_string());
+
+        repo.insert(&match_all_dims).await.unwrap();
+        repo.insert(&wrong_source).await.unwrap();
+
+        let dim_hits = repo
+            .search(
+                "",
+                &SearchFilters {
+                    tag_filter: Some(vec!["docs".to_string()]),
+                    source_filter: Some(vec!["chrome".to_string()]),
+                    type_tag_filter: Some(vec!["link".to_string()]),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dim_hits.len(), 1);
+        assert_eq!(dim_hits[0].id, match_all_dims.id);
+
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        let mut wal = db_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let _ = std::fs::remove_file(PathBuf::from(wal));
+        let mut shm = db_path.as_os_str().to_os_string();
+        shm.push("-shm");
+        let _ = std::fs::remove_file(PathBuf::from(shm));
     }
 }
 
