@@ -612,6 +612,57 @@ pub fn source_preview_label(locale: Locale, host: &str) -> String {
     }
 }
 
+pub fn preview_content_stats(locale: Locale, chars: usize, lines: usize) -> String {
+    match locale {
+        Locale::ZhCn => format!("{chars} 字 · {lines} 行"),
+        Locale::EnUs => format!("{chars} chars · {lines} {}", if lines == 1 { "line" } else { "lines" }),
+    }
+}
+
+pub fn titlebar_surface_status(
+    locale: Locale,
+    mode: SurfaceMode,
+    visible_count: usize,
+    filtered: bool,
+) -> String {
+    match locale {
+        Locale::ZhCn => {
+            if filtered {
+                format!(
+                    "{} · {} 条",
+                    if mode == SurfaceMode::Collection { "收藏夹" } else { "筛选" },
+                    visible_count
+                )
+            } else if mode == SurfaceMode::Collection {
+                if visible_count > 0 {
+                    format!("收藏夹 · {visible_count}")
+                } else {
+                    "收藏夹".to_string()
+                }
+            } else {
+                "Qollect".to_string()
+            }
+        }
+        Locale::EnUs => {
+            if filtered {
+                format!(
+                    "{} · {}",
+                    if mode == SurfaceMode::Collection { "Favorites" } else { "Filtered" },
+                    visible_count
+                )
+            } else if mode == SurfaceMode::Collection {
+                if visible_count > 0 {
+                    format!("Favorites · {visible_count}")
+                } else {
+                    "Favorites".to_string()
+                }
+            } else {
+                "Qollect".to_string()
+            }
+        }
+    }
+}
+
 pub fn open_source_tooltip(locale: Locale, url: &str) -> String {
     match locale {
         Locale::ZhCn => format!("打开来源页面：{url}"),

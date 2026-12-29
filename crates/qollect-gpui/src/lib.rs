@@ -328,11 +328,29 @@ mod tests {
                     );
                 }
                 assert!(
-                    !t.contains("rounded(px(99.))"),
-                    "Radius token violation ('rounded(px(99.))'; use RADIUS_PILL for tags/dots/FABs or RADIUS_MD for buttons) in {}:{}",
+                    !t.contains("rounded(px(99.))")
+                        && !t.contains("ButtonRounded::Size(px(99.))"),
+                    "Radius token violation ('99px' literal; use RADIUS_PILL for tags/dots/FABs or RADIUS_MD for buttons) in {}:{}",
                     path.display(),
                     line_no + 1
                 );
+                assert!(
+                    !t.contains("text_size(px(10.5))"),
+                    "Typography violation ('text_size(px(10.5))'; use TEXT_MICRO) in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
+                if path.file_name().and_then(|s| s.to_str()) != Some("theme.rs") {
+                    let has_raw_radius = t.match_indices("rounded(px(").any(|(i, _)| {
+                        t[i + "rounded(px(".len()..].starts_with(|c: char| c.is_ascii_digit())
+                    });
+                    assert!(
+                        !has_raw_radius,
+                        "Radius token violation (hardcoded 'rounded(px(<digit>))'; use RADIUS_*) in {}:{}",
+                        path.display(),
+                        line_no + 1
+                    );
+                }
                 assert!(
                     !t.contains("border_color(palette.accent)")
                         && !t.contains("border_color(p.accent)"),
@@ -505,6 +523,7 @@ mod tests {
         // explicitly enters search via click, '/', or Ctrl+F.
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            hud.update(cx, |v, _| v.mark_shown_now());
             window.input("x", cx);
             window.render_frame(cx);
         })
@@ -864,6 +883,72 @@ mod tests {
             !hud.read(cx).snapshot().is_panel_visible && hud.read(cx).cached_image_count(cx) == 0
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn renders_two_state_history_image_cards_with_and_without_ocr(cx: &mut TestAppContext) {
+        let rig = build_populated_rig_with_visibility(true);
+        let rt = ensure_tokio_reactor();
+        let ocr_thumb = rig.manager.image_dir().join("with_ocr_thumb.png");
+        let pure_thumb = rig.manager.image_dir().join("no_ocr_thumb.png");
+        std::fs::write(&ocr_thumb, REAL_32X32_PNG).expect("write ocr thumb");
+        std::fs::write(&pure_thumb, REAL_32X32_PNG).expect("write pure thumb");
+
+        rt.block_on(async {
+            let meta = WindowMetadata {
+                source_app: "Snipaste".to_string(),
+                window_title: "Screen Capture".to_string(),
+                source_url: None,
+                is_self: false,
+            };
+            let mut img_with_ocr = ClipboardItem::new_image(
+                ocr_thumb.to_string_lossy().to_string(),
+                ocr_thumb.to_string_lossy().to_string(),
+                meta.clone(),
+            );
+            img_with_ocr.created_at = 1_775_100_020;
+            img_with_ocr.updated_at = 1_775_100_020;
+            img_with_ocr.ocr_text = Some("OCR   line one\nline two".to_string());
+            let mut img_no_ocr = ClipboardItem::new_image(
+                pure_thumb.to_string_lossy().to_string(),
+                pure_thumb.to_string_lossy().to_string(),
+                meta,
+            );
+            img_no_ocr.created_at = 1_775_100_010;
+            img_no_ocr.updated_at = 1_775_100_010;
+            img_no_ocr.ocr_text = None;
+            rig.manager.insert_item(&img_with_ocr).await.expect("insert ocr image");
+            rig.manager.insert_item(&img_no_ocr).await.expect("insert pure image");
+            rig.presenter
+                .dispatch(PresenterAction::RefreshFromCore)
+                .await
+                .expect("refresh presenter");
+        });
+
+        let (window, _) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find(("hud-card-thumb-box", 0usize)).is_some()
+                && window.try_find(("hud-card-ocr-preview", 0usize)).is_some()
+                && window.try_find(("hud-card-thumb-box", 1usize)).is_some()
+        })
+        .await;
+
+        cx.update_window(window.into(), |_, window, _| {
+            assert_eq!(
+                window.find(("hud-card-ocr-preview", 0usize)).label(),
+                Some("OCR line one line two")
+            );
+            assert!(
+                window.try_find(("hud-card-ocr-preview", 1usize)).is_none(),
+                "pure screenshot without OCR must not render an OCR preview column"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -1377,14 +1462,23 @@ mod tests {
             Arc::clone(&rig.shell_host),
         );
 
-        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
-            hud.read(cx).snapshot().language == "zh-CN"
-                && window.try_find("btn-preview-email").is_some()
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("btn-preview-email").is_some()
         })
         .await;
 
         let settings = rig.presenter.settings();
         let mut dto = settings.load_snapshot_sync().general;
+        if dto.language != "zh-CN" {
+            dto.language = "zh-CN".to_string();
+            let saved_zh = rt.block_on(settings.save_general_async(dto.clone()));
+            assert!(saved_zh.is_ok(), "save zh-CN general settings failed: {saved_zh:?}");
+        }
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().language == "zh-CN"
+        })
+        .await;
+
         dto.language = "en-US".to_string();
         let saved = rt.block_on(settings.save_general_async(dto));
         assert!(saved.is_ok(), "save en-US general settings failed: {saved:?}");
@@ -1454,16 +1548,46 @@ mod tests {
         }
     }
 
+    fn wcag_contrast(fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> f32 {
+        let rel_lum = |c: gpui_kit::Hsla| {
+            let rgb = c.to_rgb();
+            let lin = |ch: f32| {
+                if ch <= 0.03928 { ch / 12.92 } else { ((ch + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b)
+        };
+        let (l1, l2) = (rel_lum(fg), rel_lum(bg));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
     #[test]
     fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
         let light = crate::theme::MacHudPalette::resolve(false, 0.98);
+        let light_min = crate::theme::MacHudPalette::resolve(false, 0.40);
         let dark = crate::theme::MacHudPalette::resolve(true, 0.98);
+        assert!(light.window_bg.a >= 0.985, "default light window_bg alpha must resist bleed-through: {}", light.window_bg.a);
+        assert!(light_min.window_bg.a >= 0.85, "min light window_bg alpha must stay >= 0.85: {}", light_min.window_bg.a);
+        assert!(crate::theme::TEXT_MICRO >= 11.0, "TEXT_MICRO must stay >= 11.0px");
         assert_ne!(light.window_bg, light.drawer_bg, "light window_bg must differ from drawer_bg");
         assert_ne!(light.window_bg, light.input_bg, "light window_bg must differ from input_bg");
         assert_ne!(
             light.window_bg, light.collection_card_bg,
             "light window_bg must differ from collection_card_bg"
         );
+        assert!(
+            light.text_primary.l < light.text_secondary.l
+                && light.text_secondary.l < light.text_tertiary.l
+                && light.text_tertiary.l < light.window_bg.l,
+            "light ink hierarchy must stay monotonic"
+        );
+        for (name, ink) in [
+            ("primary", light.text_primary),
+            ("secondary", light.text_secondary),
+            ("tertiary", light.text_tertiary),
+        ] {
+            let ratio = wcag_contrast(ink, light.window_bg);
+            assert!(ratio >= 4.5, "light text_{name} contrast {ratio:.2} < 4.5 on window_bg");
+        }
         let hue_diff = |a: f32, b: f32| {
             let d = (a - b).abs();
             d.min(1.0 - d)
@@ -1480,6 +1604,18 @@ mod tests {
             dark.row_selected_bg.h,
             dark.accent.h
         );
+        assert_eq!(light.search_well_bg(false), light.chip_bg, "light idle search well must match sibling filter chips");
+        assert_eq!(light.search_well_bg(true), light.input_bg, "light active search well must lift to input_bg");
+        assert_eq!(light.search_well_border(false).a, 0.0, "light idle search well border must be transparent");
+        assert_eq!(light.search_well_border(true), light.accent_focus_border(), "light active search well must show soft accent border");
+        assert_ne!(light.field_surface_bg(), light.drawer_bg, "light modal/drawer input field must differ from white drawer_bg");
+        assert_ne!(light.surface_inset_bg(), light.drawer_bg, "light read-only inset panel must differ from white drawer_bg");
+        assert!(
+            light.accent_soft_hover_bg().a > light.accent_soft_bg.a && light.accent_soft_hover_bg().a < 0.35,
+            "light accent_soft_hover_bg alpha {} must gently exceed accent_soft_bg {} and stay < 0.35",
+            light.accent_soft_hover_bg().a,
+            light.accent_soft_bg.a
+        );
     }
 
     #[test]
@@ -1487,6 +1623,20 @@ mod tests {
         use crate::theme::{CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId};
 
         let dark = MacHudPalette::resolve(true, 0.98);
+        assert!(
+            dark.text_primary.l > dark.text_secondary.l
+                && dark.text_secondary.l > dark.text_tertiary.l
+                && dark.text_tertiary.l > dark.drawer_bg.l,
+            "dark ink hierarchy must stay monotonic"
+        );
+        for (name, ink) in [
+            ("primary", dark.text_primary),
+            ("secondary", dark.text_secondary),
+            ("tertiary", dark.text_tertiary),
+        ] {
+            let ratio = wcag_contrast(ink, dark.drawer_bg);
+            assert!(ratio >= 4.5, "dark text_{name} contrast {ratio:.2} < 4.5 on drawer_bg");
+        }
         assert!(
             dark.window_bg.l < dark.input_bg.l && dark.input_bg.l < dark.drawer_bg.l,
             "dark elevation must rise strictly: L0={} < L1={} < L2={}",
@@ -1506,6 +1656,15 @@ mod tests {
             dark.accent_focus_border().a < 0.55,
             "dark focus border must stay soft, not full-bright neon: alpha={}",
             dark.accent_focus_border().a
+        );
+        assert_eq!(dark.search_well_bg(false), dark.input_bg, "dark idle search well must stay on L1 input_bg");
+        assert_eq!(dark.field_surface_bg(), dark.input_bg, "dark input field must stay on L1 input_bg");
+        assert_eq!(dark.surface_inset_bg(), dark.input_bg, "dark read-only inset panel must stay on L1 input_bg");
+        assert!(
+            dark.accent_soft_hover_bg().a > dark.accent_soft_bg.a && dark.accent_soft_hover_bg().a < 0.35,
+            "dark accent_soft_hover_bg alpha {} must gently exceed accent_soft_bg {} and stay < 0.35",
+            dark.accent_soft_hover_bg().a,
+            dark.accent_soft_bg.a
         );
 
         assert_eq!(QuickNoteThemeId::default(), QuickNoteThemeId::Default);
@@ -1616,6 +1775,59 @@ mod tests {
             window.try_find(("card-search-hit", 0usize)).is_some()
         })
         .await;
+
+        // Favorite the matching invoice card, switch to Collection mode, and verify the
+        // multi-line StyledText highlight path renders cleanly with the same test ID.
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |view, cx| {
+                let inv_id = view
+                    .snapshot()
+                    .cards
+                    .iter()
+                    .find(|c| c.snippet.contains("invoice"))
+                    .expect("invoice card visible")
+                    .id
+                    .to_string();
+                view.dispatch_intent(
+                    PresenterAction::ToggleCollectionFavorite {
+                        item_id: Some(inv_id),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx)
+                .snapshot()
+                .cards
+                .iter()
+                .any(|c| c.snippet.contains("invoice") && c.is_collection_favorite)
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("tab-collection", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().surface_mode == SurfaceMode::Collection
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |view, cx| {
+                view.dispatch_intent(
+                    PresenterAction::SearchImmediate("invoice".to_string()),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find(("card-search-hit", 0usize)).is_some()
+        })
+        .await;
     }
 
     #[gpui_kit::test]
@@ -1667,6 +1879,147 @@ mod tests {
         })
         .await;
         assert_eq!(rig.clipboard.take_written(), vec!["#34C759"]);
+    }
+
+    #[gpui_kit::test]
+    async fn preview_drawer_hides_duplicate_entity_pill_on_pure_link_and_keeps_mixed_text_pills(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let rt = ensure_tokio_reactor();
+        rt.block_on(async {
+            let meta = WindowMetadata {
+                source_app: "Edge".to_string(),
+                window_title: "GitHub".to_string(),
+                source_url: None,
+                is_self: false,
+            };
+            let mut pure_link = ClipboardItem::new_text(
+                "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.2".to_string(),
+                meta.clone(),
+            );
+            pure_link.type_ = "link".to_string();
+            pure_link.created_at = 1_775_100_010;
+            pure_link.updated_at = 1_775_100_010;
+            rig.manager.insert_item(&pure_link).await.expect("insert pure link");
+
+            let mut mixed = ClipboardItem::new_text(
+                "Read https://example.com/guide code 839204".to_string(),
+                meta,
+            );
+            mixed.created_at = 1_775_100_005;
+            mixed.updated_at = 1_775_100_005;
+            rig.manager.insert_item(&mixed).await.expect("insert mixed text");
+
+            rig.presenter
+                .dispatch(PresenterAction::RefreshFromCore)
+                .await
+                .expect("refresh stream");
+        });
+
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        // Index 0 is the pure link item -> no redundant quick-entity chip.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().preview.as_ref().is_some_and(|p| p.item_type == "link")
+                && window.try_find("hud-preview-pane").is_some()
+                && window.try_find(("preview-entity", 0usize)).is_none()
+                && window.try_find("hud-preview-stats").is_some_and(|el| {
+                    el.label()
+                        .is_some_and(|lbl| lbl.contains("66") && (lbl.contains("1 行") || lbl.contains("1 line")))
+                })
+        })
+        .await;
+
+        // Index 1 is mixed text containing URL + OTP -> quick-entity chip renders.
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::FocusIndex(1), window, cx));
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().preview.as_ref().is_some_and(|p| p.item_type == "text")
+                && window.try_find(("preview-entity", 0usize)).is_some()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn titlebar_anchor_updates_across_history_favorites_and_filtered_states(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        // Default History view -> "Qollect"
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let got_initial = cx.update_window(window.into(), |_, window, _| {
+            window
+                .try_find("hud-titlebar-drag-area")
+                .and_then(|el| el.label().map(str::to_string))
+        }).unwrap();
+        assert_eq!(got_initial.as_deref(), Some("Qollect"), "initial titlebar label mismatch");
+
+        // Close preview drawer so the search bar & Favorites button are uncovered, then switch to Favorites.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-preview-back", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-preview-pane").is_none()
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("tab-collection", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().surface_mode == SurfaceMode::Collection
+                && window.try_find("hud-titlebar-drag-area").is_some_and(|el| {
+                    el.label()
+                        .is_some_and(|l| l.contains('1') && (l.contains("收藏夹") || l.contains("Favorites")))
+                })
+        })
+        .await;
+
+        // Return to History first, then filter so ToggleSurfaceMode and SearchImmediate never race.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("tab-collection", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().surface_mode == SurfaceMode::History
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |v, cx| {
+                v.dispatch_intent(PresenterAction::SearchImmediate("34C759".to_string()), window, cx);
+            });
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().surface_mode == SurfaceMode::History
+                && hud.read(cx).snapshot().active_filter.has_user_applied_filters()
+                && window.try_find("hud-titlebar-drag-area").is_some_and(|el| {
+                    el.label()
+                        .is_some_and(|l| l.contains('1') && (l.contains("筛选") || l.contains("Filtered")))
+                })
+        })
+        .await;
     }
 
     #[test]

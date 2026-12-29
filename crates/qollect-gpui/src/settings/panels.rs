@@ -16,7 +16,7 @@ use gpui_kit::{AnyElement, Context, Entity, Window, div, px};
 use qollect_presenter::{i18n::settings as st_i18n, i18n_patterns, settings_text};
 
 use super::SettingsWindowView;
-use crate::theme::{MacHudPalette, RADIUS_LG, RADIUS_MD, action_button};
+use crate::theme::{MacHudPalette, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS, action_button};
 
 impl SettingsWindowView {
     pub(super) fn render_general_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -140,7 +140,7 @@ impl SettingsWindowView {
                     .children(cheatsheet.into_iter().map(|(k, desc)| {
                         h_flex().w_full().justify_between().items_center().py(px(3.))
                             .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(desc))
-                            .child(Kbd::label(k).px(px(7.)).py(px(2.)).rounded(px(5.)).bg(p.chip_bg).text_size(px(11.)).text_color(p.text_primary))
+                            .child(Kbd::label(k).px(px(7.)).py(px(2.)).rounded(px(RADIUS_XS)).bg(p.chip_bg).text_size(px(11.)).text_color(p.text_primary))
                     })),
             ))
             .into_any_element()
@@ -292,7 +292,7 @@ impl SettingsWindowView {
                                 let btn = Button::new("st-clear-all")
                                     .label(if self.clear_all_armed { s.btn_clear_armed } else { s.btn_clear_all })
                                     .xsmall()
-                                    .rounded(ButtonRounded::Size(px(99.)))
+                                    .rounded(ButtonRounded::Size(px(RADIUS_MD)))
                                     .h(px(28.))
                                     .px(px(12.))
                                     .font_medium()
@@ -392,7 +392,7 @@ fn hairline(p: &MacHudPalette) -> impl IntoElement {
 }
 
 fn stat_tile(label: &'static str, value: String, p: &MacHudPalette) -> impl IntoElement {
-    v_flex().flex_1().p(px(10.)).rounded(px(RADIUS_MD)).bg(p.input_bg).gap(px(2.))
+    v_flex().flex_1().p(px(10.)).rounded(px(RADIUS_MD)).bg(p.surface_inset_bg()).gap(px(2.))
         .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(label))
         .child(div().text_size(px(15.)).font_medium().text_color(p.text_primary).child(value))
 }
@@ -401,8 +401,8 @@ fn labeled_input(label: &'static str, state: &Entity<InputState>, id: &'static s
     v_flex().w_full().gap(px(4.))
         .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(label))
         .child(
-            div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.)).bg(p.input_bg).border_1().border_color(p.input_border).flex().items_center()
-                .child(Input::new(state).id(id).appearance(false).bordered(false).w_full()),
+            div().w_full().h(px(30.)).px(px(8.)).rounded(px(RADIUS_MD)).bg(p.field_surface_bg()).border_1().border_color(p.input_border).flex().items_center()
+                .child(Input::new(state).id(id).appearance(false).bordered(false).small().w_full()),
         )
 }
 
@@ -410,8 +410,8 @@ fn labeled_secret_input(label: &'static str, state: &Entity<InputState>, id: &'s
     v_flex().w_full().gap(px(4.))
         .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(label))
         .child(
-            div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.)).bg(p.input_bg).border_1().border_color(p.input_border).flex().items_center()
-                .child(Input::new(state).id(id).mask_toggle().appearance(false).bordered(false).w_full()),
+            div().w_full().h(px(30.)).px(px(8.)).rounded(px(RADIUS_MD)).bg(p.field_surface_bg()).border_1().border_color(p.input_border).flex().items_center()
+                .child(Input::new(state).id(id).mask_toggle().appearance(false).bordered(false).small().w_full()),
         )
 }
 
@@ -470,7 +470,7 @@ where
                 let cb = on_pick.clone();
                 let hover_bg = if active { p.accent_soft_bg } else { p.hover_pill_bg };
                 div()
-                    .id(gpui_kit::SharedString::from(format!("st-choice-{id_prefix}-{ix}"))).px(px(9.)).py(px(4.)).rounded(px(6.)).cursor_pointer()
+                    .id(gpui_kit::SharedString::from(format!("st-choice-{id_prefix}-{ix}"))).px(px(9.)).py(px(4.)).rounded(px(RADIUS_SM)).cursor_pointer()
                     .text_size(px(11.5))
                     .bg(if active { p.accent_soft_bg } else { p.chip_bg })
                     .text_color(if active { p.accent } else { p.text_secondary })

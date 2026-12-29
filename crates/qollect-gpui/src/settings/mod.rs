@@ -24,7 +24,7 @@ use qollect_presenter::{
     OcrSettingsDto, StorageSummaryDto, settings_text,
 };
 
-use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_PILL, RADIUS_SM, lucide_icon};
+use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_MICRO, lucide_icon};
 
 pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
@@ -301,7 +301,7 @@ impl Render for SettingsWindowView {
                             .child(
                                 h_flex()
                                     .id("btn-settings-back")
-                                    .h(px(26.)).px(px(8.)).gap(px(4.)).items_center().rounded(px(6.))
+                                    .h(px(26.)).px(px(8.)).gap(px(4.)).items_center().rounded(px(RADIUS_SM))
                                     .cursor_pointer().bg(palette.chip_bg)
                                     .hover(|s| s.bg(palette.hover_pill_bg))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -344,7 +344,7 @@ impl Render for SettingsWindowView {
                                 h_flex()
                                     .id(("settings-tab", tab as usize))
                                     .w_full().h(px(34.)).px(px(10.)).gap(px(8.)).items_center()
-                                    .rounded(px(8.)).cursor_pointer()
+                                    .rounded(px(RADIUS_MD)).cursor_pointer()
                                     .bg(if active { palette.accent_soft_bg } else { palette.transparent_bg() })
                                     .hover(|s| s.bg(if active { palette.accent_soft_bg } else { palette.hover_pill_bg }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -362,7 +362,7 @@ impl Render for SettingsWindowView {
                             }))
                             .child(div().flex_1())
                             .child(
-                                div().px(px(8.)).py(px(4.)).text_size(px(10.5)).text_color(palette.text_tertiary)
+                                div().px(px(8.)).py(px(4.)).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary)
                                     .child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))),
                             ),
                     )

@@ -96,12 +96,10 @@ impl QollectPresenter {
             PresenterAction::SetWindowDensity(density) => {
                 if state.density != density {
                     state.density = density;
-                    let prefs_snap = {
-                        let mut prefs = self.ui_prefs.write();
+                    let (prefs_snap, seq) = self.mutate_ui_prefs(|prefs| {
                         prefs.density = density;
-                        prefs.clone()
-                    };
-                    self.save_ui_prefs_now(&prefs_snap).await;
+                    });
+                    self.save_ui_prefs_now(&prefs_snap, seq).await;
                     self.publish_snapshot(state).await;
                 }
             }

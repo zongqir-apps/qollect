@@ -368,6 +368,11 @@ pub(super) fn project_preview_model(
 ) -> PreviewViewModel {
     let raw_body = item.content.as_deref().unwrap_or_default();
     let (body_text, is_render_truncated) = truncate_for_preview_render(raw_body);
+    let (char_count, line_count) = if item.type_ == "image" || raw_body.is_empty() {
+        (0, 0)
+    } else {
+        (raw_body.chars().count(), raw_body.lines().count().max(1))
+    };
     let (source_app, window_title, source_url, _ai_title, _card_bg) =
         extract_metadata_fields(item.metadata.as_deref());
     let (raw_image_path, thumbnail_path) =
@@ -383,7 +388,17 @@ pub(super) fn project_preview_model(
     } else {
         raw_body
     };
-    let quick_entities = extract_quick_entities(entity_source);
+    let quick_entities = match item.type_.as_str() {
+        "image" => extract_quick_entities(entity_source),
+        "text" => {
+            let trimmed = entity_source.trim();
+            extract_quick_entities(entity_source)
+                .into_iter()
+                .filter(|e| e.value != trimmed)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
 
     let transform_ctx = TransformContext::new(language, item.code_language.as_deref(), now_secs);
     let available_transforms = if item.type_ == "file" {
@@ -403,6 +418,8 @@ pub(super) fn project_preview_model(
         id: item.id.clone(),
         item_type: item.type_.clone(),
         body_text,
+        char_count,
+        line_count,
         is_render_truncated,
         file_entries,
         ocr_text: item.ocr_text.clone(),

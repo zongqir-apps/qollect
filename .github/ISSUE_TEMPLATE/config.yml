@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Policy & Private Reporting
+    url: https://github.com/zongqir-apps/qollector/security/policy
+    about: Please report security issues privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Releases & SHA-256 Checksums
+    url: https://github.com/zongqir-apps/qollector/releases
+    about: Download Windows installers and verify SHA256SUMS.txt.

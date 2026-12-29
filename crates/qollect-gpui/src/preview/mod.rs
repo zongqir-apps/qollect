@@ -2,6 +2,7 @@
 //! Split into cohesive submodules (`body`, `toolbar`, `overlays`) to keep each file focused.
 
 mod body;
+pub(crate) mod highlighter;
 pub(crate) mod overlays;
 mod toolbar;
 
@@ -152,7 +153,7 @@ impl QollectHudView {
                                         .filter(|(i, _)| *i != t_ix).map(|(_, s)| s.clone()).collect();
                                     h_flex().id(("preview-tag-chip", t_ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center()
                                         .rounded(px(RADIUS_PILL)).bg(if is_ai { palette.input_bg } else { palette.chip_bg })
-                                        .border_1().border_color(palette.hairline).text_size(px(10.5))
+                                        .border_1().border_color(palette.hairline).text_size(px(TEXT_MICRO))
                                         .text_color(palette.text_secondary).cursor_pointer()
                                         .on_click(cx.listener(move |t, _, w, cx| {
                                             t.preview_drawer_open = false;
@@ -201,7 +202,7 @@ impl QollectHudView {
                 },
                 |col, note| {
                     col.child(
-                        h_flex().id("hud-preview-note-banner").mx(px(14.)).mb(px(4.)).px(px(9.)).py(px(5.)).gap(px(6.))
+                        h_flex().id("hud-preview-note-banner").mx(px(14.)).mt(px(4.)).mb(px(4.)).px(px(9.)).py(px(5.)).gap(px(6.))
                             .items_center().rounded_r(px(RADIUS_SM)).bg(palette.chip_bg)
                             .border_l_2().border_color(palette.accent_focus_border()).cursor_pointer()
                             .tooltip(text_tooltip(h.tip_preview_edit_note))
@@ -225,12 +226,13 @@ impl QollectHudView {
                         .id("btn-preview-source-url")
                         .test_support()
                         .mx(px(14.))
+                        .mt(px(8.))
                         .mb(px(4.))
                         .px(px(8.))
                         .py(px(3.))
                         .gap(px(5.))
                         .items_center()
-                        .rounded(px(7.))
+                        .rounded(px(RADIUS_MD))
                         .bg(palette.chip_bg)
                         .cursor_pointer()
                         .tooltip(text_tooltip(qollect_presenter::i18n::hud::open_source_tooltip(loc, &url)))
@@ -263,17 +265,17 @@ impl QollectHudView {
             .when_some(preview.active_transform_id, |col, active_id| {
                 let lbl = active_id.label(&self.snapshot.language);
                 col.child(
-                    h_flex().id("btn-preview-reset-transform").test_support().mx(px(14.)).mb(px(4.)).px(px(9.)).py(px(3.))
-                        .items_center().justify_between().rounded(px(7.)).bg(palette.accent_soft_bg).cursor_pointer()
+                    h_flex().id("btn-preview-reset-transform").test_support().mx(px(14.)).mt(px(8.)).mb(px(4.)).px(px(9.)).py(px(3.))
+                        .items_center().justify_between().rounded(px(RADIUS_MD)).bg(palette.accent_soft_bg).cursor_pointer()
                         .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::TogglePreviewTransform { rule_id: None }, w, cx)))
-                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(qollect_presenter::i18n::hud::transform_preview_label(loc, lbl)))
-                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(h.btn_back_original)),
+                        .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child(qollect_presenter::i18n::hud::transform_preview_label(loc, lbl)))
+                        .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child(h.btn_back_original)),
                 )
             })
             .when_some(preview.color_swatch.as_ref(), |col, swatch| {
                 let specs = [("btn-swatch-hex", swatch.hex.clone()), ("btn-swatch-rgb", swatch.rgb.clone()), ("btn-swatch-hsl", swatch.hsl.clone())];
                 col.child(
-                    h_flex().px(px(14.)).pb(px(4.)).items_center().gap(px(6.))
+                    h_flex().px(px(14.)).pt(px(8.)).pb(px(4.)).items_center().gap(px(6.))
                         .child(render_swatch_chip(swatch, cx))
                         .children(specs.into_iter().map(|(id, val)| {
                             let click_val = val.clone();
@@ -293,7 +295,7 @@ impl QollectHudView {
                 let btns: Vec<_> = preview.quick_entities.iter().enumerate()
                     .map(|(ix, e)| self.render_quick_entity_button(("preview-entity", ix), e, false, palette, cx))
                     .collect();
-                col.child(h_flex().px(px(14.)).pb(px(4.)).flex_wrap().items_center().gap(px(5.)).children(btns))
+                col.child(h_flex().px(px(14.)).pt(px(8.)).pb(px(4.)).flex_wrap().items_center().gap(px(5.)).children(btns))
             })
             .child(self.render_drawer_body(preview, palette, cx))
             .child(self.render_drawer_toolbar(
@@ -314,7 +316,7 @@ impl QollectHudView {
                     if is_compact {
                         el.opacity(0.35 + 0.65 * d)
                     } else {
-                        el.left(px(indent_px + (1.0 - d) * 16.0)).opacity(0.25 + 0.75 * d)
+                        el.left(px(indent_px + (1.0 - d) * 8.0)).opacity(0.25 + 0.75 * d)
                     }
                 },
             )

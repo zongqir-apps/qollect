@@ -4,7 +4,7 @@
 use gpui_kit::base::ObservedElement;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    h_flex,
+    Sizable as _, h_flex,
     input::{Input, InputState},
     v_flex,
 };
@@ -91,14 +91,14 @@ pub fn field_input_box(
     aria_label: Option<&'static str>,
     palette: &MacHudPalette,
 ) -> Div {
-    let input = Input::new(state).id(id).appearance(false).bordered(false).w_full();
+    let input = Input::new(state).id(id).appearance(false).bordered(false).small().w_full();
     let input = if let Some(lbl) = aria_label { input.aria_label(lbl) } else { input };
     div()
         .w_full()
         .h(px(30.))
         .px(px(8.))
         .rounded(px(RADIUS_MD))
-        .bg(palette.input_bg)
+        .bg(palette.field_surface_bg())
         .border_1()
         .border_color(palette.input_border)
         .flex()

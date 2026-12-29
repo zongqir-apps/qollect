@@ -10,15 +10,10 @@ impl QollectHudView {
         let has_manual_tags = self.snapshot.tag_facets.iter().any(|f| !f.is_ai_only);
         let update_badge = self.settings_handles.as_ref().and_then(|h| h.available_update());
 
-        let title_h = if is_mini { 28.0 } else { 34.0 };
-        let title_px = if is_mini { 8.0 } else { 10.0 };
-        let search_px = if is_mini { 8.0 } else { 12.0 };
-        let search_pb = if is_mini { 6.0 } else { 8.0 };
-        let search_gap = if is_mini { 4.0 } else { 6.0 };
-        let ctrl_h = if is_mini { 24.0 } else { 29.0 };
-        let ctrl_r = if is_mini { RADIUS_SM } else { RADIUS_MD };
-        let ctrl_icon = if is_mini { 11.5 } else { 13.0 };
+        let (title_h, title_px, search_px, search_pb) = if is_mini { (28.0, 8.0, 8.0, 6.0) } else { (34.0, 10.0, 12.0, 8.0) };
+        let (search_gap, ctrl_h, ctrl_r, ctrl_icon) = if is_mini { (4.0, 24.0, RADIUS_SM, 11.5) } else { (6.0, 29.0, RADIUS_MD, 13.0) };
 
+        let title_anchor = qollect_presenter::i18n::hud::titlebar_surface_status(loc, self.snapshot.surface_mode, self.snapshot.cards.len(), self.snapshot.active_filter.has_user_applied_filters());
         let calm = |el: gpui_kit::AnyElement, keep_bright: bool| if keep_bright { el } else { div().opacity(if is_mini { 0.58 } else { 0.78 }).group_hover("hud-titlebar-group", |s| s.opacity(1.0)).child(el).into_any_element() };
         v_flex()
             .w_full()
@@ -54,7 +49,8 @@ impl QollectHudView {
                             this.dispatch_intent(PresenterAction::SetWindowDensity(target), window, cx);
                         }),
                     ), false))
-                    .child(div().id("hud-titlebar-drag-area").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+                    .child(div().id("hud-titlebar-drag-area").test_support().aria_label(SharedString::from(title_anchor.clone())).flex_1().min_w_0().h_full().px(px(6.)).flex().items_center().justify_center().window_control_area(WindowControlArea::Drag)
+                        .child(div().max_w_full().truncate().text_size(px(TEXT_MICRO)).font_medium().text_color(palette.text_tertiary).opacity(if is_mini { 0.72 } else { 0.82 }).child(title_anchor)))
                     .child(
                         h_flex().items_center().gap(px(if is_mini { 1. } else { 2. }))
                             .child(calm(self.render_icon_btn_sized(
@@ -101,16 +97,18 @@ impl QollectHudView {
             )
             .child(
                 h_flex().w_full().px(px(search_px)).pb(px(search_pb)).items_center().gap(px(search_gap))
-                    .child(
+                    .child({
+                        let search_active = self.search_focused || !self.snapshot.active_filter.input_query.is_empty();
                         div().id("hud-search-scope").key_context(HUD_SEARCH_SCOPE_CONTEXT)
-                            .flex_1().min_w_0().h(px(ctrl_h)).px(px(if is_mini { 4. } else { 6. })).flex().items_center()
-                            .rounded(px(ctrl_r)).bg(palette.input_bg).border_1().border_color(palette.input_border)
+                            .flex_1().min_w_0().h(px(ctrl_h)).pl(px(if is_mini { 7. } else { 8. })).pr(px(if is_mini { 4. } else { 6. })).gap(px(if is_mini { 3. } else { 4. })).flex().items_center()
+                            .rounded(px(ctrl_r)).bg(palette.search_well_bg(search_active)).border_1().border_color(palette.search_well_border(search_active))
+                            .child(lucide_icon("search", if is_mini { 11.5 } else { 12.5 }, if search_active { palette.accent } else { palette.icon_muted }))
                             .child(if is_mini {
                                 Input::new(&self.search_input).id("hud-search-input").aria_label("Search clipboard history").appearance(false).bordered(false).cleanable(true).xsmall().w_full()
                             } else {
                                 Input::new(&self.search_input).id("hud-search-input").aria_label("Search clipboard history").appearance(false).bordered(false).cleanable(true).small().w_full()
-                            }),
-                    )
+                            })
+                    })
                     .child(
                         div().id("tab-collection").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
                             .when(is_collection, |d| d.border_1().border_color(palette.favorite_active_border()))
@@ -128,7 +126,7 @@ impl QollectHudView {
                                 .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_tag)).hover(|s| s.bg(palette.hover_pill_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.tag_filter_open = !this.tag_filter_open;
-                                    if this.tag_filter_open { this.type_filter_open = false; }
+                                    if this.tag_filter_open { this.type_filter_open = false; } else { this.tag_filter_search_focused = false; }
                                     cx.notify();
                                 }))
                                 .child(lucide_icon("tag", ctrl_icon - 0.5, if tag_on { palette.accent } else { palette.icon_muted })),
@@ -141,7 +139,7 @@ impl QollectHudView {
                             .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_type)).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.type_filter_open = !this.type_filter_open;
-                                if this.type_filter_open { this.tag_filter_open = false; }
+                                if this.type_filter_open { this.tag_filter_open = false; this.tag_filter_search_focused = false; }
                                 cx.notify();
                             }))
                             .child(lucide_icon("layers", ctrl_icon, if has_type_filter || self.type_filter_open { palette.accent } else { palette.icon_muted })),
@@ -166,14 +164,14 @@ impl QollectHudView {
                             .children(matches.into_iter().enumerate().map(|(ix, f)| {
                                 let tag = f.tag.clone();
                                 h_flex().id(("inline-tag-sug", ix)).px(px(7.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
-                                    .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
+                                    .bg(palette.accent_soft_bg).text_size(px(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         t.dispatch_intent(PresenterAction::ApplyInlineTagSuggestion { tag: tag.clone() }, w, cx);
                                     }))
                                     .when(f.is_ai_only, |r| r.child(lucide_icon("sparkles", 9.0, palette.accent)))
                                     .child(f.tag)
-                                    .child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
+                                    .child(div().text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(f.count.to_string()))
                             })),
                     )
                 },
@@ -192,7 +190,7 @@ impl QollectHudView {
                                         let query = q.clone();
                                         let rem = q.clone();
                                         h_flex().id(("recent-search", ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
-                                            .bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_secondary)
+                                            .bg(palette.chip_bg).text_size(px(TEXT_MICRO)).text_color(palette.text_secondary)
                                             .cursor_pointer().hover(|s| s.bg(palette.accent_soft_bg))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .on_click(cx.listener(move |t, _, w, cx| t.dispatch_intent(PresenterAction::SearchImmediate(query.clone()), w, cx)))
@@ -209,8 +207,8 @@ impl QollectHudView {
                                     })),
                             )
                             .child(
-                                div().id("btn-clear-recent-searches").flex_shrink_0().px(px(5.)).py(px(1.)).rounded(px(5.))
-                                    .text_size(px(10.5)).text_color(palette.text_tertiary).cursor_pointer().hover(|s| s.bg(palette.hover_pill_bg))
+                                div().id("btn-clear-recent-searches").flex_shrink_0().px(px(5.)).py(px(1.)).rounded(px(RADIUS_XS))
+                                    .text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).cursor_pointer().hover(|s| s.bg(palette.hover_pill_bg))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::ClearRecentSearches, w, cx)))
                                     .child(h.btn_clear),
@@ -233,15 +231,15 @@ impl QollectHudView {
                     col.child(
                         h_flex().w_full().px(px(12.)).pb(px(6.)).flex_wrap().items_center().gap(px(4.))
                             .when(multi, |r| r.child(
-                                div().id("btn-active-tag-mode").px(px(5.)).py(px(1.5)).rounded(px(5.)).bg(palette.chip_bg)
-                                    .text_size(px(10.5)).font_medium().text_color(palette.accent).cursor_pointer()
+                                div().id("btn-active-tag-mode").px(px(5.)).py(px(1.5)).rounded(px(RADIUS_XS)).bg(palette.chip_bg)
+                                    .text_size(px(TEXT_MICRO)).font_medium().text_color(palette.accent).cursor_pointer()
                                     .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::ToggleTagMatchMode, w, cx)))
                                     .child(if match_all { "AND" } else { "OR" }),
                             ))
                             .children(self.snapshot.active_filter.selected_tags.iter().enumerate().map(|(ix, tag)| {
                                 let rem = tag.clone();
                                 h_flex().id(("active-tag-chip", ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
-                                    .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
+                                    .bg(palette.accent_soft_bg).text_size(px(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
                                     .on_click(cx.listener(move |t, _, w, cx| t.dispatch_intent(PresenterAction::ToggleTagFilter(rem.clone()), w, cx)))
                                     .child(tag.clone())
                                     .child(lucide_icon("x", 9.0, palette.accent))
@@ -257,7 +255,7 @@ impl QollectHudView {
                             &self.snapshot.tag_facets,
                             &self.snapshot.active_filter.selected_tags,
                             self.snapshot.active_filter.tag_match_all,
-                            &self.tag_filter_search,
+                            (&self.tag_filter_search, self.tag_filter_search_focused),
                             palette,
                             cx,
                             |view, ev, window, cx| view.handle_tag_filter_event(ev, window, cx),
@@ -272,7 +270,7 @@ impl QollectHudView {
                         .px(px(if is_mini { 8. } else { 12. })).py(px(4.)).gap(px(6.))
                         .items_center().justify_between().bg(palette.accent_soft_bg)
                         .border_t_1().border_color(palette.hairline)
-                        .child(div().flex_1().min_w_0().text_size(px(10.5)).text_color(palette.text_secondary).child(h.tray_pin_hint))
+                        .child(div().flex_1().min_w_0().text_size(px(TEXT_MICRO)).text_color(palette.text_secondary).child(h.tray_pin_hint))
                         .child(div().id("btn-dismiss-tray-hint").test_support().flex_shrink_0().cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.tray_pin_hint_visible = false;
@@ -299,7 +297,7 @@ impl QollectHudView {
         h_flex().w_full().px(px(12.)).pb(px(6.)).items_center().gap(px(4.))
             .children(specs.into_iter().map(|(id, icon, tip, filter_val)| {
                 let active = active_type == filter_val;
-                div().id(id).test_support().w(px(26.)).h(px(24.)).rounded(px(6.))
+                div().id(id).test_support().w(px(26.)).h(px(24.)).rounded(px(RADIUS_SM))
                     .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(tip))
                     .bg(if active { palette.accent_soft_bg } else { palette.chip_bg })
                     .hover(|s| s.bg(palette.hover_pill_bg))

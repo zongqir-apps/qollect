@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Window, div, px};
 use qollect_presenter::{FileEntryPreview, Locale, file_icon_for_ext, hud_text};
 
-use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, TEXT_MICRO, lucide_icon, text_tooltip};
 
 #[derive(Debug, Clone)]
 pub enum FilePreviewAction {
@@ -59,14 +59,14 @@ where
             };
             h_flex()
                 .id(("file-preview-row", ix)).w_full().p(px(9.)).gap(px(8.)).items_center().justify_between()
-                .rounded(px(8.)).bg(palette.input_bg).border_1().border_color(palette.hairline)
+                .rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).border_1().border_color(palette.hairline)
                 .child(
                     h_flex().flex_1().min_w_0().items_center().gap(px(8.))
                         .child(lucide_icon(icon, 15.0, if entry.exists { palette.accent } else { palette.text_tertiary }))
                         .child(
                             v_flex().flex_1().min_w_0().gap(px(2.))
                                 .child(div().text_size(px(12.)).font_medium().text_color(palette.text_primary).truncate().child(entry.name.clone()))
-                                .child(div().text_size(px(10.5)).text_color(if entry.exists { palette.text_tertiary } else { palette.danger_fg }).truncate().child(meta_line)),
+                                .child(div().text_size(px(TEXT_MICRO)).text_color(if entry.exists { palette.text_tertiary } else { palette.danger_fg }).truncate().child(meta_line)),
                         ),
                 )
                 .child(
@@ -80,8 +80,8 @@ where
         }))
         .when_some(snippet_opt, |col, text| {
             col.child(
-                v_flex().w_full().p(px(10.)).gap(px(4.)).rounded(px(8.)).bg(palette.input_bg).border_1().border_color(palette.hairline)
-                    .child(div().text_size(px(10.5)).text_color(palette.accent).child(h.fp_text_preview_hdr))
+                v_flex().w_full().p(px(10.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).border_1().border_color(palette.hairline)
+                    .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child(h.fp_text_preview_hdr))
                     .child(
                         div().id("file-preview-snippet").w_full().max_h(px(200.)).overflow_y_scroll()
                             .text_size(px(11.5)).line_height(px(17.)).text_color(palette.text_primary).child(text),
@@ -97,7 +97,7 @@ fn mini_btn<V: 'static, F>(
 where
     F: Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 {
-    div().id(id).w(px(24.)).h(px(24.)).rounded(px(6.)).bg(palette.drawer_bg).border_1().border_color(palette.hairline)
+    div().id(id).w(px(24.)).h(px(24.)).rounded(px(RADIUS_SM)).bg(palette.drawer_bg).border_1().border_color(palette.hairline)
         .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(tip)).hover(|s| s.bg(palette.hover_pill_bg))
         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_click(v, w, cx); }))
         .child(lucide_icon(icon, 11.5, palette.text_secondary))

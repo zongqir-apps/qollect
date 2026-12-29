@@ -4,20 +4,20 @@ use std::path::PathBuf;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, h_flex,
+    ActiveTheme as _, Sizable as _, h_flex,
     input::{Input, Textarea},
     kbd::Kbd,
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{Animation, AnimationExt as _, App, Context, Hsla, MouseButton, ObjectFit, WindowControlArea, div, ease_out_quint, img, px, rgba};
+use gpui_kit::{Animation, AnimationExt as _, App, Context, FontWeight, HighlightStyle, Hsla, MouseButton, ObjectFit, SharedString, StyledText, WindowControlArea, div, ease_out_quint, img, px, rgba};
 use qollect_presenter::{
     CardViewModel, ColorSwatch, Locale, PresenterAction, TransformContext, TransformRuleId,
     hud_text, resolve_matching_transforms,
 };
 
-use crate::hud_view::{ItemNoteInlineEditor, QollectHudView, QuickNoteModal};
+use crate::hud_view::{ItemNoteInlineEditor, QollectHudView, QuickNoteModal, collapse_whitespace_snippet};
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
 use crate::modals::{modal_backdrop, modal_card, modal_close_btn, modal_header};
 use crate::theme::{
@@ -41,7 +41,7 @@ impl QollectHudView {
         let h = hud_text(self.locale());
         let (id_save, inp_save, id_key, inp_key) = (overlay.item_id.clone(), overlay.input.clone(), overlay.item_id.clone(), overlay.input.clone());
         h_flex().id("hud-quick-overlay").key_context(HUD_QUICK_NOTE_CONTEXT)
-            .when(!docked, |el| el.mx(px(14.)).mb(px(4.)).bg(palette.input_bg).border_1().border_color(palette.accent_focus_border()))
+            .when(!docked, |el| el.mx(px(14.)).mt(px(4.)).mb(px(4.)).bg(palette.field_surface_bg()).border_1().border_color(palette.accent_focus_border()))
             .px(px(8.)).py(px(4.)).gap(px(6.)).items_center().rounded(px(RADIUS_MD))
             .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); t.close_overlay(w, cx); }))
             .on_action(cx.listener(move |t, _: &HudSaveQuickNote, w, cx| {
@@ -51,26 +51,30 @@ impl QollectHudView {
             }))
             .child(lucide_icon("sticky-note", 11.5, palette.text_tertiary))
             .child(div().flex_1().min_w_0().h(px(22.)).flex().items_center().child(
-                Input::new(&overlay.input).id("hud-overlay-input").aria_label(h.aria_note).appearance(false).bordered(false).w_full(),
+                Input::new(&overlay.input).id("hud-overlay-input").aria_label(h.aria_note).appearance(false).bordered(false).small().w_full(),
             ))
             .child(
-                div().id("btn-overlay-save").test_support().w(px(22.)).h(px(22.)).rounded(px(RADIUS_SM)).bg(palette.accent)
-                    .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_save_note))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |t, _, w, cx| {
-                        cx.stop_propagation();
-                        let val = inp_save.read(cx).value().to_string();
-                        t.commit_note_overlay(id_save.clone(), val, w, cx);
-                    }))
-                    .child(lucide_icon("check", 12.0, palette.text_on_accent)),
-            )
-            .child(
-                div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(RADIUS_SM))
-                    .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_cancel_esc))
-                    .hover(|s| s.bg(palette.hover_pill_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|t, _, w, cx| { cx.stop_propagation(); t.close_overlay(w, cx); }))
-                    .child(lucide_icon("x", 11.5, palette.icon_muted)),
+                h_flex().flex_shrink_0().items_center().gap(px(2.))
+                    .child(
+                        div().id("btn-overlay-save").test_support().w(px(22.)).h(px(22.)).rounded(px(RADIUS_SM)).bg(palette.accent_soft_bg)
+                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_save_note))
+                            .hover(|s| s.bg(palette.accent_soft_hover_bg()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |t, _, w, cx| {
+                                cx.stop_propagation();
+                                let val = inp_save.read(cx).value().to_string();
+                                t.commit_note_overlay(id_save.clone(), val, w, cx);
+                            }))
+                            .child(lucide_icon("check", 12.0, palette.accent)),
+                    )
+                    .child(
+                        div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(RADIUS_SM))
+                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_cancel_esc))
+                            .hover(|s| s.bg(palette.hover_pill_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|t, _, w, cx| { cx.stop_propagation(); t.close_overlay(w, cx); }))
+                            .child(lucide_icon("x", 11.5, palette.icon_muted)),
+                    ),
             )
             .with_animation("hud-inline-note-anim", Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_DRAWER_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d))
     }
@@ -80,7 +84,7 @@ impl QollectHudView {
         &self, overlay: &ItemNoteInlineEditor, corner_r: f32, palette: &MacHudPalette, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div().id("hud-docked-note-bar").occlude().absolute().bottom(px(8.)).left(px(8.)).right(px(8.))
-            .rounded(px(corner_r.min(10.))).bg(palette.drawer_bg)
+            .rounded(px(corner_r.min(RADIUS_LG))).bg(palette.drawer_bg)
             .border_1().border_color(palette.accent_focus_border()).shadow(palette.drawer_shadows())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -142,53 +146,94 @@ impl QollectHudView {
         &self,
         ix: usize,
         thumb_path: &str,
+        ocr_preview: Option<&str>,
+        is_compact: bool,
         palette: &MacHudPalette,
     ) -> gpui_kit::AnyElement {
         let h = hud_text(self.locale());
         let fg_muted = palette.text_tertiary;
         let is_visible = self.snapshot.is_panel_visible;
+        let ocr_clean = ocr_preview
+            .map(|s| collapse_whitespace_snippet(s, 120))
+            .filter(|s| !s.is_empty());
+        let make_img = |fit: ObjectFit| {
+            img(PathBuf::from(thumb_path))
+                .image_cache(&self.image_cache)
+                .id(("hud-card-thumb-img", ix))
+                .size_full()
+                .rounded(px(RADIUS_MD))
+                .object_fit(fit)
+                .with_loading(move || {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(fg_muted)
+                        .child(h.overlay_loading_img)
+                        .into_any_element()
+                })
+                .with_fallback(move || {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(fg_muted)
+                        .child(h.placeholder_image)
+                        .into_any_element()
+                })
+        };
+        if let Some(ocr_text) = ocr_clean {
+            return h_flex()
+                .w_full()
+                .h(px(80.))
+                .gap(px(10.))
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("hud-card-thumb-box", ix))
+                        .test_support()
+                        .w(px(if is_compact { 96. } else { 116. }))
+                        .h(px(80.))
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_MD))
+                        .border_1()
+                        .border_color(palette.thumb_inner_border())
+                        .bg(palette.input_bg)
+                        .overflow_hidden()
+                        .when(is_visible, |box_el| box_el.child(make_img(ObjectFit::Cover))),
+                )
+                .child(
+                    div()
+                        .id(("hud-card-ocr-preview", ix))
+                        .test_support()
+                        .aria_label(SharedString::from(ocr_text.clone()))
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(54.))
+                        .overflow_hidden()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(palette.text_secondary)
+                        .child(ocr_text),
+                )
+                .into_any_element();
+        }
         div()
             .id(("hud-card-thumb-box", ix))
             .test_support()
             .w_full()
             .h(px(80.))
-            .rounded(px(8.))
+            .rounded(px(RADIUS_MD))
             .border_1()
-            .border_color(palette.hairline)
+            .border_color(palette.thumb_inner_border())
             .bg(palette.input_bg)
             .overflow_hidden()
-            .when(is_visible, |box_el| {
-                box_el.child(
-                    img(PathBuf::from(thumb_path))
-                        .image_cache(&self.image_cache)
-                        .id(("hud-card-thumb-img", ix))
-                        .size_full()
-                        .rounded(px(8.))
-                        .object_fit(ObjectFit::Cover)
-                        .with_loading(move || {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.))
-                                .text_color(fg_muted)
-                                .child(h.overlay_loading_img)
-                                .into_any_element()
-                        })
-                        .with_fallback(move || {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.))
-                                .text_color(fg_muted)
-                                .child(h.placeholder_image)
-                                .into_any_element()
-                        }),
-                )
-            })
+            .when(is_visible, |box_el| box_el.child(make_img(ObjectFit::Contain)))
             .into_any_element()
     }
 
@@ -316,7 +361,7 @@ pub(crate) fn render_date_group_header(
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(10.5))
+                .text_size(px(TEXT_MICRO))
                 .font_medium()
                 .text_color(palette.date_divider_fg())
                 .child(qollect_presenter::timeline_bucket_label(locale, bucket)),
@@ -350,15 +395,44 @@ pub(crate) fn render_highlighted_text(
             .child(text.to_string())
             .into_any_element();
     }
-    let mut marked_first = false;
     let hi_bg = palette.search_highlight_bg();
     let accent = palette.accent;
+    if multi_line {
+        let mut offset = 0usize;
+        let mut runs = Vec::new();
+        let hi_style = HighlightStyle {
+            color: Some(accent),
+            background_color: Some(hi_bg),
+            font_weight: Some(FontWeight::MEDIUM),
+            ..Default::default()
+        };
+        for (seg, hit) in spans {
+            let next = offset + seg.len();
+            if hit && next > offset {
+                runs.push((offset..next, hi_style));
+            }
+            offset = next;
+        }
+        return div()
+            .id(("card-search-hit", ix))
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .max_h(px(36.))
+            .overflow_hidden()
+            .line_height(px(18.))
+            .text_size(px(body_px))
+            .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
+            .text_color(palette.text_primary)
+            .child(StyledText::new(text.to_string()).with_highlights(runs))
+            .into_any_element();
+    }
+    let mut marked_first = false;
     h_flex()
         .flex_1()
         .min_w_0()
         .items_center()
         .overflow_hidden()
-        .when(multi_line, |d| d.max_h(px(36.)).line_height(px(18.)))
         .text_size(px(body_px))
         .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
         .text_color(palette.text_primary)
@@ -417,7 +491,7 @@ pub(crate) fn render_rich_card_body(
             .gap(px(5.))
             .overflow_hidden()
             .child(primary_el)
-            .when(!sub.is_empty(), |r| r.child(div().flex_1().min_w_0().truncate().text_size(px((body_px - 1.0).max(10.5))).text_color(palette.text_tertiary).child(sub)))
+            .when(!sub.is_empty(), |r| r.child(div().flex_1().min_w_0().truncate().text_size(px((body_px - 1.0).max(TEXT_MICRO))).text_color(palette.text_tertiary).child(sub)))
             .into_any_element();
     }
     if let Some(ref f) = card.file_summary {
@@ -436,10 +510,10 @@ pub(crate) fn render_rich_card_body(
             .child(lucide_icon(icon, 13.0, palette.accent))
             .child(name_el)
             .when_some(f.primary_ext.clone(), |r, ext| {
-                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(ext))
+                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(ext))
             })
             .when(f.total_count > 1, |r| {
-                r.child(div().flex_shrink_0().px(px(5.)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).child(format!("+{}", f.total_count - 1)))
+                r.child(div().flex_shrink_0().px(px(5.)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.accent_soft_bg).text_size(px(TEXT_MICRO)).text_color(palette.accent).child(format!("+{}", f.total_count - 1)))
             })
             .into_any_element();
     }
@@ -466,7 +540,7 @@ pub(crate) fn render_rich_card_body(
         .when_some(card.color_swatch.as_ref(), |row, swatch| row.child(render_swatch_chip(swatch, cx)))
         .child(text_el)
         .when_some(card.code_language.clone(), |r, lang| {
-            r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
+            r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
         })
         .into_any_element()
 }

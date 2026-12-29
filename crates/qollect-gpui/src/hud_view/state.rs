@@ -222,7 +222,7 @@ impl QollectHudView {
         }
         if !self.snapshot.is_panel_visible {
             self.preview_sync_seq = self.preview_sync_seq.wrapping_add(1);
-            self.last_synced_preview_id = None;
+            self.last_synced_preview_id = None; crate::preview::highlighter::sync_preview_editor_language(&self.preview_textarea, &mut self.last_synced_preview_lang, None, cx);
             if !self.synced_preview_text.is_empty()
                 || !self.last_preview_source_text.is_empty()
                 || !self.preview_textarea.read(cx).value().is_empty()
@@ -239,7 +239,7 @@ impl QollectHudView {
             let seq = self.preview_sync_seq;
             if sync_now {
                 self.synced_preview_text = next_preview_text.clone();
-                self.last_synced_preview_id = next_preview_id;
+                self.last_synced_preview_id = next_preview_id; crate::preview::highlighter::sync_preview_editor_language(&self.preview_textarea, &mut self.last_synced_preview_lang, self.snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()), cx);
                 self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_preview_text, window, cx));
             } else {
                 cx.spawn_in(window, async move |this, cx| {
@@ -263,7 +263,7 @@ impl QollectHudView {
         let next_text = self.snapshot.preview.as_ref().map(|p| resolve_preview_display_text(p, loc)).unwrap_or_default();
         if next_text != self.synced_preview_text {
             self.synced_preview_text = next_text.clone();
-            self.last_synced_preview_id = next_id;
+            self.last_synced_preview_id = next_id; crate::preview::highlighter::sync_preview_editor_language(&self.preview_textarea, &mut self.last_synced_preview_lang, self.snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()), cx);
             self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_text, window, cx));
         }
     }

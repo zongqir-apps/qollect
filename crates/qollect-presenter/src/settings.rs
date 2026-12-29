@@ -873,14 +873,12 @@ impl SettingsPresenter {
             mgr.clear_all_data()
                 .await
                 .map_err(crate::error::PresenterError::storage)?;
-            let scrubbed = {
-                let mut prefs = presenter.ui_prefs.write();
+            let (scrubbed, seq) = presenter.mutate_ui_prefs(|prefs| {
                 prefs.recent_searches.clear();
                 prefs.collection_recent_searches.clear();
                 prefs.quick_note_draft.clear();
-                prefs.clone()
-            };
-            presenter.save_ui_prefs_now(&scrubbed).await;
+            });
+            presenter.save_ui_prefs_now(&scrubbed, seq).await;
             presenter.clear_ephemeral_ui_state().await;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
             Ok::<_, crate::error::PresenterError>(mgr.get_storage_summary().await)
@@ -1201,6 +1199,7 @@ mod tests {
 
         rt.block_on(async {
             settings.clear_all_data_async().await.expect("clear all data");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         });
 
         let after = rig.presenter.load_ui_prefs();

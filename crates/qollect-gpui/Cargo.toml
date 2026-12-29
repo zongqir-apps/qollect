@@ -20,6 +20,7 @@ qollect-host = { path = "../qollect-host" }
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 parking_lot = "0.12"
 raw-window-handle = "0.6"
+ropey = "2.0.0-beta.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-kit = { version = "1.1.0", default-features = false, features = ["x11"] }

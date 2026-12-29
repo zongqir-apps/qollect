@@ -163,12 +163,8 @@ impl QollectPresenter {
     }
 
     pub fn update_ui_prefs_async(&self, mutate: impl FnOnce(&mut UiLayoutPrefs)) {
-        let updated = {
-            let mut prefs = self.ui_prefs.write();
-            mutate(&mut prefs);
-            prefs.clone()
-        };
-        self.persist_ui_prefs_in_background(updated);
+        let (updated, seq) = self.mutate_ui_prefs(mutate);
+        self.persist_ui_prefs_in_background(updated, seq);
     }
 
     pub fn is_paused(&self) -> bool {

@@ -2,7 +2,7 @@
 //! and searchable Tag Filter panel with counts & AND/OR toggle.
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{h_flex, input::{Input, InputEvent, InputState}, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, input::{Input, InputEvent, InputState}, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -192,13 +192,15 @@ where
 }
 
 pub fn render_tag_filter_panel<V: 'static, F>(
-    facets: &[TagFacet], selected_tags: &[String], tag_match_all: bool, search_input: &Entity<InputState>,
+    facets: &[TagFacet], selected_tags: &[String], tag_match_all: bool, search: (&Entity<InputState>, bool),
     palette: &MacHudPalette, cx: &mut Context<V>, on_event: F,
 ) -> AnyElement
 where
     F: Fn(&mut V, TagFilterEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
+    let (search_input, search_focused) = search;
     let q = search_input.read(cx).value().trim().to_lowercase();
+    let search_active = search_focused || !q.is_empty();
     let visible_cap = if q.is_empty() { 16 } else { 32 };
     let visible: Vec<&TagFacet> = facets
         .iter()
@@ -210,9 +212,9 @@ where
     v_flex().id("hud-tag-filter-panel").key_context(HUD_TAG_FILTER_CONTEXT).w_full().px(px(12.)).pb(px(7.)).gap(px(5.))
         .child(
             h_flex().w_full().items_center().gap(px(5.))
-                .child(h_flex().flex_1().min_w_0().h(px(24.)).px(px(7.)).gap(px(4.)).items_center().rounded(px(RADIUS_SM)).bg(palette.input_bg).border_1().border_color(palette.input_border)
-                    .child(lucide_icon("search", 10.5, palette.text_tertiary))
-                    .child(Input::new(search_input).id("hud-tag-filter-search").appearance(false).bordered(false).w_full()))
+                .child(h_flex().flex_1().min_w_0().h(px(24.)).px(px(7.)).gap(px(4.)).items_center().rounded(px(RADIUS_SM)).bg(palette.search_well_bg(search_active)).border_1().border_color(palette.search_well_border(search_active))
+                    .child(lucide_icon("search", 10.5, if search_active { palette.accent } else { palette.icon_muted }))
+                    .child(Input::new(search_input).id("hud-tag-filter-search").appearance(false).bordered(false).xsmall().w_full()))
                 .child(div().id("btn-tag-match-mode").h(px(24.)).px(px(6.)).rounded(px(RADIUS_SM))
                     .bg(if tag_match_all { palette.accent_soft_bg } else { palette.chip_bg })
                     .text_size(px(TEXT_MICRO)).font_medium().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })

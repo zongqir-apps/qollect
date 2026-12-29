@@ -1449,7 +1449,14 @@ async fn ocr_dispatch_does_not_block_navigation_or_search_updates() {
 
     let _ = release_tx.send(());
     let effects = ocr_task.await.unwrap().expect("OCR task succeeds");
-    assert!(effects.iter().any(|e| matches!(e, ShellEffect::ToastFeedback { message } if message.contains("已识别"))));
+    let expected_toast = crate::i18n::toasts::ocr_indexed(
+        crate::Locale::from_tag(&harness.presenter.snapshot().language),
+        "阻塞后完成识别文本".chars().count(),
+    );
+    assert!(
+        effects.iter().any(|e| matches!(e, ShellEffect::ToastFeedback { message } if message == &expected_toast)),
+        "expected OCR toast `{expected_toast}`, got: {effects:?}"
+    );
     let stored = harness.manager.get_item_by_id(&img_id).await.unwrap().unwrap();
     assert_eq!(stored.ocr_text.as_deref(), Some("阻塞后完成识别文本"));
 }
@@ -1639,12 +1646,15 @@ async fn share_item_reports_clipboard_write_failure_instead_of_claiming_copy_suc
             _ => None,
         })
         .expect("expected ToastFeedback");
+    let loc = crate::Locale::from_tag(&harness.presenter.snapshot().language);
+    let copied_ok = crate::i18n::toasts::share_qr_copied(loc);
+    let failed_prefix = crate::i18n::toasts::share_qr_copy_failed(loc, "");
     assert!(
-        msg.contains("复制文本失败") && msg.contains("clipboard busy"),
-        "expected failure toast, got: {msg}"
+        msg.starts_with(&failed_prefix) && msg.contains("clipboard busy"),
+        "expected failure toast starting with `{failed_prefix}`, got: {msg}"
     );
-    assert!(
-        !msg.contains("并复制文本"),
+    assert_ne!(
+        msg, copied_ok,
         "must not claim clipboard copy succeeded: {msg}"
     );
 }
@@ -1971,4 +1981,147 @@ async fn quick_paste_visible_index_and_clean_wakeup_preserve_state() {
         .unwrap();
     assert!(fx.iter().any(|e| matches!(e, ShellEffect::HideWindow)));
     assert_eq!(harness.clipboard.take_written(), vec!["second item"]);
+}
+
+#[tokio::test]
+async fn preview_skips_duplicate_quick_entities_for_links_and_bare_values() {
+    let fixed_now = 1_775_150_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let meta = WindowMetadata {
+        source_app: "Browser".to_string(),
+        window_title: "Release".to_string(),
+        source_url: None,
+        is_self: false,
+    };
+
+    let mut plain_link = ClipboardItem::new_text(
+        "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.2".to_string(),
+        meta.clone(),
+    );
+    plain_link.type_ = "link".to_string();
+    plain_link.created_at = fixed_now - 10;
+    plain_link.updated_at = fixed_now - 10;
+    harness.manager.insert_item(&plain_link).await.unwrap();
+
+    let mut encoded_link = ClipboardItem::new_text(
+        "https://example.com/search?q=%E6%B5%8B%E8%AF%95".to_string(),
+        meta.clone(),
+    );
+    encoded_link.type_ = "link".to_string();
+    encoded_link.created_at = fixed_now - 20;
+    encoded_link.updated_at = fixed_now - 20;
+    harness.manager.insert_item(&encoded_link).await.unwrap();
+
+    let mut bare_email = ClipboardItem::new_text("ops@example.com".to_string(), meta.clone());
+    bare_email.created_at = fixed_now - 30;
+    bare_email.updated_at = fixed_now - 30;
+    harness.manager.insert_item(&bare_email).await.unwrap();
+
+    let mut mixed_text = ClipboardItem::new_text(
+        "【系统】验证码 839204，详情见 https://example.com/info".to_string(),
+        meta.clone(),
+    );
+    mixed_text.created_at = fixed_now - 40;
+    mixed_text.updated_at = fixed_now - 40;
+    harness.manager.insert_item(&mixed_text).await.unwrap();
+
+    let mut img_item = ClipboardItem::new_text(String::new(), meta);
+    img_item.type_ = "image".to_string();
+    img_item.ocr_text = Some("登录验证码 718293".to_string());
+    img_item.created_at = fixed_now - 50;
+    img_item.updated_at = fixed_now - 50;
+    harness.manager.insert_item(&img_item).await.unwrap();
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    // Index 0: pure link -> no duplicate quick_entities pill.
+    let p0 = harness.presenter.snapshot().preview.clone().expect("plain link preview");
+    assert!(p0.quick_entities.is_empty(), "plain link should not emit quick_entities: {:?}", p0.quick_entities);
+
+    // Index 1: percent-encoded link -> no duplicate quick_entities pill, UrlDecode transform retained.
+    harness.presenter.dispatch(PresenterAction::FocusIndex(1)).await.unwrap();
+    let p1 = harness.presenter.snapshot().preview.clone().expect("encoded link preview");
+    assert!(p1.quick_entities.is_empty(), "encoded link should not emit quick_entities: {:?}", p1.quick_entities);
+    assert!(
+        p1.available_transforms.iter().any(|t| t.id == TransformRuleId::UrlDecode),
+        "encoded link should keep UrlDecode transform: {:?}",
+        p1.available_transforms
+    );
+
+    // Index 2: bare single-entity text -> no duplicate quick_entities pill.
+    harness.presenter.dispatch(PresenterAction::FocusIndex(2)).await.unwrap();
+    let p2 = harness.presenter.snapshot().preview.clone().expect("bare email preview");
+    assert!(p2.quick_entities.is_empty(), "bare email text should not emit duplicate quick_entity: {:?}", p2.quick_entities);
+
+    // Index 3: mixed text -> both OTP and URL remain actionable quick_entities.
+    harness.presenter.dispatch(PresenterAction::FocusIndex(3)).await.unwrap();
+    let p3 = harness.presenter.snapshot().preview.clone().expect("mixed text preview");
+    assert!(
+        p3.quick_entities.iter().any(|e| e.kind == QuickEntityKind::VerificationCode && e.value == "839204"),
+        "mixed text should keep OTP entity: {:?}",
+        p3.quick_entities
+    );
+    assert!(
+        p3.quick_entities.iter().any(|e| e.kind == QuickEntityKind::Url && e.value == "https://example.com/info"),
+        "mixed text should keep URL entity: {:?}",
+        p3.quick_entities
+    );
+
+    // Index 4: image with OCR OTP -> OTP pill remains available.
+    harness.presenter.dispatch(PresenterAction::FocusIndex(4)).await.unwrap();
+    let p4 = harness.presenter.snapshot().preview.clone().expect("image preview");
+    assert!(
+        p4.quick_entities.iter().any(|e| e.kind == QuickEntityKind::VerificationCode && e.value == "718293"),
+        "image OCR should keep OTP entity: {:?}",
+        p4.quick_entities
+    );
+}
+
+#[tokio::test]
+async fn preview_stats_and_titlebar_status_format_bilingually() {
+    use crate::i18n::{Locale, hud};
+
+    let fixed_now = 1_775_160_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let meta = WindowMetadata {
+        source_app: "Notes".to_string(),
+        window_title: "Memo".to_string(),
+        source_url: None,
+        is_self: false,
+    };
+    let mut multi = ClipboardItem::new_text("line 1\nline 2\nline 3".to_string(), meta.clone());
+    multi.created_at = fixed_now - 10;
+    multi.updated_at = fixed_now - 10;
+    harness.manager.insert_item(&multi).await.unwrap();
+
+    let mut img_item = ClipboardItem::new_text(String::new(), meta);
+    img_item.type_ = "image".to_string();
+    img_item.ocr_text = Some("ocr text".to_string());
+    img_item.created_at = fixed_now - 20;
+    img_item.updated_at = fixed_now - 20;
+    harness.manager.insert_item(&img_item).await.unwrap();
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    let p0 = harness.presenter.snapshot().preview.clone().expect("multi-line preview");
+    assert_eq!(p0.char_count, "line 1\nline 2\nline 3".chars().count());
+    assert_eq!(p0.line_count, 3);
+
+    harness.presenter.dispatch(PresenterAction::FocusIndex(1)).await.unwrap();
+    let p1 = harness.presenter.snapshot().preview.clone().expect("image preview");
+    assert_eq!((p1.char_count, p1.line_count), (0, 0));
+
+    assert_eq!(hud::preview_content_stats(Locale::ZhCn, 20, 3), "20 字 · 3 行");
+    assert_eq!(hud::preview_content_stats(Locale::EnUs, 12, 1), "12 chars · 1 line");
+    assert_eq!(hud::preview_content_stats(Locale::EnUs, 20, 3), "20 chars · 3 lines");
+
+    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::History, 10, false), "Qollect");
+    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::History, 4, true), "筛选 · 4 条");
+    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::Collection, 7, false), "收藏夹 · 7");
+    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::Collection, 0, false), "收藏夹");
+    assert_eq!(hud::titlebar_surface_status(Locale::EnUs, SurfaceMode::History, 3, true), "Filtered · 3");
+    assert_eq!(hud::titlebar_surface_status(Locale::EnUs, SurfaceMode::Collection, 5, false), "Favorites · 5");
+    assert_eq!(hud::titlebar_surface_status(Locale::EnUs, SurfaceMode::Collection, 2, true), "Favorites · 2");
 }

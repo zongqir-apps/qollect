@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, input::Textarea, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, input::Editor, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{Context, ObjectFit, Role, SharedString, div, img, px};
@@ -12,7 +12,15 @@ use qollect_presenter::{PreviewViewModel, hud_text};
 
 use crate::hud_view::{QollectHudView, resolve_preview_display_text};
 use crate::modals::{FilePreviewAction, LightboxState, render_file_preview_stage};
-use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, TEXT_BODY, TEXT_MICRO, lucide_icon};
+
+pub(crate) fn preview_body_typography(is_code: bool) -> (f32, f32) {
+    if is_code {
+        (12.5, 19.0)
+    } else {
+        (TEXT_BODY, 20.0)
+    }
+}
 
 impl QollectHudView {
     pub(super) fn render_drawer_body(
@@ -64,7 +72,7 @@ impl QollectHudView {
                                 .when(ocr_busy, |r| {
                                     r.child(h_flex().px(px(3.)).items_center().gap(px(4.))
                                         .child(Spinner::new().with_size(Size::XSmall).color(palette.accent))
-                                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(h.body_ocr_recognizing)))
+                                        .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child(h.body_ocr_recognizing)))
                                 })
                                 .child(self.render_icon_btn_sized(
                                     "btn-preview-run-ocr", if ocr_busy { "loader-circle" } else { "scan-text" },
@@ -93,8 +101,8 @@ impl QollectHudView {
                     col.child(
                         v_flex().id("hud-preview-ocr-drawer").role(Role::Region).test_support()
                             .aria_label(SharedString::from(ocr.clone()))
-                            .w_full().max_h(px(140.)).p(px(8.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.input_bg).overflow_y_scroll()
-                            .child(div().text_size(px(10.5)).text_color(palette.accent).child("OCR"))
+                            .w_full().max_h(px(140.)).p(px(8.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).overflow_y_scroll()
+                            .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child("OCR"))
                             .child(div().text_size(px(12.)).text_color(palette.text_primary).child(ocr)),
                     )
                 })
@@ -131,22 +139,68 @@ impl QollectHudView {
         let display_text = resolve_preview_display_text(preview, loc);
         let is_truncated = preview.is_render_truncated && self.expanded_preview_id.as_deref() != Some(preview.id.as_str());
         let (is_code, expand_id) = (preview.code_language.is_some(), preview.id.clone());
+        let (body_font_px, body_line_h) = preview_body_typography(is_code);
         v_flex().id("hud-preview-body").test_support().aria_label(SharedString::from(display_text))
             .flex_1().w_full().px(px(14.)).pt(px(10.)).pb(px(8.)).gap(px(4.)).overflow_hidden()
             .child(
-                div().flex_1().w_full().overflow_hidden().when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
-                    .child(Textarea::new(&self.preview_textarea).readonly(true).appearance(false).bordered(false).h_full()),
+                div().flex_1().w_full().overflow_hidden()
+                    .child(
+                        Editor::new(&self.preview_textarea)
+                            .readonly(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .h_full()
+                            .when(!is_code, |e| e.font_family(cx.theme().font_family.clone()))
+                            .text_size(px(body_font_px))
+                            .line_height(px(body_line_h)),
+                    ),
             )
             .when(is_truncated, |col| {
                 col.child(
                     h_flex().id("btn-preview-expand-full").w_full().py(px(3.)).gap(px(4.)).rounded(px(RADIUS_SM))
                         .bg(palette.accent_soft_bg).items_center().justify_center()
-                        .text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
+                        .text_size(px(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
                         .on_click(cx.listener(move |t, _, w, cx| t.expand_truncated_preview(expand_id.clone(), w, cx)))
                         .child(lucide_icon("chevrons-down", 12.0, palette.accent))
                         .child(h.btn_expand),
                 )
             })
+            .when(preview.char_count > 0, |col| {
+                let stats_label = qollect_presenter::i18n::hud::preview_content_stats(
+                    loc,
+                    preview.char_count,
+                    preview.line_count,
+                );
+                col.child(
+                    h_flex()
+                        .id("hud-preview-stats")
+                        .test_support()
+                        .aria_label(SharedString::from(stats_label.clone()))
+                        .w_full()
+                        .justify_end()
+                        .pt(px(2.))
+                        .text_size(px(TEXT_MICRO))
+                        .text_color(palette.text_tertiary)
+                        .child(stats_label),
+                )
+            })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_body_typography;
+    use crate::theme::TEXT_BODY;
+
+    #[test]
+    fn preview_body_typography_aligns_with_body_tokens() {
+        let (plain_px, plain_lh) = preview_body_typography(false);
+        assert_eq!((plain_px, plain_lh), (TEXT_BODY, 20.0));
+        assert!(plain_px < 14.0);
+
+        let (code_px, code_lh) = preview_body_typography(true);
+        assert_eq!((code_px, code_lh), (12.5, 19.0));
+        assert!(code_px < plain_px && code_px < 14.0);
     }
 }

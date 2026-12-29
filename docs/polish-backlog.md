@@ -20,12 +20,11 @@
    - **双边回归测试**：凡涉及逻辑、状态流转、筛选、快捷键或布局切换的改动，必补“**旧行为不坏 + 新问题已修**”的双边自动化测试（`qollect-core` / `qollect-presenter` / `#[gpui_kit::test]`）。
    - **双形态四视图核查**：每条必须显式核对 `Mini (320×450)` 与 `Normal (480×560)` 双形态、四视图（历史流 / 收藏区 / 预览抽屉 / 设置页）及浅/深色主题；窄窗（`320×450`、`375×667`、`560×700`）不得出现裁剪或按钮竖排挤压。
 4. **小批限流与一题一原子 Commit**：触发节奏为“**用户口头喊清**”或“**低风险 `Open` 攒满 `3~5` 条**”。单批严控 `3~5` 条同域低风险项，严禁跨风险域大杂烩混改。每条完成并跑通定向单测后立即独立 `git commit`（严禁多条混提，严禁 `git add -A` / `git add .`），确保任意一条出现跷跷板时可在 30 秒内单点 `git revert <sha>`。
-5. **整批串行全门禁**：批次全部原子提交后，严格按 `AGENTS.md` 严禁并发的要求串行跑通以下门禁：
-   - `cargo test --workspace --no-fail-fast`
-   - `RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-pc-windows-gnu --all-targets`
-   - `cargo clippy --workspace --lib -- -D clippy::correctness`
-   - 涉及 `collector/` 时额外补跑：`cd collector && go vet ./... && go test -race ./...`
-6. **策略 A 收口发包与零负担验收**（日常自用即验收）：整批全门禁通过且确认无 `[HIGH-RISK]` 项混入后，直接 bump `Cargo.toml` 中 `[workspace.package].version`（patch `+1`），提交后推送当前主开发分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），触发 `.github/workflows/release-gpui.yml`。发布后必验：
+5. **整批分级门禁**：批次全部原子提交后，按 `AGENTS.md` 的 **T0–T3** 分级策略针对本批实际改动域执行对应门禁（严禁并发执行 Linux 与 Windows 编译；`clippy` 与 `cargo-deny` 卸载至 CI）：
+   - **T1**（单 Crate）：受影响 crate 的 `cargo test -p <crate> --lib`（改 `qollect-gpui` 必补 `cargo check -p qollect-gpui --bin qollect-gpui` 防 `test-support` 假绿；改公开接口加测直接上游 crate）。
+   - **T2**（跨层 / `qollect-host` / Win32 `cfg` / 依赖）：串行补跑 `RUSTFLAGS="-D warnings" cargo check -p qollect-host -p qollect-gpui --target x86_64-pc-windows-gnu`。
+   - **T3**（`collector/`）：仅当改动触及 `collector/` 时运行 `cd collector && go vet ./... && go test -race ./...`。
+6. **策略 A 收口发包与零负担验收**（日常自用即验收）：整批对应档位门禁通过且确认无 `[HIGH-RISK]` 项混入后，纯升版提交走 **T0 零重编**——仅 bump `Cargo.toml` 中 `[workspace.package].version` 并执行 `cargo update --workspace --offline` 秒级同步 `Cargo.lock`（不重跑业务单测与 Windows/Go 检查），提交后推送当前主开发分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），触发 `.github/workflows/release-gpui.yml`。发布后必验：
    - `https://github.com/zongqir-apps/qollector/releases/tag/gpui-v<version>`
    - `https://dl.zongqir.com/releases/latest/gpui-latest.json`（版本号与 SHA-256 正确）
    - `https://dl.zongqir.com/releases/gpui-v<version>/Qollect-Setup-<version>-x64.exe` 可下载

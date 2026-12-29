@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::modals::{modal_backdrop, modal_card, modal_close_btn, modal_header};
-use crate::theme::{MacHudPalette, RADIUS_XL, action_button, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_XL, action_button, lucide_icon};
 
 #[derive(Clone)]
 pub enum ShareModalPhase {
@@ -117,8 +117,8 @@ where
                         .w_full()
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(7.))
-                        .bg(palette.input_bg)
+                        .rounded(px(RADIUS_MD))
+                        .bg(palette.surface_inset_bg())
                         .text_size(px(11.5))
                         .text_color(palette.text_secondary)
                         .line_height(px(16.))

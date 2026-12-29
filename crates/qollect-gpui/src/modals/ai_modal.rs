@@ -136,7 +136,7 @@ where
                 .child(modal_header("bot", h.ai_title, close_btn, palette))
                 .child(
                     div()
-                        .w_full().px(px(9.)).py(px(5.)).rounded(px(RADIUS_SM)).bg(palette.input_bg)
+                        .w_full().px(px(9.)).py(px(5.)).rounded(px(RADIUS_SM)).bg(palette.surface_inset_bg())
                         .text_size(px(TEXT_META)).text_color(palette.text_tertiary).truncate()
                         .child(qollect_presenter::i18n::hud::ai_source_prefix(locale, &source_preview)),
                 )
@@ -183,7 +183,7 @@ where
                     div()
                         .id("ai-result-canvas")
                         .w_full().h(px(150.)).p(px(8.)).rounded(px(RADIUS_MD))
-                        .bg(palette.input_bg).border_1().border_color(palette.hairline)
+                        .bg(palette.surface_inset_bg()).border_1().border_color(palette.hairline)
                         .overflow_hidden()
                         .child(if modal.is_loading {
                             h_flex().w_full().py(px(30.)).justify_center().items_center().gap(px(6.))

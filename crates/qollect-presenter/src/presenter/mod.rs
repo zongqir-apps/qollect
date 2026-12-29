@@ -229,6 +229,8 @@ pub struct QollectPresenter {
     pub(super) manager: Arc<ClipboardManager>,
     pub(super) state: Mutex<PresenterState>,
     pub(super) ui_prefs: Arc<RwLock<UiLayoutPrefs>>,
+    pub(super) ui_prefs_seq: Arc<AtomicU64>,
+    pub(super) ui_prefs_write_lock: Arc<Mutex<()>>,
     pub(super) system_port: RwLock<Arc<dyn SystemIntegrationPort>>,
     pub(super) idle_trim_generation: Arc<AtomicU64>,
     pub(super) idle_trim_visible: Arc<AtomicBool>,
@@ -255,6 +257,8 @@ impl QollectPresenter {
             manager,
             state: Mutex::new(initial_state),
             ui_prefs: Arc::new(RwLock::new(UiLayoutPrefs::default())),
+            ui_prefs_seq: Arc::new(AtomicU64::new(0)),
+            ui_prefs_write_lock: Arc::new(Mutex::new(())),
             system_port: RwLock::new(Arc::new(NoopSystemIntegrationPort)),
             idle_trim_generation: Arc::new(AtomicU64::new(0)),
             idle_trim_visible: Arc::new(AtomicBool::new(false)),
@@ -309,9 +313,25 @@ impl QollectPresenter {
         );
     }
 
-    pub(super) fn persist_ui_prefs_in_background(&self, snapshot: UiLayoutPrefs) {
+    pub(super) fn mutate_ui_prefs(
+        &self,
+        mutate: impl FnOnce(&mut UiLayoutPrefs),
+    ) -> (UiLayoutPrefs, u64) {
+        let mut prefs = self.ui_prefs.write();
+        mutate(&mut prefs);
+        let seq = self.ui_prefs_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        (prefs.clone(), seq)
+    }
+
+    pub(super) fn persist_ui_prefs_in_background(&self, snapshot: UiLayoutPrefs, seq: u64) {
         let config_repo = Arc::clone(self.manager.config_repo());
+        let seq_ref = Arc::clone(&self.ui_prefs_seq);
+        let write_lock = Arc::clone(&self.ui_prefs_write_lock);
         qollect_core::async_rt::spawn(async move {
+            let _guard = write_lock.lock().await;
+            if seq_ref.load(Ordering::Acquire) != seq {
+                return;
+            }
             if let Ok(json) = serde_json::to_string(&snapshot) {
                 let _ = config_repo
                     .save_raw_config_value(UI_PREFS_CONFIG_KEY, &json)
@@ -320,7 +340,11 @@ impl QollectPresenter {
         });
     }
 
-    pub(super) async fn save_ui_prefs_now(&self, snapshot: &UiLayoutPrefs) {
+    pub(super) async fn save_ui_prefs_now(&self, snapshot: &UiLayoutPrefs, seq: u64) {
+        let _guard = self.ui_prefs_write_lock.lock().await;
+        if self.ui_prefs_seq.load(Ordering::Acquire) != seq {
+            return;
+        }
         if let Ok(json) = serde_json::to_string(snapshot) {
             let _ = self
                 .manager
@@ -340,7 +364,9 @@ impl QollectPresenter {
             .flatten()
             .and_then(|raw| serde_json::from_str::<UiLayoutPrefs>(&raw).ok())
             .unwrap_or_default();
-        *self.ui_prefs.write() = loaded.clone();
+        let mut guard = self.ui_prefs.write();
+        *guard = loaded.clone();
+        self.ui_prefs_seq.fetch_add(1, Ordering::AcqRel);
         loaded
     }
 
@@ -349,13 +375,11 @@ impl QollectPresenter {
         history_recent: Vec<String>,
         collection_recent: Vec<String>,
     ) {
-        let snapshot = {
-            let mut prefs = self.ui_prefs.write();
+        let (snapshot, seq) = self.mutate_ui_prefs(|prefs| {
             prefs.recent_searches = history_recent;
             prefs.collection_recent_searches = collection_recent;
-            prefs.clone()
-        };
-        self.persist_ui_prefs_in_background(snapshot);
+        });
+        self.persist_ui_prefs_in_background(snapshot, seq);
     }
 
     /// Lock-free synchronous snapshot read for 120fps GPU render callbacks.

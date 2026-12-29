@@ -266,7 +266,7 @@ impl QollectHudView {
                                             t.dispatch_intent(PresenterAction::ToggleSelectItem(id_chk.to_string()), w, cx);
                                         }))
                                         .child(if let Some(q) = card.queue_badge {
-                                            div().text_size(px(10.5)).font_medium().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
+                                            div().text_size(px(TEXT_MICRO)).font_medium().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
                                         } else if card.is_selected {
                                             lucide_icon("check", 10.0, palette.text_on_accent).into_any_element()
                                         } else {
@@ -290,7 +290,7 @@ impl QollectHudView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(if is_compact { 10.5 } else { 11.0 }))
+                                    .text_size(px(TEXT_MICRO))
                                     .text_color(palette.text_tertiary)
                                     .child(card.time_label.clone()),
                             )
@@ -313,7 +313,7 @@ impl QollectHudView {
                                         div()
                                             .max_w(px(if is_compact { 58. } else { 96. }))
                                             .truncate()
-                                            .text_size(px(if is_compact { 10.5 } else { 11.0 }))
+                                            .text_size(px(TEXT_MICRO))
                                             .text_color(palette.text_tertiary)
                                             .child(format!("· {}", card.source_app)),
                                     )
@@ -332,9 +332,9 @@ impl QollectHudView {
                 ))
             })
             .child(if let Some(thumb_path) = card.thumbnail_path.as_deref().filter(|_| is_image_row) {
-                self.render_card_thumbnail(ix, thumb_path, palette)
+                self.render_card_thumbnail(ix, thumb_path, card.image_ocr_preview.as_deref(), is_compact, palette)
             } else {
-                let body_px = if is_compact { 12.0 } else { 13.0 };
+                let body_px = if is_compact { 12.5 } else { 13.0 };
                 render_rich_card_body(ix, card, &snippet_line, self.snapshot.active_filter.committed_query.as_str(), body_px, self.locale(), palette, cx)
             })
             .when(has_extra, |col| {
@@ -361,7 +361,7 @@ impl QollectHudView {
                                 div()
                                     .id(("card-note-pill", ix))
                                     .px(px(6.)).py(px(1.)).rounded(px(RADIUS_PILL))
-                                    .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent)
+                                    .bg(palette.accent_soft_bg).text_size(px(TEXT_MICRO)).text_color(palette.accent)
                                     .cursor_pointer().flex_shrink_0()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |t, _, w, cx| {
@@ -379,7 +379,7 @@ impl QollectHudView {
                                 .px(px(5.)).py(px(1.)).gap(px(2.5)).items_center().rounded(px(RADIUS_PILL))
                                 .bg(if is_ai { palette.input_bg } else { palette.chip_bg })
                                 .border_1().border_color(if is_ai { palette.hairline } else { palette.chip_bg })
-                                .text_size(px(10.5)).text_color(palette.text_secondary)
+                                .text_size(px(TEXT_MICRO)).text_color(palette.text_secondary)
                                 .cursor_pointer().flex_shrink_0().hover(|s| s.bg(palette.accent_soft_bg))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |t, _, w, cx| {
@@ -390,7 +390,7 @@ impl QollectHudView {
                                 .child(label.to_string())
                         }))
                         .when(card.tags.len() > 2, |row| {
-                            row.child(div().px(px(4.)).py(px(1.)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(format!("+{}", card.tags.len() - 2)))
+                            row.child(div().px(px(4.)).py(px(1.)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(format!("+{}", card.tags.len() - 2)))
                         })
                         .children(quick_btns),
                 )
@@ -427,7 +427,7 @@ impl QollectHudView {
         &self, id: impl Into<ElementId>, icon: &'static str, tip: &'static str, active: bool, color: Hsla, palette: &MacHudPalette,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui_kit::AnyElement {
-        div().id(id).test_support().w(px(19.)).h(px(19.)).rounded(px(7.)).border_1()
+        div().id(id).test_support().w(px(19.)).h(px(19.)).rounded(px(RADIUS_SM)).border_1()
             .border_color(if active { palette.accent } else { palette.hairline })
             .bg(if active { palette.accent_soft_bg } else { palette.drawer_bg })
             .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(tip)).hover(|s| s.bg(palette.hover_pill_bg))
@@ -533,7 +533,7 @@ impl QollectHudView {
                                                     t.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_chk.to_string()), w, cx);
                                                 }))
                                                 .child(if let Some(q) = card.queue_badge {
-                                                    div().text_size(px(10.5)).font_medium().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
+                                                    div().text_size(px(TEXT_MICRO)).font_medium().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
                                                 } else if card.is_selected {
                                                     lucide_icon("check", 10.0, palette.text_on_accent).into_any_element()
                                                 } else {
@@ -547,7 +547,7 @@ impl QollectHudView {
                                     .when_some(card.user_note.clone(), |r, note| {
                                         r.child(
                                             div().id(("coll-note-pill", ix)).max_w(px(72.)).truncate().px(px(5.)).py(px(1.)).rounded(px(RADIUS_PILL))
-                                                .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
+                                                .bg(palette.accent_soft_bg).text_size(px(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .on_click(cx.listener(move |t, _, w, cx| {
                                                     cx.stop_propagation();
@@ -560,18 +560,18 @@ impl QollectHudView {
                                         let (lbl, is_ai) = parse_display_tag(raw_t);
                                         let tv = lbl.to_string();
                                         h_flex().id(("coll-tag", ix * 10 + t_ix)).max_w(px(76.)).px(px(5.)).py(px(1.)).gap(px(2.)).items_center().rounded(px(RADIUS_PILL)).bg(palette.chip_bg)
-                                            .text_size(px(10.5)).text_color(palette.text_secondary).cursor_pointer().flex_shrink_0().overflow_hidden()
+                                            .text_size(px(TEXT_MICRO)).text_color(palette.text_secondary).cursor_pointer().flex_shrink_0().overflow_hidden()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .on_click(cx.listener(move |t, _, w, cx| { cx.stop_propagation(); t.dispatch_intent(PresenterAction::ToggleTagFilter(tv.clone()), w, cx); }))
                                             .when(is_ai, |r| r.child(lucide_icon("sparkles", 8.5, palette.text_tertiary)))
                                             .child(div().min_w_0().truncate().child(lbl.to_string()))
                                     }))
-                                    .when(card.tags.len() > 1, |r| r.child(div().flex_shrink_0().px(px(4.)).py(px(1.)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(format!("+{}", card.tags.len() - 1)))),
+                                    .when(card.tags.len() > 1, |r| r.child(div().flex_shrink_0().px(px(4.)).py(px(1.)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(format!("+{}", card.tags.len() - 1)))),
                             )
                             .child(
                                 h_flex().flex_shrink_0().items_center().gap(px(3.))
                                     .when(!card.source_app.is_empty(), |r| {
-                                        r.child(div().max_w(px(58.)).truncate().opacity(0.0).group_hover(group_name.clone(), |s| s.opacity(1.0)).text_size(px(10.5)).text_color(palette.text_tertiary).child(format!("· {}", card.source_app)))
+                                        r.child(div().max_w(px(58.)).truncate().opacity(0.0).group_hover(group_name.clone(), |s| s.opacity(1.0)).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(format!("· {}", card.source_app)))
                                     })
                                     .child(
                                         h_flex().items_center().gap(px(2.)).opacity(if color_picker_open { 1.0 } else { 0.0 }).group_hover(group_name, |s| s.opacity(1.0))
@@ -631,7 +631,7 @@ impl QollectHudView {
                                 render_highlighted_text(ix, &two_line, query, 12.5, is_code, true, palette, cx)
                             })
                             .when_some(card.code_language.clone(), |r, lang| {
-                                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
+                                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
                             })
                             .into_any_element()
                     }),
@@ -681,7 +681,7 @@ impl QollectHudView {
             .bg(pill_bg)
             .border_1()
             .border_color(if is_otp { palette.accent_soft_bg } else { palette.hairline })
-            .text_size(px(10.5))
+            .text_size(px(TEXT_MICRO))
             .text_color(pill_fg)
             .overflow_hidden()
             .cursor_pointer()

@@ -385,6 +385,8 @@ pub struct PreviewViewModel {
     pub id: String,
     pub item_type: String,
     pub body_text: String,
+    pub char_count: usize,
+    pub line_count: usize,
     pub is_render_truncated: bool,
     #[serde(skip)]
     pub file_entries: Vec<FileEntryPreview>,

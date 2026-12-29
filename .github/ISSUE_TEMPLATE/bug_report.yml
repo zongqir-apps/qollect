@@ -1,0 +1,92 @@
+name: Bug report
+description: Report a crash, rendering glitch, clipboard capture bug, or interaction issue on Windows.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please fill out the Windows environment fields below—they are critical for reproducing GPU rendering, DPI, and hotkey issues.
+
+  - type: input
+    id: version
+    attributes:
+      label: Qollect version
+      description: Found in Settings or the release tag (e.g. `gpui-v1.4.3`).
+      placeholder: gpui-v1.4.3
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows version & build
+      description: Run `winver` to check (e.g. Windows 11 24H2 Build 26100.xxxx or Windows 10 22H2).
+      placeholder: Windows 11 24H2 Build 26100
+    validations:
+      required: true
+
+  - type: input
+    id: dpi
+    attributes:
+      label: Display scaling & monitor setup
+      description: Include single/multi-monitor setup and scaling percentages (e.g. 2 monitors, 150% + 100%).
+      placeholder: Single monitor, 125% scaling
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_env
+    attributes:
+      label: GPU / RDP / VM environment
+      description: Note GPU vendor/model (integrated/discrete) and whether running inside RDP or a virtual machine.
+      placeholder: Intel Iris Xe / NVIDIA RTX / RDP / VMware
+    validations:
+      required: false
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected window mode & view
+      multiple: true
+      options:
+        - Mini (320×450)
+        - Normal (480×560)
+        - History stream
+        - Favorites / Collection
+        - Preview drawer
+        - Settings window
+        - System tray / Global hotkey
+        - Light theme
+        - Dark theme
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Press Alt+X to open Qollect
+        2. ...
+        3. Observe the issue
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+      placeholder: |
+        Expected:
+        Actual:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots, logs, or extra context
+      description: Drag and drop screenshots or paste relevant error messages (please redact secrets or clipboard contents).
+    validations:
+      required: false

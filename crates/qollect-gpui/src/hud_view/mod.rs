@@ -1,5 +1,5 @@
 use std::{collections::HashSet, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
-use gpui_kit::base::{StyledExt as _, VirtualListScrollHandle, input::TextareaState, v_virtual_list};
+use gpui_kit::base::{StyledExt as _, VirtualListScrollHandle, input::{EditorState, TextareaState}, v_virtual_list};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::{Input, InputEvent, InputState}, v_flex};
 use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, Point, Role, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
 use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PreparedShareModal, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, WindowDensity, extract_trailing_tag_prefix_with_known_tags, hud_text};
@@ -9,7 +9,7 @@ use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudConfirmMergePa
 use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_ai_modal, render_email_modal, render_lightbox_modal, render_multi_select_bar, render_share_modal, render_tag_filter_panel, render_tag_picker_modal};
 use crate::preview::overlays::{quick_transforms_for_card, render_date_group_header, render_highlighted_text, render_rich_card_body, render_swatch_chip};
 use crate::settings::SettingsRuntimeHandles;
-use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY, MIN_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_CONTROL, lucide_icon, text_tooltip};
+use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY, MIN_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_CONTROL, TEXT_MICRO, lucide_icon, text_tooltip};
 
 mod actions;
 mod chrome;
@@ -62,9 +62,9 @@ pub struct QollectHudView {
     pub(super) _tag_filter_search_sub: Subscription,
     pub(super) _blur_subscription: Option<Subscription>,
     pub(super) last_shown_at: Instant,
-    pub(crate) preview_textarea: Entity<TextareaState>,
+    pub(crate) preview_textarea: Entity<EditorState>,
     pub(super) synced_preview_text: String,
-    pub(super) last_synced_preview_id: Option<String>,
+    pub(super) last_synced_preview_id: Option<String>, pub(super) last_synced_preview_lang: Option<String>,
     pub(super) preview_sync_seq: u64,
     pub(super) last_preview_source_text: String,
     pub(super) cached_item_sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
@@ -102,6 +102,7 @@ pub struct QollectHudView {
     pub(crate) more_actions_open: bool,
     pub(crate) shortcut_help_open: bool,
     pub(super) search_focused: bool,
+    pub(super) tag_filter_search_focused: bool,
     pub(super) scrolled_past_top: bool,
     pub(super) last_scroll_to_top_seq: u64,
     pub(crate) expanded_preview_id: Option<String>,
@@ -187,26 +188,20 @@ impl QollectHudView {
         );
 
         let tag_filter_search = cx.new(|cx| InputState::new(window, cx).placeholder(hud_text(initial_locale).ph_tag_filter_search));
-        let tag_filter_search_sub = cx.subscribe_in(
-            &tag_filter_search,
-            window,
-            |_, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    cx.notify();
-                }
-            },
-        );
+        let tag_filter_search_sub = cx.subscribe_in(&tag_filter_search, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => cx.notify(),
+            InputEvent::Focus => { this.tag_filter_search_focused = true; cx.notify(); }
+            InputEvent::Blur => { this.tag_filter_search_focused = false; cx.notify(); }
+            _ => {}
+        });
 
         let initial_preview_text = initial_snapshot
             .preview
             .as_ref()
             .map(|p| resolve_preview_display_text(p, initial_locale))
             .unwrap_or_default();
-        let preview_textarea = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .soft_wrap(true)
-                .default_value(initial_preview_text.clone())
-        });
+        let init_lang = initial_snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()); let last_synced_preview_lang = init_lang.map(str::to_ascii_lowercase);
+        let preview_textarea = crate::preview::highlighter::new_preview_editor_state(init_lang, initial_preview_text.clone(), window, cx);
 
         let preview_drawer_open = initial_snapshot.density == WindowDensity::Normal;
         let focus_handle = cx.focus_handle();
@@ -259,7 +254,7 @@ impl QollectHudView {
             last_shown_at: Instant::now(),
             preview_textarea,
             synced_preview_text: initial_preview_text.clone(),
-            last_synced_preview_id,
+            last_synced_preview_id, last_synced_preview_lang,
             preview_sync_seq: 0,
             last_preview_source_text: initial_preview_text,
             cached_item_sizes: Rc::new(Vec::new()),
@@ -297,6 +292,7 @@ impl QollectHudView {
             more_actions_open: false,
             shortcut_help_open: false,
             search_focused: false,
+            tag_filter_search_focused: false,
             scrolled_past_top: false,
             last_scroll_to_top_seq: 0,
             expanded_preview_id: None,
@@ -478,6 +474,7 @@ impl Render for QollectHudView {
                 } else if t.type_filter_open || t.tag_filter_open || t.more_actions_open {
                     t.type_filter_open = false;
                     t.tag_filter_open = false;
+                    t.tag_filter_search_focused = false;
                     t.more_actions_open = false;
                     t.focus_root(w, cx);
                     cx.notify();

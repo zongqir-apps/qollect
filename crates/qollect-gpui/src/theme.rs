@@ -22,7 +22,7 @@ pub const RADIUS_LG: f32 = 10.0;
 pub const RADIUS_XL: f32 = 12.0;
 pub const RADIUS_PILL: f32 = 99.0;
 
-pub const TEXT_MICRO: f32 = 10.5;
+pub const TEXT_MICRO: f32 = 11.0;
 pub const TEXT_META: f32 = 11.0;
 pub const TEXT_CONTROL: f32 = 12.0;
 pub const TEXT_BODY: f32 = 13.0;
@@ -148,7 +148,7 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
         }
         if theme.is_dark() {
             theme.colors.foreground = rgba_alpha(0xECECF0, 1.0);
-            theme.colors.muted_foreground = rgba_alpha(0x8A8A92, 1.0);
+            theme.colors.muted_foreground = rgba_alpha(0x92929D, 1.0);
             theme.colors.primary = rgba_alpha(0x0A84FF, 1.0);
             theme.colors.primary_hover = rgba_alpha(0x409CFF, 1.0);
             theme.colors.primary_active = rgba_alpha(0x0071E3, 1.0);
@@ -187,7 +187,7 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
             theme.colors.selection = rgba_alpha(0x0A84FF, 0.28);
         } else {
             theme.colors.foreground = rgba_alpha(0x36363C, 1.0);
-            theme.colors.muted_foreground = rgba_alpha(0x888890, 1.0);
+            theme.colors.muted_foreground = rgba_alpha(0x6B6B75, 1.0);
             theme.colors.primary = rgba_alpha(0x007AFF, 1.0);
             theme.colors.primary_hover = rgba_alpha(0x0066D6, 1.0);
             theme.colors.primary_active = rgba_alpha(0x0055B3, 1.0);
@@ -248,6 +248,7 @@ pub fn rect_action_btn(id: impl Into<ElementId>, label: impl Into<SharedString>,
         .bg(if enabled { palette.accent } else { palette.chip_bg })
         .flex().items_center().justify_center().text_size(px(TEXT_CONTROL)).font_medium()
         .text_color(if enabled { palette.text_on_accent } else { palette.text_tertiary })
+        .when(enabled, |el| el.hover(|s| s.opacity(0.88)))
         .cursor_pointer().child(label.into())
 }
 
@@ -341,19 +342,20 @@ impl MacHudPalette {
                 danger_hover_bg: rgba_alpha(0xFF453A, 0.16),
                 danger_fg: rgba_alpha(0xFF453A, 1.0),
                 text_primary: rgba_alpha(0xECECF0, 1.0),
-                text_secondary: rgba_alpha(0xA6A6AE, 1.0),
-                text_tertiary: rgba_alpha(0x85858F, 1.0),
+                text_secondary: rgba_alpha(0xAEAEB7, 1.0),
+                text_tertiary: rgba_alpha(0x92929D, 1.0),
                 text_on_accent: rgba_alpha(0xFFFFFF, 1.0),
                 drawer_shadow_main: rgba_alpha(0x000000, 0.52),
                 drawer_shadow_edge: rgba_alpha(0x000000, 0.30),
                 card_shadow: rgba_alpha(0x000000, 0.22),
             }
         } else {
+            let win_a = (0.76 + g * 0.24).clamp(0.85, 0.99);
             let drawer_a = (0.65 + g * 0.35).clamp(0.80, 1.0);
             let card_a = (0.45 + g * 0.53).clamp(0.68, 0.98);
             Self {
                 is_dark: false,
-                window_bg: rgba_alpha(0xF6F6F8, g * 0.98),
+                window_bg: rgba_alpha(0xF6F6F8, win_a),
                 window_border: rgba_alpha(0x000000, 0.11),
                 drawer_bg: rgba_alpha(0xFFFFFF, drawer_a),
                 input_bg: rgba_alpha(0xFFFFFF, (0.72 + g * 0.26).clamp(0.82, 0.98)),
@@ -377,8 +379,8 @@ impl MacHudPalette {
                 danger_hover_bg: rgba_alpha(0xFF3B30, 0.10),
                 danger_fg: rgba_alpha(0xDC2626, 1.0),
                 text_primary: rgba_alpha(0x36363C, 1.0),
-                text_secondary: rgba_alpha(0x6E6E77, 1.0),
-                text_tertiary: rgba_alpha(0x787882, 1.0),
+                text_secondary: rgba_alpha(0x575760, 1.0),
+                text_tertiary: rgba_alpha(0x6B6B75, 1.0),
                 text_on_accent: rgba_alpha(0xFFFFFF, 1.0),
                 drawer_shadow_main: rgba_alpha(0x000000, 0.10),
                 drawer_shadow_edge: rgba_alpha(0x000000, 0.05),
@@ -397,6 +399,11 @@ impl MacHudPalette {
     }
 
     pub fn transparent_bg(&self) -> Hsla { rgba_alpha(0x000000, 0.0) }
+    pub fn accent_soft_hover_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.25) } else { rgba_alpha(0x007AFF, 0.15) } }
+    pub fn search_well_bg(&self, active: bool) -> Hsla { if self.is_dark || active { self.input_bg } else { self.chip_bg } }
+    pub fn search_well_border(&self, active: bool) -> Hsla { if active { self.accent_focus_border() } else if self.is_dark { self.input_border } else { self.transparent_bg() } }
+    pub fn field_surface_bg(&self) -> Hsla { if self.is_dark { self.input_bg } else { rgba_alpha(0x000000, 0.024) } }
+    pub fn surface_inset_bg(&self) -> Hsla { if self.is_dark { self.input_bg } else { rgba_alpha(0x000000, 0.032) } }
     pub fn search_highlight_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.28) } else { rgba_alpha(0x007AFF, 0.16) } }
     pub fn date_divider_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x8E8E96, 0.85) } else { rgba_alpha(0x6E6E77, 0.82) } }
     pub fn modal_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.46 } else { 0.20 }) }

@@ -1,0 +1,34 @@
+name: Feature request
+description: Suggest a focused improvement that fits Qollect's lightweight native design.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Qollect prioritizes **instant hotkey -> millisecond search -> paste & go -> low-memory resident**.
+        Non-goals include floating desktop balls, multiple pinned sticky windows, and plugin/script runtimes.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow friction
+      description: What slows you down or feels awkward in daily clipboard usage?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the simplest change that solves the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: philosophy_fit
+    attributes:
+      label: Fit with Qollect's philosophy
+      description: Does this affect wakeup latency, resident memory, or UI clutter? Should it be opt-in and disabled by default?
+    validations:
+      required: false

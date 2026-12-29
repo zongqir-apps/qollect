@@ -83,30 +83,39 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 - `collector/`: 独立 Go 自托管采集与归档服务（`/healthz`、`/v1/clipboard-events`）。
 - `docs/plans/`: 现役待办与待裁决清单（唯一入口 [`docs/plans/active-todo.md`](docs/plans/active-todo.md)）。
 
-## 常用命令与本地门禁
+## 常用命令与本地门禁（T0–T3 分级策略）
+
+日常开发按 `git diff` 影响范围执行最小必要本地门禁，避免在低核 NAS 上与 `.github/workflows/ci.yml`（`mold` + `nextest` + `cargo-deny` + `clippy` + Windows check + Collector race）重复跑全仓重型检查：
+
+| 档位 | 适用改动范围 | 本地必跑（精准最小集） | 本地跳过（交给 CI） |
+| :--- | :--- | :--- | :--- |
+| **T0** | 纯文档（`*.md` / `docs/**`），或纯升版出包（仅改 `Cargo.toml` + `Cargo.lock` 且前一业务提交已过对应门禁） | **0 编译**；纯升版仅用 `cargo update --workspace --offline` 秒级同步 `Cargo.lock` | 全部 Rust / Windows / Clippy / Go 检查 |
+| **T1** | 单 Crate 定向改动（最常见：仅改 `qollect-gpui` / `qollect-core` / `qollect-presenter` 之一） | `cargo test -p <crate> --lib`；改动 `qollect-gpui` 必补 `cargo check -p qollect-gpui --bin qollect-gpui`（防 `test-support` 假绿，如 `0cedc8f`）；改了公开接口时加测直接上游 crate | 无关 crate 单测、doc-tests、Windows 交叉检查、Clippy、Collector Go |
+| **T2** | 跨层 / Windows 平台 / 依赖变更（改 `qollect-host`、`#[cfg(target_os = "windows")]`、`Cargo.toml` 依赖或跨多 crate 契约） | 串行跑受影响 crates 的 `cargo test -p ... --lib`；触及 `qollect-host` / Win32 `cfg` / 依赖变更时串行补跑 `RUSTFLAGS="-D warnings" cargo check -p qollect-host -p qollect-gpui --target x86_64-pc-windows-gnu`（或按需 `--workspace`） | 未改动的 Collector Go、`cargo-deny`、全仓 Clippy |
+| **T3** | 仅改 `collector/**`（Go 服务端） | `cd collector && go vet ./... && go test -race ./...` | 全部 Rust 与 Windows 检查 |
 
 ```bash
-# 极速语法检查与开发内循环定向单测（改后端/状态层 ~6s；改 UI ~5s，日常迭代优先使用）
-cargo check -p <crate>
+# T0：纯升版同步 Cargo.lock（0 编译）
+cargo update --workspace --offline
+
+# T1：单 Crate 定向单测 + UI 非测试 bin 校验
 cargo test -p <crate> --lib
-cargo test -p qollect-core -p qollect-presenter -p qollect-host --no-fail-fast
-cargo test -p qollect-gpui --no-fail-fast
+cargo check -p qollect-gpui --bin qollect-gpui
 
-# Workspace 全量单测（含架构防火墙与 GPUI 交互测试）
-cargo test --workspace --no-fail-fast
+# T2：Windows 交叉静态零告警检查（触及 qollect-host / Win32 cfg / 依赖时串行补跑）
+RUSTFLAGS="-D warnings" cargo check -p qollect-host -p qollect-gpui --target x86_64-pc-windows-gnu
 
-# Windows 交叉静态零告警检查
-RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-pc-windows-gnu --all-targets
-
-# Clippy 正确性检查（与 CI 一致）
-cargo clippy --workspace --lib -- -D clippy::correctness
-
-# Collector Go 检查与竞态单测
+# T3：Collector Go 检查与竞态单测（仅改 collector/** 时运行）
 cd collector && go vet ./... && go test -race ./...
+
+# 可选全仓参考命令（仅大重构或合主线前按需手动执行；日常已卸载至 ci.yml）
+cargo test --workspace --no-fail-fast
+RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-pc-windows-gnu --all-targets
+cargo clippy --workspace --lib -- -D clippy::correctness
 ```
 
 - **NAS 本机编译配置（`/home/zongqir/.cargo/config.toml`）**：已锁定 `[build] jobs = 3`，并为 `x86_64-unknown-linux-gnu` 配置 `-L native=/vol1/1000/.cache/link-shims`（`rustc 1.101.0` stable 下 `-C linker-features=+lld` 需 `-Z unstable-options`，故未启用）；`CARGO_TARGET_DIR` 统一指向 `/vol1/1000/.cache/qollector-target`，严禁落 `/tmp`。
-- **低核/NAS 环境串行校验与 CI 卸载**：不要并发执行 Linux `cargo test` 与 Windows `cargo check`（避免多核争抢与 Swap 抖动拖慢 10 倍以上），提交前按顺序串行执行全量验证。重型全仓门禁已卸载至 `.github/workflows/ci.yml`：Linux 并行跑 `cargo-deny` + `mold` + `nextest` + `clippy`，Windows 仅跑轻量 `cargo check --all-targets` 与 `qollect-host` Win32 FFI 单测。
+- **低核/NAS 环境串行校验与 CI 卸载**：不要并发执行 Linux `cargo test` 与 Windows `cargo check`（避免多核争抢与 Swap 抖动拖慢 10 倍以上），需要跨档串行执行时按顺序运行。重型全仓门禁已卸载至 `.github/workflows/ci.yml`：Linux 并行跑 `cargo-deny` + `mold` + `nextest` + `clippy`，Windows 仅跑轻量 `cargo check --all-targets` 与 `qollect-host` Win32 FFI 单测，Collector 独立跑 `go vet` + `go test -race`。
 
 ## 检索筛选与数据语义约束
 
@@ -135,7 +144,7 @@ cd collector && go vet ./... && go test -race ./...
 
 ## GPUI 桌面端发版流程
 
-1. **唯一触发方式**：合并/提交代码至主开发分支（当前 `dev-fav`），确认本地全量单测 + Windows 零告警交叉检查 + Collector 测试通过后，更新 `Cargo.toml` 中 `[workspace.package].version`，推送分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），由 [`.github/workflows/release-gpui.yml`](.github/workflows/release-gpui.yml) 自动注入版本号编译、生成 Inno Setup 安装包、上传 GitHub Release 与 R2。
+1. **唯一触发方式**：合并/提交代码至主开发分支（当前 `dev-fav`）且前置业务提交已按 **T1/T2** 通过对应本地门禁后，纯升版提交走 **T0 零重编**——更新 `Cargo.toml` 中 `[workspace.package].version` 并执行 `cargo update --workspace --offline` 秒级同步 `Cargo.lock`（无需重跑全仓单测、Windows 交叉检查或未改动的 Collector Go 测试），提交并推送分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），由 [`.github/workflows/release-gpui.yml`](.github/workflows/release-gpui.yml) 自动注入版本号编译、生成 Inno Setup 安装包、上传 GitHub Release 与 R2。
 2. **发布后必验收**：
    - `https://github.com/zongqir-apps/qollector/releases/tag/gpui-v<version>`
    - `https://dl.zongqir.com/releases/latest/gpui-latest.json`（版本号与 SHA-256 正确）
@@ -150,7 +159,7 @@ cd collector && go vet ./... && go test -race ./...
    - 默认仅执行本地 `git commit`，不自动 `git push`、打 Tag 或升级版本号（除非用户明确要求）。
    - 仅在验证失败、用户明确叫停提交、或存在未拍板的破坏性决策时暂缓提交。
 3. 提交前自检：
-   1. 串行跑通 `cargo test --workspace --no-fail-fast` 与 Windows 交叉检查（涉及 `collector/` 时补跑 Go 检查）。
+   1. 按改动范围执行对应 **T0–T3** 本地门禁（严禁并发执行 Linux 与 Windows 编译；大重构或合主线前按需手动补跑全仓 `cargo test --workspace`）。
    2. 检查新增文件是否超过 800/1,000 行（非测试代码）、存量超标文件是否净增。
    3. 检查是否补齐回归单测。
    4. UI 改动是否覆盖 Mini/Normal 双模式与四处视图。

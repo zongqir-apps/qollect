@@ -2,9 +2,15 @@
 //! Standalone intranet SMTP Email Relay modal (`发到邮箱` + SMTP config/test).
 //! Zero hardcoded CJK literals (uses `qollect_presenter::email_text`), zero `qollect_core::`, zero `unsafe`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use gpui_kit::component::{h_flex, input::InputState, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, MouseButton, TestSupportExt as _, Window, div, px};
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, App, Context, Entity, MouseButton,
+    TestSupportExt as _, Window, div, ease_out_quint, px,
+};
 use qollect_presenter::{
     EmailRelayConfig, Locale, PresenterAction, build_merged_email_relay_config,
     cycle_smtp_encryption, email_text, split_email_recipients,
@@ -12,9 +18,12 @@ use qollect_presenter::{
 
 use crate::keymap::{HudSaveQuickNote, HudSmartEscape};
 use crate::modals::{field_input_box, modal_backdrop, modal_card, modal_close_btn, modal_header};
-use crate::theme::{MacHudPalette, RADIUS_MD, TEXT_META, rect_action_btn};
+use crate::theme::{ANIM_FAST_MS, MacHudPalette, RADIUS_MD, TEXT_META, rect_action_btn};
+
+static EMAIL_MODAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct EmailModalState {
+    pub seq: u64,
     pub item_id: String,
     pub item_summary: String,
     pub config_mode: bool,
@@ -53,6 +62,7 @@ impl EmailModalState {
         let config_mode = !cfg.enabled || cfg.smtp_host.trim().is_empty();
         if config_mode { smtp_host.update(cx, |i, cx| i.focus(window, cx)); } else { recipients.update(cx, |i, cx| i.focus(window, cx)); }
         Self {
+            seq: EMAIL_MODAL_SEQ.fetch_add(1, Ordering::Relaxed),
             item_id, item_summary, config_mode, is_sending: false, send_error: None,
             enabled: cfg.enabled || config_mode, allow_insecure_certs: cfg.allow_insecure_certs,
             encryption: if cfg.encryption.is_empty() { "tls".to_string() } else { cfg.encryption.clone() },
@@ -134,9 +144,11 @@ fn non_empty(raw: &str) -> Option<String> {
 
 fn chip_btn<V: 'static, F>(id: &'static str, label: &'static str, active: bool, p: &MacHudPalette, cx: &mut Context<V>, ev: EmailModalEvent, on_ev: F) -> impl IntoElement
 where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + 'static {
+    let hover_bg = if active { p.accent_soft_bg } else { p.hover_pill_bg };
     div().id(id).test_support().h(px(26.)).px(px(10.)).rounded(px(RADIUS_MD))
         .bg(if active { p.accent_soft_bg } else { p.chip_bg }).text_size(px(TEXT_META)).text_color(if active { p.accent } else { p.text_secondary })
         .flex().items_center().justify_center().cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_ev(v, ev, w, cx); })).child(label)
 }
 
@@ -183,7 +195,12 @@ where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
                             if modal.config_mode { "btn-email-save-cfg" } else { "btn-email-send" },
                             if modal.config_mode { t.btn_save_cfg } else if modal.is_sending { t.btn_sending } else { t.btn_send },
                             !modal.is_sending, p,
-                        ).h(px(26.)).px(px(12.)).on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_pri(v, primary_ev, w, cx); }))))),
+                        ).h(px(26.)).px(px(12.)).on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_pri(v, primary_ev, w, cx); })))))
+                .with_animation(
+                    ("hud-email-card-anim", modal.seq),
+                    Animation::new(Duration::from_millis(ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
+                ),
         )
         .into_any_element()
 }

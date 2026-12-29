@@ -1,55 +1,109 @@
+English | [简体中文](README.zh-CN.md)
+
 # Qollect
 
-基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）的现代桌面剪贴板管理器，配套独立 Go 服务端 `collector/`。
+A fast, native **Windows 10/11** clipboard manager built with **Rust + GPUI** (zero WebView2 / Electron), paired with an optional self-hosted Go archive service (`collector/`).
 
-> 核心心智：**热键瞬开 → 毫秒检索 → 粘贴即走 → 零打扰低占用**。
+> **Instant hotkey -> millisecond search -> paste & go -> low-memory resident.**
 
-版本号以根目录 `Cargo.toml` 的 `[workspace.package].version` 为单一真源。
+## Screenshots
 
-## 架构概览
+| Light · Normal (`480×560`) | Dark · Normal (`480×560`) | Light · Mini (`320×450`) |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/hud-light-normal.png" alt="Qollect Light Normal with JSON syntax highlighting" width="270" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect Dark Normal with JSON syntax highlighting" width="270" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect Light Mini compact stream" width="180" /> |
 
-| 模块 | 职责与边界 |
-| :--- | :--- |
-| `crates/qollect-core` | 核心领域模型、SQLite/FTS5 仓储、剪贴板监听、AI/OCR/翻译守卫、内网 SMTP 邮件中继、离线二维码与 Collector 上报（零 GUI 依赖） |
-| `crates/qollect-presenter` | 纯状态机、`AppRuntime`、同步门面、`SettingsPresenter` 与视图投影（零 GUI 依赖，禁止直连 `sqlx` / `reqwest`） |
-| `crates/qollect-host` | 唯一 OS / Win32 隔离层（热键、托盘、单实例、窗口定位/圆角/DWM、自启、更新拉起、WorkingSet 回收） |
-| `crates/qollect-gpui` | 原生 GPU 薄 UI 壳（`#![forbid(unsafe_code)]`，禁止直连 `qollect-core` / `tokio` / `windows` FFI） |
-| `collector/` | 独立 Go 自托管采集与归档服务（详见 [`collector/README.md`](./collector/README.md)） |
+## Platform Focus
 
-## 本地构建与门禁命令
+Qollect deliberately focuses on **Windows 10/11 as its sole first-class desktop delivery target**:
 
-在低核/NAS 开发机上建议将 `CARGO_TARGET_DIR` 指向 `/vol1/1000/.cache/qollector-target`（避免占用 `/tmp`），并**串行**执行以下门禁；全仓 Linux 与 Windows 交叉验证亦可由 `.github/workflows/ci.yml` 远端卸载执行。Linux 仅用于研发与 CI 门禁，暂不覆盖 Wayland 原生桌面特性。
+- **Windows 10/11**: Native GPU rendering, global hotkey, system tray, DPI-aware window clamping, OS font mapping, and Win10 fallbacks for Windows 11 DWM features.
+- **Linux**: Supported for local development and CI verification only (no native Wayland desktop claim).
+- **macOS**: Not an active desktop target.
 
-```bash
-# 定向单测（开发内循环）
-cargo test -p qollect-core -p qollect-presenter -p qollect-host --no-fail-fast
-cargo test -p qollect-gpui --no-fail-fast
+## How Qollect Compares
 
-# 全仓单测（含架构防火墙与 GPUI 交互测试）
-cargo test --workspace --no-fail-fast
+Rather than competing on cross-platform checkboxes or plugin ecosystems, Qollect targets the gap between ultra-light legacy Win32 tools and heavy WebView/Electron apps:
 
-# Windows 交叉静态零告警检查
-RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-pc-windows-gnu --all-targets
+| Tool | Runtime / Memory Approach | UI & Themes | Search & Smart Actions | Platform Focus | Trade-offs |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Qollect** | Native Rust + GPUI (zero WebView2 / Electron), bounded caches, WorkingSet trim | Modern Light & Dark mineral themes, `Mini` & `Normal` densities | SQLite FTS5, `#tag`, paste queues, transforms, quick entities, offline QR, opt-in OCR/AI/SMTP | Windows 10/11 only | Newer GPUI renderer; unsigned indie installers |
+| **Windows `Win+V`** | Built into OS | Minimal system flyout | Basic text/image/pin history | Windows 10/11 | Zero install, but no search, tags, or transforms |
+| **Ditto** | Native Win32 C++ | Classic utility UI | Mature search, network sync, scripting | Windows | Battle-tested stability; dated visual ergonomics |
+| **EcoPaste** | Tauri (WebView2 on Windows) | Modern cross-platform UI | History, favorites, OCR, grouping | Windows / macOS / Linux | Broad platform reach; WebView2 runtime overhead |
+| **CopyQ** | Qt C++ | Functional desktop UI | Powerful scripting, tabs, custom commands | Windows / macOS / Linux | Extremely extensible; heavier UX and steeper setup |
 
-# Clippy 正确性检查
-cargo clippy --workspace --lib -- -D clippy::correctness
+## Key Features
 
-# Collector Go 检查与竞态单测
-cd collector && go vet ./... && go test -race ./...
+- **Zero-config core workflow**: Press `Alt+X`, type immediately to filter via SQLite FTS5, hit `Enter` to paste and hide back to the tray.
+- **Dual density modes & dual themes**: Switch between compact `Mini (320×450)` and `Normal (480×560)` layouts across History and Favorites views, with calibrated Light and Dark mineral palettes.
+- **Fast retrieval & organization**: Inline `#tag` autocomplete, type filters, `AND/OR` tag facets, date buckets (`Alt+1..4`), quick inline notes (`F2`), multi-select, and FIFO/LIFO paste queues (`Alt+Q`).
+- **Smart preview & local transforms**: Syntax-aware previews, color swatches, URL decode, Base64 decode, JSON pretty/compact, timestamp conversion, mixed-text/OCR quick-entity pills (OTP codes, emails, meeting IDs, embedded links), and offline QR sharing.
+- **Strict cache discipline**: Thumbnails are capped at `640px`, full-resolution images decode only inside the Lightbox, and hiding the HUD clears image caches and trims the working set.
+- **Opt-in integrations (disabled by default, zero idle overhead)**:
+  - **Local / AI OCR**: Extract text from copied screenshots on demand or automatically.
+  - **AI assistant & auto-tagging**: Bring your own API credentials; sensitive patterns are guarded locally.
+  - **Intranet SMTP email relay**: Send clipboard items directly through a corporate/internal SMTP server (built-in core workflow, zero cloud dependency).
+  - **Self-hosted Collector**: Optional Go archive service under [`collector/`](collector/README.md) with HTTPS enforcement and token auth.
+
+## Download & Installation
+
+Download the latest Windows x64 installer (`Qollect-Setup-<version>-x64.exe`) from:
+
+- **Primary (GitHub Releases)**: <https://github.com/zongqir-apps/qollector/releases>
+- **Mirror manifest**: <https://dl.zongqir.com/releases/latest/gpui-latest.json>
+
+### Built-in Updater Integrity
+
+Qollect checks `dl.zongqir.com` first and **automatically falls back to GitHub Releases** (`/releases/latest` redirect + `SHA256SUMS.txt`, avoiding GitHub REST API rate limits) when the mirror is unreachable. Every update enforces HTTPS, a strict host allowlist across redirects, and mandatory streaming SHA-256 verification before launch.
+
+### Windows SmartScreen & Checksum Verification
+
+Because Qollect is an independent open-source project without a commercial code-signing certificate, Windows SmartScreen may show an "Unknown publisher" warning on first run. Verify the installer against `SHA256SUMS.txt` from the matching GitHub Release before running it:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\Qollect-Setup-<version>-x64.exe
 ```
 
-## Windows 实机性能基线（待实测填入）
+See [SECURITY.md](SECURITY.md) for privacy details and private vulnerability reporting.
 
-| 指标 | 当前实测值 | 硬件 / 系统 | 采样日期 | 备注 |
-| :--- | :--- | :--- | :--- | :--- |
-| 冷启动耗时 | 待实测填入 | 待填写 | 待填写 | 从进程启动到首帧可交互 |
-| 热键唤出首帧 | 待实测填入 | 待填写 | 待填写 | 后台托盘休眠态按下全局热键到画面可见 |
-| 空闲 1h WorkingSet | 待实测填入 | 待填写 | 待填写 | 隐藏托盘驻留 1 小时后私有内存/工作集 |
+## Keyboard Shortcuts
 
-## 文档索引
+All shortcuts work out of the box; press `?` or `F1` inside the HUD anytime to open the cheatsheet.
 
-- 工程纪律与协作规范：[`AGENTS.md`](./AGENTS.md)
-- 现役待办与待裁决：[`docs/plans/active-todo.md`](./docs/plans/active-todo.md)
-- 日常微瑕积压清单：[`docs/polish-backlog.md`](./docs/polish-backlog.md)
-- 历史设计归档（非现役权威）：[`docs/archive/README.md`](./docs/archive/README.md)
-- Collector 部署指南：[`collector/README.md`](./collector/README.md)
+| Shortcut | Action |
+| :--- | :--- |
+| `Alt+X` | Global toggle HUD (configurable in Settings) |
+| `ArrowUp` / `ArrowDown` (`Ctrl+P` / `Ctrl+N` / `Ctrl+K` / `Ctrl+J`) | Move selection |
+| `Enter` / `Shift+Enter` | Paste selected item (or plain text) and hide |
+| `Ctrl+1..9` | Quick paste visible item 1–9 |
+| `Ctrl+C` | Copy selected item without hiding |
+| `/` or `Ctrl+F` | Focus search input (or start typing directly) |
+| `Tab` | Switch between History and Favorites |
+| `Alt+1..4` | Jump to Today / Yesterday / Last 7 Days / Older |
+| `F2` | Quick inline note |
+| `Alt+F` | Toggle favorite |
+| `Alt+T` / `Ctrl+T` | Quick tag editor |
+| `Alt+Q` | Cycle paste queue mode (`Off` / `FIFO` / `LIFO`) |
+| `Ctrl+Shift+M` | Merge-paste selected items |
+| `Ctrl+M` / `Alt+D` | Toggle `Mini` / `Normal` window density |
+| `Ctrl+,` | Open Settings |
+| `?` / `F1` | Toggle shortcut cheatsheet |
+| `Esc` | Layered dismiss (modal -> filter/drawer -> selection -> hide) |
+
+## Architecture & Development
+
+Qollect is organized as a unidirectional 4-crate Rust workspace plus an independent Go collector:
+
+| Module | Role |
+| :--- | :--- |
+| `crates/qollect-core` | Domain models, SQLite/FTS5 storage, clipboard watcher, OCR/AI/translation guards, intranet SMTP email relay, offline QR, updater |
+| `crates/qollect-presenter` | State machine, `AppRuntime`, sync/async facades, `SettingsPresenter`, view-model projections (zero GUI deps) |
+| `crates/qollect-host` | OS / Win32 isolation (hotkey, tray, single instance, window placement/DWM, autostart, WorkingSet trim) |
+| `crates/qollect-gpui` | Thin native GPU UI shell (`#![forbid(unsafe_code)]`, zero direct `core`/`tokio`/`windows` deps) |
+| `collector/` | Standalone Go self-hosted archive service ([`collector/README.md`](collector/README.md)) |
+
+Interested in building from source or submitting a PR? Read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+Released under the [ISC License](LICENSE).

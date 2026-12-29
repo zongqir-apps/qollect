@@ -2,15 +2,24 @@
 //! 3-group context menu (`Copy/Multi/QuickPaste`, `Tag/Note/Edit/QR Share/Reveal`, `Delete`)
 //! with `.occlude()` backdrop isolation.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, MouseButton, MouseDownEvent, Pixels, Point, Window, div, px};
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, Context, MouseButton, MouseDownEvent, Pixels, Point,
+    Window, div, ease_out_quint, px,
+};
 use qollect_presenter::{CardViewModel, Locale, TransformRuleId, email_text, hud_text};
 
-use crate::theme::{MacHudPalette, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_LG, RADIUS_SM, TEXT_MICRO, lucide_icon};
+
+static CONTEXT_MENU_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct CardContextMenuState {
+    pub seq: u64,
     pub card_index: usize,
     pub item_id: String,
     pub item_type: String,
@@ -29,6 +38,7 @@ impl CardContextMenuState {
         position: Point<Pixels>,
     ) -> Self {
         Self {
+            seq: CONTEXT_MENU_SEQ.fetch_add(1, Ordering::Relaxed),
             card_index,
             item_id: card.id.to_string(),
             item_type: card.item_type.clone(),
@@ -112,7 +122,7 @@ where
             .w_full()
             .h(px(30.))
             .px(px(10.))
-            .rounded(px(6.))
+            .rounded(px(RADIUS_SM))
             .items_center()
             .justify_between()
             .cursor_pointer()
@@ -135,7 +145,7 @@ where
                 row.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.5))
+                        .text_size(px(TEXT_MICRO))
                         .text_color(if danger { palette.danger_fg } else { palette.text_tertiary })
                         .child(sc),
                 )
@@ -188,9 +198,9 @@ where
         }
         rows.push(divider());
         rows.push(make_row("ctx-tags".into(), "tag", h.ctx_tags.into(), Some("T"), false, ContextMenuCommand::EditTags, menu.clone(), &on_command, cx));
-        rows.push(make_row("ctx-note".into(), "pencil", h.ctx_edit_note.into(), Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
+        rows.push(make_row("ctx-note".into(), "sticky-note", h.ctx_edit_note.into(), Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
         if is_text_like {
-            rows.push(make_row("ctx-edit".into(), "file-pen-line", h.ctx_edit_raw.into(), None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
+            rows.push(make_row("ctx-edit".into(), "pencil", h.ctx_edit_raw.into(), None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
             rows.push(make_row("ctx-share".into(), "qr-code", h.ctx_share_qr.into(), None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
         }
         rows.push(make_row("ctx-email".into(), "mail", em.modal_title_send.into(), None, false, ContextMenuCommand::SendEmail, menu.clone(), &on_command, cx));
@@ -244,13 +254,18 @@ where
                 .max_h(px((f32::from(vp.height) - 16.0).max(160.0)))
                 .overflow_y_scroll()
                 .p(px(5.))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_LG))
                 .bg(palette.drawer_bg)
                 .border_1()
                 .border_color(palette.input_border)
                 .shadow(palette.drawer_shadows())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(rows),
+                .children(rows)
+                .with_animation(
+                    ("hud-context-menu-anim", menu.seq),
+                    Animation::new(Duration::from_millis(90)).with_easing(ease_out_quint()),
+                    |el, d| el.opacity(0.25 + 0.75 * d).mt(px((1.0 - d) * 4.0)),
+                ),
         )
         .into_any_element()
 }

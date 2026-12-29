@@ -2,7 +2,10 @@
 all-features = false
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "sqlx-sqlite 0.8.6 pins libsqlite3-sys ^0.30.1; Qollect only opens its own local private DB" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (non-security); tracked for future migration to jiff/time" },
+]
 
 [licenses]
 allow = [
@@ -21,6 +24,7 @@ allow = [
     "BSL-1.0",
     "OpenSSL",
     "bzip2-1.0.6",
+    "0BSD",
 ]
 
 [bans]
