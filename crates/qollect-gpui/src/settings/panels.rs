@@ -12,7 +12,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, TestSupportExt as _, Window, div, px};
+use gpui_kit::{AnyElement, Context, Entity, ObjectFit, SharedString, TestSupportExt as _, Window, div, img, px};
 use qollect_presenter::{i18n::settings as st_i18n, i18n_patterns, settings_text};
 
 use super::SettingsWindowView;
@@ -385,10 +385,13 @@ impl SettingsWindowView {
             .child(card_shell(
                 p,
                 v_flex().w_full().min_w_0().gap(px(10.))
-                    .child(h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
-                        .child(v_flex().flex_1().min_w_0().gap(px(2.))
-                            .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect v{cur}")))
-                            .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.about_tagline)))
+                    .child(h_flex().w_full().min_w_0().justify_between().items_center().gap(px(10.))
+                        .child(h_flex().flex_1().min_w_0().items_center().gap(px(10.))
+                            .child(div().id("st-about-brand-icon").test_support().flex_shrink_0().w(px(40.)).h(px(40.)).rounded(px(RADIUS_LG)).overflow_hidden()
+                                .child(img(crate::assets::brand_icon_image()).size_full().object_fit(ObjectFit::Contain)))
+                            .child(v_flex().flex_1().min_w_0().gap(px(2.))
+                                .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect v{cur}")))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.about_tagline))))
                         .child(
                             action_button("st-upd-check", if self.update_checking { s.btn_checking_update } else { s.btn_check_update }, avail.is_none())
                                 .loading(self.update_checking)

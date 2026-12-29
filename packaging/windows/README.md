@@ -6,7 +6,7 @@ Qollect publishes two Windows x64 distribution artifacts from `.github/workflows
 - **Portable ZIP**: `Qollect-Portable-<version>-x64.zip` (`qollect-gpui.exe`, bundled `fonts/*.ttf`, and `README-PORTABLE.txt`).
 - **Checksums**: `SHA256SUMS.txt` containing SHA-256 digests for both the installer and the portable ZIP.
 
-> Note: Portable ZIP packaging is added in the release workflow after `gpui-v1.4.7`. The first release carrying `Qollect-Portable-<version>-x64.zip` will be the next `gpui-v*` tag.
+> Note: Portable ZIP packaging (`Qollect-Portable-<version>-x64.zip`) is included in every release starting from `gpui-v1.4.8`.
 
 ## Local Installer Build (Inno Setup 6)
 

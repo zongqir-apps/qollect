@@ -1,5 +1,13 @@
 use std::borrow::Cow;
-use gpui_kit::{AssetSource, Result, SharedString, assets::{Assets, icon_assets}};
+use std::sync::{Arc, OnceLock};
+use gpui_kit::{AssetSource, Image, ImageFormat, Result, SharedString, assets::{Assets, icon_assets}};
+/// Lazy HiDPI brand icon decoded on demand when Settings -> About is opened.
+pub fn brand_icon_image() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/brand-icon-128.png").to_vec()))
+    }))
+}
 icon_assets!(QollectCustomIcons, [
     Binary, Braces, ChevronsDown, CircleAlert, ClipboardPaste, Clock, Code, Database, Download,
     Expand, FileArchive, FileCode, FilePenLine, FileSpreadsheet, Image, KeyRound, Keyboard, Layers,

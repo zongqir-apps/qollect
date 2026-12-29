@@ -126,6 +126,19 @@ async fn calibrates_theme_tokens_and_renders_migrated_settings_controls_in_light
             })
             .unwrap();
         }
+        if tab == SettingsTab::About {
+            cx.update_window(window.into(), |_, window, _| {
+                assert!(
+                    window.try_find("st-about-brand-icon").is_some(),
+                    "expected obsidian brand icon inside Settings -> About card"
+                );
+                assert!(
+                    crate::assets::brand_icon_image().bytes().starts_with(b"\x89PNG"),
+                    "brand_icon_image must embed valid PNG bytes"
+                );
+            })
+            .unwrap();
+        }
     }
 }
 
