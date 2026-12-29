@@ -1,3 +1,10 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudWindowCommand {
+    TrayToggle = 1,
+    Show = 2,
+    Hide = 3,
+}
+
 #[cfg(not(target_os = "windows"))]
 use super::REGISTERED_HUD_HWND;
 
@@ -16,27 +23,50 @@ mod hud_wndproc_guard {
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn,
     };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::Ime::{
         ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, NI_COMPOSITIONSTR,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GetClientRect, GetWindowRect, IsZoomed, PeekMessageW,
-        SetWindowLongPtrW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
-        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MSG, PM_REMOVE, SIZE_MAXIMIZED, WM_CHAR,
-        WM_DEADCHAR, WM_DPICHANGED, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
-        WM_KEYUP, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYUP,
+        PostMessageW, SendMessageW, SetWindowLongPtrW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MSG, PM_REMOVE,
+        SC_KEYMENU, SIZE_MAXIMIZED, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DEADCHAR, WM_DPICHANGED,
+        WM_HOTKEY, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYUP,
+        WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
+        WM_SYSKEYUP,
     };
 
     use super::super::{
-        is_win32_vk_pressed, monotonic_now_ms, HOTKEY_SUPPRESSION, REGISTERED_HUD_HWND,
+        arm_hotkey_suppression, emit_hud_event, hide_win32_hwnd, is_win32_hwnd_foreground,
+        is_win32_hwnd_occluded_by_foreground, is_win32_hwnd_visible_not_iconic,
+        is_win32_vk_pressed, monotonic_now_ms, show_win32_hwnd_near_cursor_with_topmost,
+        HOTKEY_SUPPRESSION, HUD_ACTIVE_HOTKEY, HUD_LIFECYCLE, HUD_UI_THREAD_ID,
+        REGISTERED_HUD_HWND,
     };
+    use super::HudWindowCommand;
+    use crate::hotkey::ParsedGlobalHotkey;
+    use crate::hud_lifecycle::HudTransition;
+    use crate::tray_daemon::TrayDaemonEvent;
+
+    type PendingRebindSlot = (Option<ParsedGlobalHotkey>, bool, Option<Result<(), String>>);
 
     static PREV_HUD_WNDPROC: AtomicUsize = AtomicUsize::new(0);
     static PREV_AUX_WNDPROCS: LazyLock<Mutex<HashMap<usize, usize>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static USES_WIN10_RGN_ROUNDING: AtomicBool = AtomicBool::new(false);
+    static HOTKEY_REGISTERED_ON_HUD: AtomicBool = AtomicBool::new(false);
+    static PENDING_REBIND: LazyLock<Mutex<Option<PendingRebindSlot>>> =
+        LazyLock::new(|| Mutex::new(None));
+    static REBIND_SERIALIZE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    const HOTKEY_ID_TOGGLE_HUD: i32 = 0x514C_0001;
+    const WM_APP_HUD_COMMAND: u32 = WM_APP + 41;
+    const WM_APP_REBIND_HUD_HOTKEY: u32 = WM_APP + 42;
 
     pub(super) const WIN10_CORNER_RADIUS_DIP: f32 = 12.0;
     pub(super) const WIN10_MINI_CORNER_RADIUS_DIP: f32 = 10.0;
@@ -274,6 +304,133 @@ mod hud_wndproc_guard {
         state.should_suppress(now, pressed)
     }
 
+    fn execute_hud_transition_on_ui_thread(
+        raw_hwnd: usize,
+        transition: HudTransition,
+        target_w: i32,
+        target_h: i32,
+        always_on_top: bool,
+        hotkey_vk: Option<u32>,
+    ) {
+        match transition {
+            HudTransition::Noop => {}
+            HudTransition::Show { epoch } => {
+                if let Some(vk) = hotkey_vk {
+                    crate::win32_paste::record_external_active_window();
+                    arm_hotkey_suppression(vk);
+                }
+                show_win32_hwnd_near_cursor_with_topmost(
+                    raw_hwnd,
+                    target_w,
+                    target_h,
+                    always_on_top,
+                );
+                emit_hud_event(TrayDaemonEvent::HudShownSync { epoch });
+            }
+            HudTransition::Hide { epoch } => {
+                if let Some(vk) = hotkey_vk {
+                    arm_hotkey_suppression(vk);
+                }
+                hide_win32_hwnd(raw_hwnd, true);
+                emit_hud_event(TrayDaemonEvent::HudHiddenSync { epoch });
+            }
+        }
+    }
+
+    pub(super) unsafe fn apply_hud_hotkey_on_ui_thread(
+        hwnd: HWND,
+        next: Option<ParsedGlobalHotkey>,
+        is_zh: bool,
+    ) -> Result<(), String> {
+        let prev = if HOTKEY_REGISTERED_ON_HUD.load(Ordering::SeqCst) {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE_HUD);
+            HOTKEY_REGISTERED_ON_HUD.store(false, Ordering::SeqCst);
+            HUD_ACTIVE_HOTKEY.lock().take()
+        } else {
+            HUD_ACTIVE_HOTKEY.lock().take()
+        };
+        if let Some(hk) = next {
+            match RegisterHotKey(
+                Some(hwnd),
+                HOTKEY_ID_TOGGLE_HUD,
+                HOT_KEY_MODIFIERS(hk.win32_modifiers),
+                hk.win32_vk,
+            ) {
+                Ok(()) => {
+                    HOTKEY_REGISTERED_ON_HUD.store(true, Ordering::SeqCst);
+                    *HUD_ACTIVE_HOTKEY.lock() = Some(hk);
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[qollect-gpui] Failed to register HUD global hotkey '{}': {err}",
+                        hk.display_label
+                    );
+                    if let Some(old) = prev {
+                        if RegisterHotKey(
+                            Some(hwnd),
+                            HOTKEY_ID_TOGGLE_HUD,
+                            HOT_KEY_MODIFIERS(old.win32_modifiers),
+                            old.win32_vk,
+                        )
+                        .is_ok()
+                        {
+                            HOTKEY_REGISTERED_ON_HUD.store(true, Ordering::SeqCst);
+                            *HUD_ACTIVE_HOTKEY.lock() = Some(old);
+                        }
+                    }
+                    Err(if is_zh {
+                        format!(
+                            "快捷键 {} 已被其他程序占用，已保留原设置",
+                            hk.display_label
+                        )
+                    } else {
+                        format!(
+                            "Shortcut {} is already in use by another app; kept previous setting",
+                            hk.display_label
+                        )
+                    })
+                }
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn post_hud_command(raw_hwnd: usize, cmd: HudWindowCommand) {
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_HUD_COMMAND, WPARAM(cmd as usize), LPARAM(0));
+            }
+        }
+    }
+
+    pub(crate) fn rebind_hud_hotkey(
+        next: Option<ParsedGlobalHotkey>,
+        is_zh: bool,
+    ) -> Result<(), String> {
+        let raw_hwnd = REGISTERED_HUD_HWND.load(Ordering::SeqCst);
+        if raw_hwnd == 0 {
+            return Ok(());
+        }
+        let ui_tid = HUD_UI_THREAD_ID.load(Ordering::SeqCst);
+        let hwnd = HWND(raw_hwnd as *mut _);
+        if ui_tid != 0 && unsafe { GetCurrentThreadId() } == ui_tid {
+            return unsafe { apply_hud_hotkey_on_ui_thread(hwnd, next, is_zh) };
+        }
+        let _guard = REBIND_SERIALIZE.lock();
+        *PENDING_REBIND.lock() = Some((next, is_zh, None));
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_APP_REBIND_HUD_HOTKEY, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        PENDING_REBIND
+            .lock()
+            .take()
+            .and_then(|(_, _, res)| res)
+            .unwrap_or(Ok(()))
+    }
+
     unsafe extern "system" fn hud_input_guard_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -281,8 +438,75 @@ mod hud_wndproc_guard {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            // Suppress Alt-released invisible system-menu modal loop on frameless HUD windows.
+            WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize => return LRESULT(0),
             // Never allow Alt+<key> system characters or system-menu beeps into the HUD.
             WM_SYSCHAR | WM_SYSDEADCHAR => return LRESULT(0),
+            WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
+                HUD_LIFECYCLE.lock().record_os_inactive();
+            }
+            WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_TOGGLE_HUD => {
+                let raw_hwnd = hwnd.0 as usize;
+                let vk = HUD_ACTIVE_HOTKEY
+                    .lock()
+                    .as_ref()
+                    .map(|hk| hk.win32_vk)
+                    .unwrap_or(0);
+                let now_ms = monotonic_now_ms();
+                let os_vis = is_win32_hwnd_visible_not_iconic(raw_hwnd);
+                let os_fg = is_win32_hwnd_foreground(raw_hwnd);
+                let os_occ = os_vis && !os_fg && is_win32_hwnd_occluded_by_foreground(raw_hwnd);
+                let (transition, target_w, target_h, always_on_top) = {
+                    let mut st = HUD_LIFECYCLE.lock();
+                    let tr = st.on_hotkey_press(now_ms, os_vis, os_fg, os_occ);
+                    let (w, h) = st.target_logical_size;
+                    (tr, w, h, st.always_on_top)
+                };
+                execute_hud_transition_on_ui_thread(
+                    raw_hwnd,
+                    transition,
+                    target_w,
+                    target_h,
+                    always_on_top,
+                    Some(vk),
+                );
+                return LRESULT(0);
+            }
+            WM_APP_HUD_COMMAND => {
+                let raw_hwnd = hwnd.0 as usize;
+                let now_ms = monotonic_now_ms();
+                let os_vis = is_win32_hwnd_visible_not_iconic(raw_hwnd);
+                let (transition, target_w, target_h, always_on_top) = {
+                    let mut st = HUD_LIFECYCLE.lock();
+                    let tr = match wparam.0 {
+                        x if x == HudWindowCommand::TrayToggle as usize => {
+                            st.on_tray_toggle(now_ms, os_vis)
+                        }
+                        x if x == HudWindowCommand::Show as usize => st.on_explicit_show(now_ms),
+                        x if x == HudWindowCommand::Hide as usize => st.on_explicit_hide(),
+                        _ => HudTransition::Noop,
+                    };
+                    let (w, h) = st.target_logical_size;
+                    (tr, w, h, st.always_on_top)
+                };
+                execute_hud_transition_on_ui_thread(
+                    raw_hwnd,
+                    transition,
+                    target_w,
+                    target_h,
+                    always_on_top,
+                    None,
+                );
+                return LRESULT(0);
+            }
+            WM_APP_REBIND_HUD_HOTKEY => {
+                let req = PENDING_REBIND.lock().take();
+                if let Some((next, is_zh, _)) = req {
+                    let res = apply_hud_hotkey_on_ui_thread(hwnd, next.clone(), is_zh);
+                    *PENDING_REBIND.lock() = Some((next, is_zh, Some(res)));
+                }
+                return LRESULT(0);
+            }
             WM_KEYUP | WM_SYSKEYUP => {
                 let vk = (wparam.0 & 0xFFFF) as u32;
                 let now = monotonic_now_ms();
@@ -304,6 +528,11 @@ mod hud_wndproc_guard {
                 }
             }
             WM_NCDESTROY => {
+                if HOTKEY_REGISTERED_ON_HUD.swap(false, Ordering::SeqCst) {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE_HUD);
+                }
+                *HUD_ACTIVE_HOTKEY.lock() = None;
+                HUD_UI_THREAD_ID.store(0, Ordering::SeqCst);
                 REGISTERED_HUD_HWND.store(0, Ordering::SeqCst);
             }
             _ => {}
@@ -347,6 +576,7 @@ mod hud_wndproc_guard {
             return;
         }
         let prev_registered = REGISTERED_HUD_HWND.swap(raw_hwnd, Ordering::SeqCst);
+        unsafe { HUD_UI_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst) };
         let hwnd = HWND(raw_hwnd as *mut _);
         if prev_registered == raw_hwnd && PREV_HUD_WNDPROC.load(Ordering::SeqCst) != 0 {
             unsafe { apply_rounded_corners(hwnd, false, true) };
@@ -364,9 +594,24 @@ mod hud_wndproc_guard {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) use hud_wndproc_guard::post_hud_command;
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub(crate) fn post_hud_command(_raw_hwnd: usize, _cmd: HudWindowCommand) {}
+
+#[cfg(target_os = "windows")]
 pub(super) use hud_wndproc_guard::{
     cancel_and_detach_win32_ime, drain_pending_char_and_ime_messages,
 };
+#[cfg(target_os = "windows")]
+pub(super) use hud_wndproc_guard::rebind_hud_hotkey;
+#[cfg(not(target_os = "windows"))]
+pub(super) fn rebind_hud_hotkey(
+    _next: Option<crate::hotkey::ParsedGlobalHotkey>,
+    _is_zh: bool,
+) -> Result<(), String> {
+    Ok(())
+}
 
 /// Register the HUD's native `HWND` and install the Win32 `WndProc` input-guard subclass once,
 /// also applying native Win11 DWM rounded corners (or Win10 DPI-scaled client round region).

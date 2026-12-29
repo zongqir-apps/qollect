@@ -1906,3 +1906,69 @@ async fn presenter_error_and_english_locale_dispatch_paths() {
     let label = TransformRuleId::JsonPretty.label("en-US");
     assert_eq!(label, "Format JSON");
 }
+
+#[tokio::test]
+async fn search_and_confirm_paste_matches_or_stays_open_when_empty() {
+    let fixed_now = 1_775_130_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    insert_timed_text(&harness.manager, "alpha token 111", fixed_now - 10, false, &[]).await;
+    insert_timed_text(&harness.manager, "beta nginx conf", fixed_now - 20, false, &[]).await;
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    // No match: keeps window visible and never writes stale card.
+    let fx_empty = harness
+        .presenter
+        .dispatch(PresenterAction::SearchAndConfirmPaste {
+            query: "nonexistent-zzz".to_string(),
+            plain_text_only: false,
+        })
+        .await
+        .unwrap();
+    assert!(!fx_empty.iter().any(|e| matches!(e, ShellEffect::HideWindow)));
+    assert!(harness.clipboard.take_written().is_empty());
+    assert!(harness.presenter.snapshot().is_panel_visible);
+
+    // Match: commits filter, pastes top matched item, and hides HUD.
+    let fx_hit = harness
+        .presenter
+        .dispatch(PresenterAction::SearchAndConfirmPaste {
+            query: "nginx".to_string(),
+            plain_text_only: true,
+        })
+        .await
+        .unwrap();
+    assert!(fx_hit.iter().any(|e| matches!(e, ShellEffect::HideWindow)));
+    assert_eq!(harness.clipboard.take_written(), vec!["beta nginx conf"]);
+    assert!(!harness.presenter.snapshot().is_panel_visible);
+}
+
+#[tokio::test]
+async fn quick_paste_visible_index_and_clean_wakeup_preserve_state() {
+    let fixed_now = 1_775_140_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    insert_timed_text(&harness.manager, "first item", fixed_now - 10, false, &[]).await;
+    insert_timed_text(&harness.manager, "second item", fixed_now - 20, false, &[]).await;
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+
+    // Hide & show with <= 16 items and zero background mutations skips reload and preserves cards.
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(false)).await.unwrap();
+    assert!(!harness.presenter.snapshot().is_panel_visible);
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().cards.len(), 2);
+
+    let fx = harness
+        .presenter
+        .dispatch(PresenterAction::QuickPasteVisibleIndex {
+            index: 1,
+            plain_text_only: false,
+        })
+        .await
+        .unwrap();
+    assert!(fx.iter().any(|e| matches!(e, ShellEffect::HideWindow)));
+    assert_eq!(harness.clipboard.take_written(), vec!["second item"]);
+}

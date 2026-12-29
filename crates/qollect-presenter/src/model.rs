@@ -1,9 +1,5 @@
 use qollect_core::core::models::{DateRange, SearchFilters, TagFacet};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::Mutex;
-
-static UI_STATE_IO_LOCK: Mutex<()> = Mutex::new(());
 
 use qollect_core::core::safe_open::FileEntryPreview;
 
@@ -12,13 +8,11 @@ use crate::format::{
 };
 use crate::transforms::{TransformOption, TransformRuleId};
 
-/// Persisted lightweight UI layout preferences (`<data_dir>/gpui_ui_state.json`).
+/// Persisted lightweight UI layout preferences stored in SQLite `app_config['ui_prefs']`
+/// (single source of truth alongside business/integration/secret settings in `app_config`).
 ///
-/// Dual-source truth boundary:
-/// - SQLite `config_repo` is authoritative for business/integration/secret settings (general, AI, OCR, collector).
-/// - `gpui_ui_state.json` stores ephemeral UI layout (`density`, `normal_width/height`, `glass_opacity`)
-///   and local input MRU/drafts (`recent_searches`, `collection_recent_searches`, `quick_note_draft`).
-///   Plaintext MRU/draft fields are scrubbed together with SQLite in `SettingsPresenter::clear_all_data_async`.
+/// Plaintext MRU/draft fields (`recent_searches`, `collection_recent_searches`, `quick_note_draft`)
+/// are scrubbed together with clipboard history in `SettingsPresenter::clear_all_data_async`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiLayoutPrefs {
     #[serde(default)]
@@ -57,54 +51,7 @@ impl Default for UiLayoutPrefs {
     }
 }
 
-pub fn load_ui_layout_prefs(data_dir: &Path) -> UiLayoutPrefs {
-    let _guard = UI_STATE_IO_LOCK.lock().ok();
-    load_ui_layout_prefs_unlocked(data_dir)
-}
-
-fn load_ui_layout_prefs_unlocked(data_dir: &Path) -> UiLayoutPrefs {
-    let path = data_dir.join("gpui_ui_state.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_ui_layout_prefs(data_dir: &Path, prefs: &UiLayoutPrefs) {
-    let _guard = UI_STATE_IO_LOCK.lock().ok();
-    save_ui_layout_prefs_unlocked(data_dir, prefs);
-}
-
-fn save_ui_layout_prefs_unlocked(data_dir: &Path, prefs: &UiLayoutPrefs) {
-    let path = data_dir.join("gpui_ui_state.json");
-    let tmp = data_dir.join(format!(
-        "gpui_ui_state.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        if std::fs::write(&tmp, json).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&path);
-                if std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-        }
-    }
-}
-
-/// Atomically load, mutate, and persist `gpui_ui_state.json` under an in-process lock
-/// so concurrent background saves never clobber sibling preference fields.
-pub fn update_ui_layout_prefs(data_dir: &Path, mutate: impl FnOnce(&mut UiLayoutPrefs)) {
-    let _guard = UI_STATE_IO_LOCK.lock().ok();
-    let mut prefs = load_ui_layout_prefs_unlocked(data_dir);
-    mutate(&mut prefs);
-    save_ui_layout_prefs_unlocked(data_dir, &prefs);
-}
+pub const UI_PREFS_CONFIG_KEY: &str = "ui_prefs";
 
 pub const DEFAULT_PAGE_SIZE: usize = 60;
 pub const MAX_PAGE_LIMIT: usize = 1_000;

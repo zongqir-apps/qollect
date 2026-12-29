@@ -39,6 +39,11 @@ pub enum PresenterAction {
     CommitDebouncedSearch { seq: u64 },
     /// Execute search immediately without waiting for debounce timer.
     SearchImmediate(String),
+    /// Atomically commit search query and paste the top match (never swallows Enter during debounce).
+    SearchAndConfirmPaste {
+        query: String,
+        plain_text_only: bool,
+    },
     /// Filter active stream by content type (`All`, `Text`, `Image`, `File`, `Link`, `Code`).
     SetTypeFilter(ContentTypeFilter),
     /// Toggle a tag filter on the active stream (`History` and `Collection` keep separate tag filters).
@@ -110,6 +115,11 @@ pub enum PresenterAction {
     /// Eliminates async races from dispatching `FocusIndex` + `ConfirmPaste` separately.
     QuickPasteById {
         item_id: String,
+        plain_text_only: bool,
+    },
+    /// Instantly paste the Nth visible card (`Ctrl+1..9`, 0-based `index`) and hide HUD.
+    QuickPasteVisibleIndex {
+        index: usize,
         plain_text_only: bool,
     },
     /// Atomically open the Quick Note overlay for a specific item ID.

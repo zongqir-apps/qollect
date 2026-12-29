@@ -41,7 +41,9 @@ flowchart LR
   - **边界**：仅用于 Linux；Windows 正式发版继续留用 `rust-lld.exe`（`mold` Windows 支持仍处 beta，且编译/打包而非链接占发版大头，硬换收益仅约 2–5 秒）。
   - **落地**：CI Linux job 已接入 `rui314/setup-mold@v1` 并传递 `RUSTFLAGS="-C link-arg=-fuse-ld=mold"`；本机 NAS `/home/zongqir/.cargo/config.toml` 已固化 `jobs = 3` 与 `linker-features=+lld`（配合 `/vol1/1000/.cache/link-shims`）。
 
-- [x] **C1-2 开启 `release` profile `lto = "thin"`**（已于 `v1.3.2` 在 `Cargo.toml` 启用 `lto = "thin"`，结合 `gpui-v1.3.2` 发版 CI 实测与 `v1.3.1` 产物体积对比）
+- [x] **C1-2 评估 `release` profile 开启 `lto = "thin"`（结论：常规小版本保持 `lto = false`）**
+  - **实测结论（2026-12-29，`gpui-v1.3.2`）**：启用 `lto = "thin"` 后，Windows 发版 CI `release-gpui.yml` 总耗时从 `v1.3.1` 的 `4m 28s` 升至 `15m 40s`（`build-gpui-installer` `15m 37s`，含首次重建缓存与恢复 `lettre`）；安装包受内置字体（约 14.1 MB）主导，净增至 `23,239,783 B`（`+549,103 B`，叠加 `lettre` 与双语词表）。
+  - **决策**：小版本/Patch 发版已回退 `lto = false` 保证出包速度（仅在有需要的大版本里程碑时临时评估开启）。
   - **现状**：`Cargo.toml` 当前为 `lto = false`、`codegen-units = 16`。
   - **方案**：在 `release-gpui.yml` 实测对比 `lto = "thin"`（或进一步测试 `lto = "fat"` + `codegen-units = 1`）的编译增量、安装包体积与运行性能，再决定是否固化。
   - **暂缓原因**：需结合下一次正式发版 CI 实测编译耗时与产物体积对比后再拍板。

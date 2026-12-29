@@ -151,6 +151,40 @@ impl QollectPresenter {
                 }
             }
 
+            PresenterAction::SearchAndConfirmPaste {
+                query,
+                plain_text_only,
+            } => {
+                state.search_seq = state.search_seq.wrapping_add(1);
+                state.session_unfavorited_ids.clear();
+                let trimmed = query.trim().to_string();
+                {
+                    let filter = state.active_filter_mut();
+                    filter.input_query = query;
+                    filter.committed_query = trimmed.clone();
+                    filter.page_limit = crate::model::DEFAULT_PAGE_SIZE;
+                }
+                if trimmed.chars().count() >= 2 {
+                    state.active_filter_mut().record_recent_search(&trimmed);
+                    self.persist_recent_searches(
+                        state.history_filter.recent_searches.clone(),
+                        state.collection_filter.recent_searches.clone(),
+                    );
+                }
+                self.reload_stream_into_state(state, false).await?;
+                if let Some(target_id) = state.raw_items.first().map(|it| it.id.clone()) {
+                    let item = self.resolve_full_item_by_id(state, &target_id).await?;
+                    self.write_item_to_clipboard(&item, plain_text_only, false)
+                        .await?;
+                    reset_on_panel_hidden(state);
+                    effects.push(ShellEffect::HideWindow);
+                    if state.auto_paste_enabled {
+                        effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    }
+                }
+                self.publish_snapshot(state).await;
+            }
+
             PresenterAction::QuickPasteById {
                 item_id,
                 plain_text_only,
@@ -167,6 +201,24 @@ impl QollectPresenter {
                     effects.push(ShellEffect::TriggerForegroundAutoPaste);
                 }
                 self.publish_snapshot(state).await;
+            }
+
+            PresenterAction::QuickPasteVisibleIndex {
+                index,
+                plain_text_only,
+            } => {
+                if let Some(target_id) = state.raw_items.get(index).map(|it| it.id.clone()) {
+                    state.focused_index = Some(index);
+                    let item = self.resolve_full_item_by_id(state, &target_id).await?;
+                    self.write_item_to_clipboard(&item, plain_text_only, false)
+                        .await?;
+                    reset_on_panel_hidden(state);
+                    effects.push(ShellEffect::HideWindow);
+                    if state.auto_paste_enabled {
+                        effects.push(ShellEffect::TriggerForegroundAutoPaste);
+                    }
+                    self.publish_snapshot(state).await;
+                }
             }
 
             PresenterAction::ConfirmMergeSelectedPaste { separator } => {

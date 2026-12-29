@@ -1,13 +1,9 @@
 use crate::actions::{PresenterAction, ShellEffect};
-use crate::model::{
-    SurfaceMode, DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT, load_ui_layout_prefs,
-    update_ui_layout_prefs,
-};
+use crate::model::{SurfaceMode, DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT};
 
 use super::projection::compute_timeline_offsets;
 use super::{
-    PresenterState, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS, persist_recent_searches_async,
-    reset_on_panel_hidden,
+    PresenterState, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS, reset_on_panel_hidden,
 };
 
 impl QollectPresenter {
@@ -19,7 +15,7 @@ impl QollectPresenter {
     ) -> crate::error::PresenterResult<()> {
         match action {
             PresenterAction::Initialize => {
-                let ui_prefs = load_ui_layout_prefs(self.manager.data_dir());
+                let ui_prefs = self.load_ui_prefs_from_db().await;
                 state.density = ui_prefs.density;
                 state.history_filter.recent_searches = ui_prefs.recent_searches;
                 state.collection_filter.recent_searches = ui_prefs.collection_recent_searches;
@@ -47,6 +43,14 @@ impl QollectPresenter {
                     state.auto_paste_enabled = cfg.auto_paste_on_double_click;
                 }
                 self.reload_stream_into_state(state, true).await?;
+                if !state.is_panel_visible {
+                    state.dirty_while_hidden = true;
+                    if state.raw_items.len() > super::HIDDEN_RETAINED_ITEMS {
+                        state.truncated_on_hide = true;
+                        state.raw_items.truncate(super::HIDDEN_RETAINED_ITEMS);
+                        state.raw_items.shrink_to_fit();
+                    }
+                }
                 let next_top_id = state.raw_items.first().map(|i| i.id.clone());
                 let user_reading_older =
                     state.is_panel_visible && prev_focused_index.is_some_and(|idx| idx > 0);
@@ -75,7 +79,14 @@ impl QollectPresenter {
             PresenterAction::SetPanelVisible(visible) => {
                 if visible {
                     state.is_panel_visible = true;
-                    self.reload_stream_into_state(state, true).await?;
+                    if state.dirty_while_hidden
+                        || state.truncated_on_hide
+                        || state.raw_items.is_empty()
+                    {
+                        self.reload_stream_into_state(state, true).await?;
+                        state.dirty_while_hidden = false;
+                        state.truncated_on_hide = false;
+                    }
                 } else {
                     reset_on_panel_hidden(state);
                 }
@@ -85,9 +96,12 @@ impl QollectPresenter {
             PresenterAction::SetWindowDensity(density) => {
                 if state.density != density {
                     state.density = density;
-                    update_ui_layout_prefs(self.manager.data_dir(), |prefs| {
+                    let prefs_snap = {
+                        let mut prefs = self.ui_prefs.write();
                         prefs.density = density;
-                    });
+                        prefs.clone()
+                    };
+                    self.save_ui_prefs_now(&prefs_snap).await;
                     self.publish_snapshot(state).await;
                 }
             }
@@ -183,8 +197,7 @@ impl QollectPresenter {
                     }
                     if trimmed.chars().count() >= 2 {
                         state.active_filter_mut().record_recent_search(&trimmed);
-                        persist_recent_searches_async(
-                            self.manager.data_dir().to_path_buf(),
+                        self.persist_recent_searches(
                             state.history_filter.recent_searches.clone(),
                             state.collection_filter.recent_searches.clone(),
                         );
@@ -206,8 +219,7 @@ impl QollectPresenter {
                 }
                 if trimmed.chars().count() >= 2 {
                     state.active_filter_mut().record_recent_search(&trimmed);
-                    persist_recent_searches_async(
-                        self.manager.data_dir().to_path_buf(),
+                    self.persist_recent_searches(
                         state.history_filter.recent_searches.clone(),
                         state.collection_filter.recent_searches.clone(),
                     );
@@ -221,8 +233,7 @@ impl QollectPresenter {
                     .active_filter_mut()
                     .recent_searches
                     .retain(|q| !q.eq_ignore_ascii_case(&query));
-                persist_recent_searches_async(
-                    self.manager.data_dir().to_path_buf(),
+                self.persist_recent_searches(
                     state.history_filter.recent_searches.clone(),
                     state.collection_filter.recent_searches.clone(),
                 );
@@ -231,8 +242,7 @@ impl QollectPresenter {
 
             PresenterAction::ClearRecentSearches => {
                 state.active_filter_mut().recent_searches.clear();
-                persist_recent_searches_async(
-                    self.manager.data_dir().to_path_buf(),
+                self.persist_recent_searches(
                     state.history_filter.recent_searches.clone(),
                     state.collection_filter.recent_searches.clone(),
                 );

@@ -16,7 +16,7 @@ use gpui_kit::{AnyElement, Context, Entity, Window, div, px};
 use qollect_presenter::{i18n::settings as st_i18n, i18n_patterns, settings_text};
 
 use super::SettingsWindowView;
-use crate::theme::{MacHudPalette, pill_button};
+use crate::theme::{MacHudPalette, RADIUS_LG, RADIUS_MD, action_button};
 
 impl SettingsWindowView {
     pub(super) fn render_general_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -338,7 +338,7 @@ impl SettingsWindowView {
                             .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect v{cur}")))
                             .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.about_tagline)))
                         .child(
-                            pill_button("st-upd-check", if self.update_checking { s.btn_checking_update } else { s.btn_check_update }, avail.is_none())
+                            action_button("st-upd-check", if self.update_checking { s.btn_checking_update } else { s.btn_check_update }, avail.is_none())
                                 .loading(self.update_checking)
                                 .on_click(cx.listener(|t, _, w, cx| t.check_for_updates_now(w, cx))),
                         ))
@@ -366,7 +366,7 @@ impl SettingsWindowView {
                                     .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(info)))
                             })
                             .child(h_flex().w_full().justify_end().child(
-                                pill_button("st-upd-install", if self.update_downloading { s.btn_downloading_update } else { s.btn_install_update }, true)
+                                action_button("st-upd-install", if self.update_downloading { s.btn_downloading_update } else { s.btn_install_update }, true)
                                     .loading(self.update_downloading)
                                     .on_click(cx.listener(|t, _, w, cx| t.download_and_install_update(w, cx))),
                             ))
@@ -383,7 +383,7 @@ fn section_heading(title: &'static str, subtitle: &'static str, p: &MacHudPalett
 }
 
 fn card_shell(p: &MacHudPalette, content: impl IntoElement) -> impl IntoElement {
-    div().w_full().p(px(14.)).rounded(px(10.)).bg(p.drawer_bg).border_1().border_color(p.hairline)
+    div().w_full().p(px(14.)).rounded(px(RADIUS_LG)).bg(p.drawer_bg).border_1().border_color(p.hairline)
         .shadow(p.collection_card_shadows()).child(content)
 }
 
@@ -392,7 +392,7 @@ fn hairline(p: &MacHudPalette) -> impl IntoElement {
 }
 
 fn stat_tile(label: &'static str, value: String, p: &MacHudPalette) -> impl IntoElement {
-    v_flex().flex_1().p(px(10.)).rounded(px(8.)).bg(p.input_bg).gap(px(2.))
+    v_flex().flex_1().p(px(10.)).rounded(px(RADIUS_MD)).bg(p.input_bg).gap(px(2.))
         .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(label))
         .child(div().text_size(px(15.)).font_medium().text_color(p.text_primary).child(value))
 }
@@ -491,6 +491,6 @@ fn action_pill<F>(
 where
     F: Fn(&mut SettingsWindowView, &mut Window, &mut Context<SettingsWindowView>) + 'static,
 {
-    pill_button(id, label, primary)
+    action_button(id, label, primary)
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
 }

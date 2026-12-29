@@ -1,4 +1,5 @@
 pub mod hotkey;
+pub mod hud_lifecycle;
 pub mod tray_daemon;
 pub mod win32_paste;
 pub mod window_ctl;
@@ -12,6 +13,9 @@ pub use hotkey::{
     HOTKEY_TOGGLE_DEBOUNCE_MS, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT,
     WIN32_MOD_SHIFT, WIN32_MOD_WIN,
 };
+pub use hud_lifecycle::{
+    HudLifecycleState, HudTransition, BLUR_SETTLE_GRACE_MS, TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS,
+};
 pub use tray_daemon::{
     build_tray_menu_labels, build_tray_tooltip, render_tray_icon_dib, resolve_tray_visual_state,
     wake_existing_instance, TrayDaemonEvent, TrayDaemonHandle, TrayIconTheme, TrayIconVisualState,
@@ -24,16 +28,20 @@ pub use win32_paste::{
     TrackedExternalWindow, MAX_EXTERNAL_WINDOW_MRU,
 };
 pub use window_ctl::{
-    acquire_single_instance, apply_win32_rounded_corners, arm_hotkey_suppression,
-    choose_window_position_near_cursor, choose_window_position_near_cursor_scaled,
-    clamp_win32_hwnd_to_work_area, compute_clamped_physical_popup_size,
-    ensure_win32_user_font_installed, hide_win32_hwnd, hud_window_corner_radius_px,
-    is_hud_always_on_top, is_win32_autostart_enabled, is_win32_hwnd_foreground,
-    is_win32_hwnd_occluded_by_foreground, is_win32_hwnd_visible_not_iconic,
-    is_win32_hwnd_visible_or_unbound, is_win32_vk_pressed, launch_silent_windows_installer,
-    register_hud_hwnd_and_install_guard, registered_hud_hwnd, resolve_default_app_data_dir,
+    acquire_single_instance, active_hud_hotkey, apply_win32_rounded_corners,
+    arm_hotkey_suppression, bind_hud_event_sink, choose_window_position_near_cursor,
+    choose_window_position_near_cursor_scaled, clamp_win32_hwnd_to_work_area,
+    compute_clamped_physical_popup_size, ensure_win32_user_font_installed, hide_win32_hwnd,
+    hud_lifecycle_epoch, hud_lifecycle_explicit_hide, hud_lifecycle_explicit_show,
+    hud_lifecycle_is_visible, hud_lifecycle_try_blur_hide, hud_window_corner_radius_px,
+    init_hud_lifecycle, is_hud_always_on_top, is_win32_autostart_enabled,
+    is_win32_hwnd_foreground, is_win32_hwnd_occluded_by_foreground,
+    is_win32_hwnd_visible_not_iconic, is_win32_hwnd_visible_or_unbound, is_win32_vk_pressed,
+    launch_silent_windows_installer, rebind_hud_hotkey, register_hud_hwnd_and_install_guard,
+    registered_hud_hwnd, resolve_default_app_data_dir, set_hud_target_logical_size,
     set_win32_autostart, set_win32_hwnd_always_on_top, should_start_minimized_from_args,
-    show_win32_hwnd_near_cursor, trim_process_heap, trim_win32_working_set, SingleInstanceGuard,
+    show_win32_hwnd_near_cursor, show_win32_hwnd_near_cursor_with_topmost, trim_process_heap,
+    trim_win32_working_set, unregister_hud_hotkey, HudWindowCommand, SingleInstanceGuard,
 };
 
 #[cfg(test)]
@@ -120,6 +128,152 @@ mod tests {
             }
         }
         check_loc_under_limit(&manifest_dir.join("src"));
+    }
+
+    #[test]
+    fn hud_lifecycle_handles_10_rapid_open_close_cycles_without_stall() {
+        use crate::{HudLifecycleState, HudTransition};
+        let mut st = HudLifecycleState::new(false, 480, 560);
+        let mut now = 1_000u64;
+        for cycle in 0..10 {
+            let tr_open = st.on_hotkey_press(now, false, false, false);
+            assert!(
+                matches!(tr_open, HudTransition::Show { .. }),
+                "cycle {cycle} failed to open: {tr_open:?}"
+            );
+            assert!(st.visible);
+            // Simulate a rapid bounce inside 120ms debounce -> ignored.
+            assert_eq!(
+                st.on_hotkey_press(now + 40, true, true, false),
+                HudTransition::Noop
+            );
+            now += 600;
+            let tr_close = st.on_hotkey_press(now, true, true, false);
+            assert!(
+                matches!(tr_close, HudTransition::Hide { .. }),
+                "cycle {cycle} failed to close: {tr_close:?}"
+            );
+            assert!(!st.visible);
+            now += 600;
+        }
+    }
+
+    #[test]
+    fn hud_lifecycle_discards_stale_async_blur_from_prior_epoch() {
+        use crate::{HudLifecycleState, HudTransition, BLUR_SETTLE_GRACE_MS};
+        let mut st = HudLifecycleState::new(false, 480, 560);
+        let HudTransition::Show { epoch: e1 } = st.on_hotkey_press(1_000, false, false, false)
+        else {
+            panic!("expected show");
+        };
+        // OS delivers WM_ACTIVATE(WA_INACTIVE) stamped with e1.
+        st.record_os_inactive();
+        assert_eq!(st.last_inactive_epoch, e1);
+        // User hides and immediately re-opens before GPUI runs the queued blur observer.
+        assert!(matches!(
+            st.on_hotkey_press(1_500, true, true, false),
+            HudTransition::Hide { .. }
+        ));
+        let HudTransition::Show { epoch: e3 } = st.on_hotkey_press(2_000, false, false, false)
+        else {
+            panic!("expected re-open");
+        };
+        assert_ne!(e3, e1);
+        // Stale async blur arrives well past grace period -> must be dropped!
+        assert_eq!(
+            st.on_blur(2_000 + BLUR_SETTLE_GRACE_MS + 500, false),
+            HudTransition::Noop
+        );
+        assert!(st.visible);
+    }
+
+    #[test]
+    fn hud_lifecycle_blur_hides_in_same_epoch_and_suppresses_tray_bounce() {
+        use crate::{
+            HudLifecycleState, HudTransition, BLUR_SETTLE_GRACE_MS,
+            TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS,
+        };
+        let mut st = HudLifecycleState::new(false, 480, 560);
+        assert!(matches!(
+            st.on_hotkey_press(1_000, false, false, false),
+            HudTransition::Show { .. }
+        ));
+        st.record_os_inactive();
+        // Inside settle grace -> ignored.
+        assert_eq!(
+            st.on_blur(1_000 + BLUR_SETTLE_GRACE_MS - 10, false),
+            HudTransition::Noop
+        );
+        // Blocked by modal/settings -> ignored.
+        assert_eq!(st.on_blur(2_000, true), HudTransition::Noop);
+        // Valid same-epoch blur after grace -> hides.
+        assert!(matches!(st.on_blur(2_000, false), HudTransition::Hide { .. }));
+        assert!(!st.visible);
+        // Tray click immediately following blur-hide is suppressed as a bounce.
+        assert_eq!(
+            st.on_tray_toggle(2_000 + TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS, false),
+            HudTransition::Noop
+        );
+        // Tray click after suppress window opens normally.
+        assert!(matches!(
+            st.on_tray_toggle(2_000 + TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS + 1, false),
+            HudTransition::Show { .. }
+        ));
+    }
+
+    #[test]
+    fn hud_lifecycle_respects_occluded_raise_policy_pinned_toggle_and_win_d_recovery() {
+        use crate::{HudLifecycleState, HudTransition};
+        let mut st = HudLifecycleState::new(false, 480, 560);
+        // Show non-pinned HUD at t=1000.
+        assert!(matches!(
+            st.on_hotkey_press(1_000, false, false, false),
+            HudTransition::Show { .. }
+        ));
+        // Outside 450ms grace, non-pinned & occluded by another window -> raise (Show)!
+        assert!(matches!(
+            st.on_hotkey_press(2_000, true, false, true),
+            HudTransition::Show { .. }
+        ));
+        // Next press when focused -> Hide!
+        assert!(matches!(
+            st.on_hotkey_press(2_600, true, true, false),
+            HudTransition::Hide { .. }
+        ));
+        // Pinned HUD visible & occluded -> Hide (never raises endlessly).
+        assert!(matches!(
+            st.on_hotkey_press(3_200, false, false, false),
+            HudTransition::Show { .. }
+        ));
+        st.set_always_on_top(true);
+        assert!(matches!(
+            st.on_hotkey_press(4_200, true, false, true),
+            HudTransition::Hide { .. }
+        ));
+        // Win+D minimized recovery: logical visible=true, os_visible_not_iconic=false -> Show!
+        st.set_always_on_top(false);
+        assert!(matches!(st.on_explicit_show(5_000), HudTransition::Show { .. }));
+        assert!(matches!(
+            st.on_hotkey_press(6_000, false, false, false),
+            HudTransition::Show { .. }
+        ));
+    }
+
+    #[test]
+    fn tray_daemon_mpsc_preserves_rapid_events_in_strict_fifo_order() {
+        let daemon = TrayDaemonHandle::headless_for_test(None, TrayMenuSnapshot::default());
+        let expected = vec![
+            TrayDaemonEvent::ShowHud,
+            TrayDaemonEvent::HideHud,
+            TrayDaemonEvent::HudShownSync { epoch: 4 },
+            TrayDaemonEvent::HudHiddenSync { epoch: 5 },
+            TrayDaemonEvent::TogglePauseRecording,
+            TrayDaemonEvent::SyncTray,
+        ];
+        for ev in &expected {
+            daemon.push_event(*ev);
+        }
+        assert_eq!(daemon.drain_events(), expected);
     }
 
     #[test]

@@ -502,7 +502,7 @@ mod imp_win32 {
 
         // Wait for physical modifier keys (e.g. Shift/Alt/Ctrl/Win from trigger chords)
         // to be released so SendInput(Ctrl+V) is not corrupted into system shortcuts.
-        for _ in 0..30 {
+        for _ in 0..90 {
             let any_mod = crate::window_ctl::is_win32_vk_pressed(VK_SHIFT.0 as u32)
                 || crate::window_ctl::is_win32_vk_pressed(VK_CONTROL.0 as u32)
                 || crate::window_ctl::is_win32_vk_pressed(VK_MENU.0 as u32)
@@ -511,7 +511,7 @@ mod imp_win32 {
             if !any_mod {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(5));
         }
 
         // If Alt or Win is still physically held after 450ms, abort SendInput so injecting

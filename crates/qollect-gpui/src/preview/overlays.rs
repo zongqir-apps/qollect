@@ -19,8 +19,10 @@ use qollect_presenter::{
 
 use crate::hud_view::{ItemNoteInlineEditor, QollectHudView, QuickNoteModal};
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
+use crate::modals::{modal_backdrop, modal_card, modal_close_btn, modal_header};
 use crate::theme::{
-    CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId, card_bg_swatch_check_color, lucide_icon,
+    CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM,
+    RADIUS_XS, TEXT_META, TEXT_MICRO, card_bg_swatch_check_color, lucide_icon, rect_action_btn,
     text_tooltip,
 };
 
@@ -28,129 +30,61 @@ impl QollectHudView {
     /// Compact 1-row inline note editor rendered directly inside the preview drawer slot
     /// (zero dark backdrop scrim so the card content remains visible while editing).
     pub(crate) fn render_inline_note_editor(
-        &self,
-        overlay: &ItemNoteInlineEditor,
-        palette: &MacHudPalette,
-        cx: &mut Context<Self>,
+        &self, overlay: &ItemNoteInlineEditor, palette: &MacHudPalette, cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_note_editor_row(overlay, false, palette, cx)
+    }
+
+    fn render_note_editor_row(
+        &self, overlay: &ItemNoteInlineEditor, docked: bool, palette: &MacHudPalette, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let h = hud_text(self.locale());
-        let item_id_for_save = overlay.item_id.clone();
-        let input_for_save = overlay.input.clone();
-        let item_id_for_key = overlay.item_id.clone();
-        let input_for_key = overlay.input.clone();
-        h_flex()
-            .id("hud-quick-overlay")
-            .key_context(HUD_QUICK_NOTE_CONTEXT)
-            .mx(px(14.))
-            .mb(px(4.))
-            .px(px(8.))
-            .py(px(4.))
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(8.))
-            .bg(palette.input_bg)
-            .border_1()
-            .border_color(palette.accent)
-            .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| {
-                cx.stop_propagation();
-                t.close_overlay(w, cx);
-            }))
+        let (id_save, inp_save, id_key, inp_key) = (overlay.item_id.clone(), overlay.input.clone(), overlay.item_id.clone(), overlay.input.clone());
+        h_flex().id("hud-quick-overlay").key_context(HUD_QUICK_NOTE_CONTEXT)
+            .when(!docked, |el| el.mx(px(14.)).mb(px(4.)).bg(palette.input_bg).border_1().border_color(palette.accent_focus_border()))
+            .px(px(8.)).py(px(4.)).gap(px(6.)).items_center().rounded(px(RADIUS_MD))
+            .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); t.close_overlay(w, cx); }))
             .on_action(cx.listener(move |t, _: &HudSaveQuickNote, w, cx| {
                 cx.stop_propagation();
-                let val = input_for_key.read(cx).value().to_string();
-                t.commit_note_overlay(item_id_for_key.clone(), val, w, cx);
+                let val = inp_key.read(cx).value().to_string();
+                t.commit_note_overlay(id_key.clone(), val, w, cx);
             }))
-            .child(lucide_icon("sticky-note", 11.5, palette.accent))
+            .child(lucide_icon("sticky-note", 11.5, palette.text_tertiary))
+            .child(div().flex_1().min_w_0().h(px(22.)).flex().items_center().child(
+                Input::new(&overlay.input).id("hud-overlay-input").aria_label(h.aria_note).appearance(false).bordered(false).w_full(),
+            ))
             .child(
-                div().flex_1().min_w_0().h(px(22.)).flex().items_center().child(
-                    Input::new(&overlay.input)
-                        .id("hud-overlay-input")
-                        .aria_label(h.aria_note)
-                        .appearance(false)
-                        .bordered(false)
-                        .w_full(),
-                ),
-            )
-            .child(
-                div()
-                    .id("btn-overlay-save")
-                    .test_support()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded(px(6.))
-                    .bg(palette.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .tooltip(text_tooltip(h.tip_save_note))
+                div().id("btn-overlay-save").test_support().w(px(22.)).h(px(22.)).rounded(px(RADIUS_SM)).bg(palette.accent)
+                    .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_save_note))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |t, _, w, cx| {
                         cx.stop_propagation();
-                        let val = input_for_save.read(cx).value().to_string();
-                        t.commit_note_overlay(item_id_for_save.clone(), val, w, cx);
+                        let val = inp_save.read(cx).value().to_string();
+                        t.commit_note_overlay(id_save.clone(), val, w, cx);
                     }))
                     .child(lucide_icon("check", 12.0, palette.text_on_accent)),
             )
             .child(
-                div()
-                    .id("btn-overlay-cancel")
-                    .test_support()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded(px(6.))
-                    .bg(palette.chip_bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .tooltip(text_tooltip(h.tip_cancel_esc))
+                div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(RADIUS_SM))
+                    .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_cancel_esc))
                     .hover(|s| s.bg(palette.hover_pill_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|t, _, w, cx| {
-                        cx.stop_propagation();
-                        t.close_overlay(w, cx);
-                    }))
-                    .child(lucide_icon("x", 11.5, palette.text_secondary)),
+                    .on_click(cx.listener(|t, _, w, cx| { cx.stop_propagation(); t.close_overlay(w, cx); }))
+                    .child(lucide_icon("x", 11.5, palette.icon_muted)),
             )
-            .with_animation(
-                "hud-inline-note-anim",
-                Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_DRAWER_MS)).with_easing(ease_out_quint()),
-                |el, d| el.opacity(0.35 + 0.65 * d),
-            )
+            .with_animation("hud-inline-note-anim", Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_DRAWER_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d))
     }
 
-    /// Fallback bottom-docked floating bar for `F2` item note editing when the preview drawer
-    /// is closed (zero full-screen dark scrim so the card list stays readable).
+    /// Fallback single-layer floating bar for `F2` item note editing when the drawer is closed.
     pub(crate) fn render_docked_note_bar(
-        &self,
-        overlay: &ItemNoteInlineEditor,
-        corner_r: f32,
-        palette: &MacHudPalette,
-        cx: &mut Context<Self>,
+        &self, overlay: &ItemNoteInlineEditor, corner_r: f32, palette: &MacHudPalette, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id("hud-docked-note-bar")
-            .occlude()
-            .absolute()
-            .bottom(px(8.))
-            .left(px(0.))
-            .right(px(0.))
-            .rounded_b(px(corner_r))
-            .px(px(2.))
+        div().id("hud-docked-note-bar").occlude().absolute().bottom(px(8.)).left(px(8.)).right(px(8.))
+            .rounded(px(corner_r.min(10.))).bg(palette.drawer_bg)
+            .border_1().border_color(palette.accent_focus_border()).shadow(palette.drawer_shadows())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .py(px(6.))
-                    .rounded(px(10.))
-                    .bg(palette.drawer_bg)
-                    .border_1()
-                    .border_color(palette.input_border)
-                    .shadow(palette.drawer_shadows())
-                    .child(self.render_inline_note_editor(overlay, palette, cx)),
-            )
+            .child(self.render_note_editor_row(overlay, true, palette, cx))
     }
 
     pub(crate) fn render_card_color_strip(
@@ -180,7 +114,7 @@ impl QollectHudView {
                     .test_support()
                     .w(px(16.))
                     .h(px(16.))
-                    .rounded(px(99.))
+                    .rounded(px(RADIUS_PILL))
                     .bg(swatch_bg)
                     .border_1()
                     .border_color(if is_active { palette.accent } else { palette.input_border })
@@ -258,194 +192,83 @@ impl QollectHudView {
             .into_any_element()
     }
 
-    /// Full-window in-place QuickNoteOverlay 1:1 matching `QuickNoteOverlay.jsx`.
+    /// Opaque L0/L1 neutral QuickNoteOverlay aligned with the main HUD design language.
+    /// Mineral paper tints affect only the L1 editor surface; chrome and typography stay neutral.
     pub(crate) fn render_quick_note_overlay(
-        &self,
-        modal: &QuickNoteModal,
-        corner_r: f32,
-        palette: &MacHudPalette,
-        cx: &mut Context<Self>,
+        &self, modal: &QuickNoteModal, corner_r: f32, palette: &MacHudPalette, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let h = hud_text(self.locale());
-        let (card_bg, card_fg, card_muted) = modal.theme.resolve(palette.is_dark, self.glass_opacity);
+        let (shell_bg, editor_bg) = (palette.quick_note_shell_bg(), palette.quick_note_editor_bg(modal.theme.card_bg_id()));
         let has_content = !modal.textarea.read(cx).value().trim().is_empty();
-        let circle_bg = palette.quick_note_circle_bg();
-        let header_title = if modal.editing_item_id.is_some() {
-            h.title_edit_raw
-        } else {
-            h.title_quick_note_fav
-        };
-        let circle_btn = |id: &'static str, icon: &'static str| {
-            div()
-                .id(id)
-                .test_support()
-                .w(px(28.))
-                .h(px(28.))
-                .rounded(px(99.))
-                .bg(circle_bg)
-                .border_1()
-                .border_color(palette.input_border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(lucide_icon(icon, 13.5, card_muted))
-        };
-
-        v_flex()
-            .id("hud-quick-note-modal")
-            .key_context(HUD_QUICK_NOTE_CONTEXT)
-            .test_support()
-            .occlude()
-            .absolute()
-            .inset_0()
-            .size_full()
-            .rounded(px(corner_r))
-            .bg(card_bg)
-            .text_color(card_fg)
+        let header_title = if modal.editing_item_id.is_some() { h.title_edit_raw } else { h.title_quick_note_fav };
+        v_flex().id("hud-quick-note-modal").key_context(HUD_QUICK_NOTE_CONTEXT).test_support().occlude()
+            .absolute().inset_0().size_full().rounded(px(corner_r)).bg(shell_bg).text_color(palette.text_primary)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_action(cx.listener(|this, _: &HudSaveQuickNote, window, cx| {
-                cx.stop_propagation();
-                this.submit_quick_note_modal(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &HudSmartEscape, window, cx| {
-                cx.stop_propagation();
-                this.close_overlay(window, cx);
-            }))
+            .on_action(cx.listener(|this, _: &HudSaveQuickNote, window, cx| { cx.stop_propagation(); this.submit_quick_note_modal(window, cx); }))
+            .on_action(cx.listener(|this, _: &HudSmartEscape, window, cx| { cx.stop_propagation(); this.close_overlay(window, cx); }))
             .child(
-                h_flex()
-                    .w_full()
-                    .h(px(44.))
-                    .px(px(14.))
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(12.)).font_medium().text_color(card_muted).child(header_title))
+                h_flex().w_full().h(px(40.)).px(px(12.)).items_center().justify_between()
+                    .child(div().text_size(px(12.5)).font_medium().text_color(palette.text_secondary).child(header_title))
                     .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
+                        h_flex().items_center().gap(px(2.))
                             .when(modal.editing_item_id.is_none(), |row| {
                                 row.child(
-                                    circle_btn("btn-quick-note-palette", "palette")
-                                        .tooltip(text_tooltip(h.tip_switch_note_color))
+                                    div().id("btn-quick-note-palette").test_support().w(px(26.)).h(px(26.)).rounded(px(RADIUS_MD))
+                                        .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_switch_note_color))
+                                        .when(modal.color_panel_open, |el| el.bg(palette.hover_pill_bg)).hover(|s| s.bg(palette.hover_pill_bg))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            if let Some(m) = this.quick_note_modal.as_mut() {
-                                                m.color_panel_open = !m.color_panel_open;
-                                                cx.notify();
-                                            }
-                                        })),
+                                            if let Some(m) = this.quick_note_modal.as_mut() { m.color_panel_open = !m.color_panel_open; cx.notify(); }
+                                        }))
+                                        .child(div().w(px(12.)).h(px(12.)).rounded(px(RADIUS_PILL)).bg(modal.theme.swatch(palette.is_dark)).border_1().border_color(palette.input_border)),
                                 )
                             })
-                            .child(
-                                circle_btn("btn-quick-note-close", "x")
-                                    .tooltip(text_tooltip(h.tip_close_esc))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close_overlay(window, cx);
-                                    })),
-                            ),
+                            .child(self.render_icon_btn_sized("btn-quick-note-close", "x", h.tip_close_esc, false, palette.icon_muted, false, palette,
+                                cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.close_overlay(window, cx); }))),
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .px(px(14.))
-                    .py(px(4.))
-                    .overflow_hidden()
-                    .child(Textarea::new(&modal.textarea).appearance(false).bordered(false).h_full()),
+                div().flex_1().w_full().px(px(12.)).pb(px(10.)).overflow_hidden().child(
+                    div().size_full().p(px(12.)).rounded(px(RADIUS_LG)).bg(editor_bg).border_1()
+                        .border_color(palette.collection_card_border).shadow(palette.collection_card_shadows()).overflow_hidden()
+                        .child(Textarea::new(&modal.textarea).appearance(false).bordered(false).h_full()),
+                ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .h(px(46.))
-                    .px(px(14.))
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(palette.hairline)
-                    .child(div().text_size(px(10.5)).text_color(card_muted).child(h.quick_note_hint))
-                    .child(
-                        div()
-                            .id("btn-quick-note-save")
-                            .test_support()
-                            .h(px(28.))
-                            .px(px(16.))
-                            .rounded(px(99.))
-                            .bg(palette.accent)
-                            .opacity(if has_content { 1.0 } else { 0.52 })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .font_medium()
-                            .text_color(palette.text_on_accent)
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.submit_quick_note_modal(window, cx);
-                            }))
-                            .child(h.btn_save),
-                    ),
+                h_flex().w_full().h(px(44.)).px(px(12.)).pb(px(4.)).items_center().justify_end().child(
+                    rect_action_btn("btn-quick-note-save", h.btn_save, has_content, palette)
+                        .tooltip(text_tooltip(h.quick_note_hint))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| { cx.stop_propagation(); this.submit_quick_note_modal(window, cx); })),
+                ),
             )
             .when(modal.color_panel_open && modal.editing_item_id.is_none(), |overlay| {
                 overlay.child(
-                    h_flex()
-                        .id("hud-quick-note-palette-panel")
-                        .test_support()
-                        .absolute()
-                        .top(px(46.))
-                        .right(px(48.))
-                        .px(px(8.))
-                        .py(px(7.))
-                        .gap(px(7.))
-                        .rounded(px(99.))
-                        .bg(palette.drawer_bg)
-                        .border_1()
-                        .border_color(palette.input_border)
-                        .shadow(palette.drawer_shadows())
+                    h_flex().id("hud-quick-note-palette-panel").test_support().absolute().top(px(40.)).right(px(40.))
+                        .px(px(8.)).py(px(7.)).gap(px(7.)).rounded(px(RADIUS_LG)).bg(palette.drawer_bg)
+                        .border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
                         .children(QuickNoteThemeId::ALL.into_iter().map(|theme_id| {
                             let is_active = modal.theme == theme_id;
                             let check_fg = palette.quick_note_check_fg(theme_id);
-                            div()
-                                .id(("quick-note-dot", theme_id as usize))
-                                .test_support()
-                                .w(px(20.))
-                                .h(px(20.))
-                                .rounded(px(99.))
-                                .bg(theme_id.swatch(palette.is_dark))
-                                .border_1()
-                                .border_color(if is_active { palette.accent } else { palette.hairline })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
+                            div().id(("quick-note-dot", theme_id as usize)).test_support().w(px(18.)).h(px(18.)).rounded(px(RADIUS_PILL))
+                                .bg(theme_id.swatch(palette.is_dark)).border_1()
+                                .border_color(if is_active { palette.accent_focus_border() } else { palette.input_border })
+                                .flex().items_center().justify_center().cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.last_quick_note_theme = theme_id;
                                     let bg_str = theme_id.id().to_string();
-                                    this.presenter.update_ui_prefs_async(move |prefs| {
-                                        prefs.quick_note_bg = Some(bg_str);
-                                    });
-                                    if let Some(m) = this.quick_note_modal.as_mut() {
-                                        m.theme = theme_id;
-                                        m.color_panel_open = false;
-                                    }
+                                    this.presenter.update_ui_prefs_async(move |prefs| { prefs.quick_note_bg = Some(bg_str); });
+                                    if let Some(m) = this.quick_note_modal.as_mut() { m.theme = theme_id; m.color_panel_open = false; }
                                     cx.notify();
                                 }))
-                                .when(is_active, |dot| dot.child(lucide_icon("check", 11.0, check_fg)))
+                                .when(is_active, |dot| dot.child(lucide_icon("check", 10.5, check_fg)))
                         })),
                 )
             })
-            .with_animation(
-                "hud-quick-note-anim",
-                Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
-                |el, d| el.opacity(0.35 + 0.65 * d),
-            )
+            .with_animation("hud-quick-note-anim", Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d))
     }
 }
 
@@ -544,7 +367,7 @@ pub(crate) fn render_highlighted_text(
                 let base = div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .rounded(px(3.))
+                    .rounded(px(RADIUS_XS))
                     .px(px(1.5))
                     .bg(hi_bg)
                     .text_color(accent)
@@ -613,10 +436,10 @@ pub(crate) fn render_rich_card_body(
             .child(lucide_icon(icon, 13.0, palette.accent))
             .child(name_el)
             .when_some(f.primary_ext.clone(), |r, ext| {
-                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(ext))
+                r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(ext))
             })
             .when(f.total_count > 1, |r| {
-                r.child(div().flex_shrink_0().px(px(5.)).py(px(0.5)).rounded(px(99.)).bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).child(format!("+{}", f.total_count - 1)))
+                r.child(div().flex_shrink_0().px(px(5.)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).child(format!("+{}", f.total_count - 1)))
             })
             .into_any_element();
     }
@@ -643,7 +466,7 @@ pub(crate) fn render_rich_card_body(
         .when_some(card.color_swatch.as_ref(), |row, swatch| row.child(render_swatch_chip(swatch, cx)))
         .child(text_el)
         .when_some(card.code_language.clone(), |r, lang| {
-            r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
+            r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(RADIUS_PILL)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
         })
         .into_any_element()
 }
@@ -656,7 +479,7 @@ pub(crate) fn render_swatch_chip(swatch: &ColorSwatch, cx: &App) -> impl IntoEle
     div()
         .w(px(13.))
         .h(px(13.))
-        .rounded(px(99.))
+        .rounded(px(RADIUS_PILL))
         .border_1()
         .border_color(cx.theme().border)
         .bg(swatch_to_hsla(swatch))
@@ -670,20 +493,12 @@ pub(crate) fn render_shortcut_help_overlay(
     cx: &mut Context<QollectHudView>,
 ) -> impl IntoElement {
     let rows = qollect_presenter::i18n::hud::shortcut_help_rows(locale);
-    div()
-        .id("hud-shortcut-help-backdrop")
-        .test_support()
-        .key_context(HUD_QUICK_NOTE_CONTEXT)
-        .occlude()
-        .absolute()
-        .inset_0()
-        .size_full()
-        .rounded(px(corner_r))
-        .bg(palette.modal_scrim())
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(14.))
+    let close_btn = modal_close_btn("btn-shortcut-help-close", None, palette).on_click(cx.listener(|t, _, w, cx| {
+        t.shortcut_help_open = false;
+        t.focus_root(w, cx);
+        cx.notify();
+    }));
+    modal_backdrop("hud-shortcut-help-backdrop", corner_r, palette)
         .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| {
             cx.stop_propagation();
             t.shortcut_help_open = false;
@@ -697,49 +512,9 @@ pub(crate) fn render_shortcut_help_overlay(
             cx.notify();
         }))
         .child(
-            v_flex()
-                .w_full()
-                .max_w(px(330.))
-                .p(px(12.))
+            modal_card("hud-shortcut-help-card", 330.0, palette)
                 .gap(px(5.))
-                .rounded(px(12.))
-                .bg(palette.drawer_bg)
-                .border_1()
-                .border_color(palette.input_border)
-                .shadow(palette.drawer_shadows())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex()
-                        .w_full()
-                        .pb(px(3.))
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(lucide_icon("keyboard", 13.5, palette.accent))
-                                .child(div().text_size(px(12.5)).font_medium().text_color(palette.text_primary).child(hud_text(locale).title_shortcut_help)),
-                        )
-                        .child(
-                            div()
-                                .id("btn-shortcut-help-close")
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded(px(99.))
-                                .bg(palette.chip_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|t, _, w, cx| {
-                                    t.shortcut_help_open = false;
-                                    t.focus_root(w, cx);
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon("x", 11.5, palette.text_secondary)),
-                        ),
-                )
+                .child(modal_header("keyboard", hud_text(locale).title_shortcut_help, close_btn, palette))
                 .children(rows.into_iter().map(|(k, desc)| {
                     h_flex()
                         .w_full()
@@ -747,11 +522,11 @@ pub(crate) fn render_shortcut_help_overlay(
                         .items_center()
                         .py(px(1.5))
                         .gap(px(8.))
-                        .child(div().text_size(px(11.)).text_color(palette.text_secondary).child(desc))
+                        .child(div().text_size(px(TEXT_META)).text_color(palette.text_secondary).child(desc))
                         .child(
                             Kbd::label(k)
                                 .flex_shrink_0()
-                                .text_size(px(10.5))
+                                .text_size(px(TEXT_MICRO))
                                 .bg(palette.chip_bg)
                                 .border_color(palette.input_border)
                                 .text_color(palette.text_primary),

@@ -83,6 +83,36 @@ impl ConfigRepository {
         Ok(())
     }
 
+    /// Load a raw JSON/text value stored under `key` in `app_config` (no encryption envelope).
+    pub async fn load_raw_config_value(&self, key: &str) -> Result<Option<String>, sqlx::Error> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM app_config WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(v,)| v))
+    }
+
+    /// Save a raw JSON/text value under `key` in `app_config` (no encryption envelope).
+    pub async fn save_raw_config_value(&self, key: &str, value: &str) -> Result<(), sqlx::Error> {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            r#"
+            INSERT INTO app_config (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
+            "#,
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// 保存 AI 配置
     pub async fn save_ai_config(&self, config: &AIConfig) -> Result<(), sqlx::Error> {
         let value = encode_config_value(config, true)?;

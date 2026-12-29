@@ -2,16 +2,15 @@ pub mod icons;
 #[cfg(target_os = "windows")]
 mod win32;
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(target_os = "windows")]
 use parking_lot::Condvar;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::mpsc;
 
 use crate::hotkey::ParsedGlobalHotkey;
 pub use icons::{render_tray_icon_dib, TrayIconTheme};
@@ -41,6 +40,9 @@ pub enum TrayDaemonEvent {
     ToggleHud,
     ShowHud,
     HideHud,
+    HudShownSync { epoch: u64 },
+    HudHiddenSync { epoch: u64 },
+    SyncTray,
     TogglePauseRecording,
     OpenSettings,
     QuitApp,
@@ -161,14 +163,12 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
 }
 
 pub(crate) struct SharedDaemonState {
-    pub(crate) events: Mutex<VecDeque<TrayDaemonEvent>>,
-    pub(crate) event_notify: Arc<Notify>,
+    pub(crate) event_tx: mpsc::UnboundedSender<TrayDaemonEvent>,
+    pub(crate) event_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<TrayDaemonEvent>>,
     pub(crate) menu_snapshot: Mutex<TrayMenuSnapshot>,
     pub(crate) desired_hotkey: Mutex<Option<ParsedGlobalHotkey>>,
     pub(crate) hotkey_registered: AtomicBool,
     pub(crate) stopped: AtomicBool,
-    #[cfg(target_os = "windows")]
-    pub(crate) rebind_reply: (Mutex<Option<Result<(), String>>>, Condvar),
     #[cfg(target_os = "windows")]
     pub(crate) shutdown_done: (Mutex<bool>, Condvar),
     #[cfg(target_os = "windows")]
@@ -182,8 +182,7 @@ pub(crate) struct SharedDaemonState {
 impl SharedDaemonState {
     pub(crate) fn enqueue_event(&self, event: TrayDaemonEvent) {
         if !self.stopped.load(Ordering::SeqCst) {
-            self.events.lock().push_back(event);
-            self.event_notify.notify_one();
+            let _ = self.event_tx.send(event);
         }
     }
 }
@@ -234,15 +233,14 @@ impl TrayDaemonHandle {
         instance_key: Option<&str>,
     ) -> Self {
         let _ = instance_key;
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(SharedDaemonState {
-            events: Mutex::new(VecDeque::with_capacity(16)),
-            event_notify: Arc::new(Notify::new()),
+            event_tx,
+            event_rx: tokio::sync::Mutex::new(event_rx),
             menu_snapshot: Mutex::new(initial_snapshot),
             desired_hotkey: Mutex::new(initial_hotkey),
             hotkey_registered: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
-            #[cfg(target_os = "windows")]
-            rebind_reply: (Mutex::new(None), Condvar::new()),
             #[cfg(target_os = "windows")]
             shutdown_done: (Mutex::new(false), Condvar::new()),
             #[cfg(target_os = "windows")]
@@ -272,16 +270,15 @@ impl TrayDaemonHandle {
         initial_snapshot: TrayMenuSnapshot,
     ) -> Self {
         let has_hk = initial_hotkey.is_some();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(SharedDaemonState {
-                events: Mutex::new(VecDeque::with_capacity(16)),
-                event_notify: Arc::new(Notify::new()),
+                event_tx,
+                event_rx: tokio::sync::Mutex::new(event_rx),
                 menu_snapshot: Mutex::new(initial_snapshot),
                 desired_hotkey: Mutex::new(initial_hotkey),
                 hotkey_registered: AtomicBool::new(has_hk),
                 stopped: AtomicBool::new(false),
-                #[cfg(target_os = "windows")]
-                rebind_reply: (Mutex::new(None), Condvar::new()),
                 #[cfg(target_os = "windows")]
                 shutdown_done: (Mutex::new(true), Condvar::new()),
                 #[cfg(target_os = "windows")]
@@ -298,12 +295,31 @@ impl TrayDaemonHandle {
         self.inner.enqueue_event(event);
     }
 
-    pub fn event_notifier(&self) -> Arc<Notify> {
-        Arc::clone(&self.inner.event_notify)
+    pub async fn recv_event(&self) -> Option<TrayDaemonEvent> {
+        let mut rx = self.inner.event_rx.lock().await;
+        rx.recv().await
+    }
+
+    pub(crate) fn event_sender(&self) -> mpsc::UnboundedSender<TrayDaemonEvent> {
+        self.inner.event_tx.clone()
+    }
+
+    pub(crate) fn sync_registered_hotkey_state(
+        &self,
+        active: Option<ParsedGlobalHotkey>,
+        update_desired: bool,
+    ) {
+        self.inner
+            .hotkey_registered
+            .store(active.is_some(), Ordering::SeqCst);
+        if update_desired {
+            *self.inner.desired_hotkey.lock() = active;
+        }
+        self.inner.enqueue_event(TrayDaemonEvent::SyncTray);
     }
 
     pub fn wake_coordinator(&self) {
-        self.inner.event_notify.notify_one();
+        self.inner.enqueue_event(TrayDaemonEvent::SyncTray);
     }
 
     pub fn request_graceful_quit(&self) {
@@ -311,8 +327,13 @@ impl TrayDaemonHandle {
     }
 
     pub fn drain_events(&self) -> Vec<TrayDaemonEvent> {
-        let mut q = self.inner.events.lock();
-        q.drain(..).collect()
+        let mut out = Vec::new();
+        if let Ok(mut rx) = self.inner.event_rx.try_lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
     }
 
     pub fn current_menu_snapshot(&self) -> TrayMenuSnapshot {
@@ -371,44 +392,32 @@ impl TrayDaemonHandle {
         let has_hk = next_hotkey.is_some();
         #[cfg(target_os = "windows")]
         {
-            if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {
-                let mut reply = self.inner.rebind_reply.0.lock();
-                *reply = None;
-                *self.inner.desired_hotkey.lock() = next_hotkey;
-                win32::post_helper_command(&self.inner, win32::WM_APP_REBIND_HOTKEY);
-                let deadline = Instant::now() + Duration::from_millis(600);
-                while reply.is_none() {
-                    if self
-                        .inner
-                        .rebind_reply
-                        .1
-                        .wait_until(&mut reply, deadline)
-                        .timed_out()
-                    {
-                        break;
+            if crate::window_ctl::registered_hud_hwnd() != 0 {
+                let is_zh = self
+                    .inner
+                    .menu_snapshot
+                    .lock()
+                    .language
+                    .to_ascii_lowercase()
+                    .starts_with("zh");
+                return match crate::window_ctl::rebind_hud_hotkey(next_hotkey.clone(), is_zh) {
+                    Ok(()) => {
+                        *self.inner.desired_hotkey.lock() = next_hotkey;
+                        self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
+                        self.inner.enqueue_event(TrayDaemonEvent::SyncTray);
+                        Ok(())
                     }
-                }
-                let result = reply.take().unwrap_or_else(|| {
-                    let is_zh = self
-                        .inner
-                        .menu_snapshot
-                        .lock()
-                        .language
-                        .to_ascii_lowercase()
-                        .starts_with("zh");
-                    Err(if is_zh {
-                        "快捷键应用超时，请关闭托盘菜单后重试".to_string()
-                    } else {
-                        "Shortcut update timed out. Close the tray menu and retry.".to_string()
-                    })
-                });
-                self.inner.event_notify.notify_one();
-                return result;
+                    Err(err) => {
+                        let active = crate::window_ctl::active_hud_hotkey();
+                        self.sync_registered_hotkey_state(active, true);
+                        Err(err)
+                    }
+                };
             }
         }
         *self.inner.desired_hotkey.lock() = next_hotkey;
         self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
-        self.inner.event_notify.notify_one();
+        self.inner.enqueue_event(TrayDaemonEvent::SyncTray);
         Ok(())
     }
 
@@ -417,7 +426,8 @@ impl TrayDaemonHandle {
             return;
         }
         self.inner.hotkey_registered.store(false, Ordering::SeqCst);
-        self.inner.event_notify.notify_waiters();
+        crate::window_ctl::unregister_hud_hotkey();
+        let _ = self.inner.event_tx.send(TrayDaemonEvent::SyncTray);
         #[cfg(target_os = "windows")]
         {
             if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {

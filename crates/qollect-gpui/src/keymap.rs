@@ -35,6 +35,9 @@ actions!(
         HudJumpYesterday,
         HudJumpLast7Days,
         HudJumpOlder,
+        HudQuickPaste1, HudQuickPaste2, HudQuickPaste3,
+        HudQuickPaste4, HudQuickPaste5, HudQuickPaste6,
+        HudQuickPaste7, HudQuickPaste8, HudQuickPaste9,
     ]
 );
 
@@ -53,7 +56,7 @@ pub fn register_hud_keybindings(cx: &mut App) {
     let quick_tag_chord = if is_mac { "cmd-t" } else { "ctrl-t" };
     let save_note_chord = if is_mac { "cmd-enter" } else { "ctrl-enter" };
 
-    cx.bind_keys([
+    let base_bindings = [
         // Quick Note / Modal bindings (`Ctrl+Enter` save/send, `Esc` dismiss)
         KeyBinding::new(save_note_chord, HudSaveQuickNote, Some(HUD_QUICK_NOTE_CONTEXT)),
         KeyBinding::new(save_note_chord, HudSaveQuickNote, Some(QUICK_NOTE_INPUT_CASCADE)),
@@ -82,9 +85,7 @@ pub fn register_hud_keybindings(cx: &mut App) {
         KeyBinding::new(merge_paste_chord, HudConfirmMergePaste, Some(HUD_NON_INPUT_CONTEXT)),
         KeyBinding::new("alt-f", HudToggleFavorite, Some(HUD_NON_INPUT_CONTEXT)),
         KeyBinding::new("delete", HudDeleteCard, Some(HUD_NON_INPUT_CONTEXT)),
-        KeyBinding::new("backspace", HudDeleteCard, Some(HUD_NON_INPUT_CONTEXT)),
         KeyBinding::new("f2", HudQuickNote, Some(HUD_NON_INPUT_CONTEXT)),
-        KeyBinding::new("t", HudQuickTag, Some(HUD_NON_INPUT_CONTEXT)),
         KeyBinding::new("alt-t", HudQuickTag, Some(HUD_NON_INPUT_CONTEXT)),
         KeyBinding::new(quick_tag_chord, HudQuickTag, Some(HUD_NON_INPUT_CONTEXT)),
         KeyBinding::new(toggle_mini_chord, HudToggleDensity, Some(HUD_NON_INPUT_CONTEXT)),
@@ -119,5 +120,17 @@ pub fn register_hud_keybindings(cx: &mut App) {
         KeyBinding::new("alt-2", HudJumpYesterday, Some(SEARCH_INPUT_CASCADE)),
         KeyBinding::new("alt-3", HudJumpLast7Days, Some(SEARCH_INPUT_CASCADE)),
         KeyBinding::new("alt-4", HudJumpOlder, Some(SEARCH_INPUT_CASCADE)),
-    ]);
+    ];
+    let mut bindings = base_bindings.to_vec();
+    macro_rules! bind_qp { ($($c_win:literal, $c_mac:literal => $a:ident),+ $(,)?) => { $(
+        let c = if is_mac { $c_mac } else { $c_win };
+        bindings.push(KeyBinding::new(c, $a, Some(HUD_KEY_CONTEXT)));
+        bindings.push(KeyBinding::new(c, $a, Some(SEARCH_INPUT_CASCADE)));
+    )+ }; }
+    bind_qp!(
+        "ctrl-1", "cmd-1" => HudQuickPaste1, "ctrl-2", "cmd-2" => HudQuickPaste2, "ctrl-3", "cmd-3" => HudQuickPaste3,
+        "ctrl-4", "cmd-4" => HudQuickPaste4, "ctrl-5", "cmd-5" => HudQuickPaste5, "ctrl-6", "cmd-6" => HudQuickPaste6,
+        "ctrl-7", "cmd-7" => HudQuickPaste7, "ctrl-8", "cmd-8" => HudQuickPaste8, "ctrl-9", "cmd-9" => HudQuickPaste9
+    );
+    cx.bind_keys(bindings);
 }

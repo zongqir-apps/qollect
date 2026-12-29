@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::actions::{PresenterAction, ShellEffect};
 use crate::error::{PresenterError, PresenterResult};
 use crate::i18n::errors::ErrorMessageKey;
-use crate::model::{UiLayoutPrefs, ViewSnapshot, load_ui_layout_prefs, update_ui_layout_prefs};
+use crate::model::{UiLayoutPrefs, ViewSnapshot};
 use crate::presenter::{PreparedShareModal, QollectPresenter};
 use crate::settings::SettingsPresenter;
 
@@ -20,6 +20,19 @@ pub async fn wait_either<F1: Future, F2: Future>(f1: F1, f2: F2) {
     tokio::select! {
         _ = &mut f1 => {}
         _ = &mut f2 => {}
+    }
+}
+
+pub async fn wait_event_or_watch<T, F1, F2>(f1: F1, f2: F2) -> Option<T>
+where
+    F1: Future<Output = Option<T>>,
+    F2: Future<Output = ()>,
+{
+    tokio::pin!(f1);
+    tokio::pin!(f2);
+    tokio::select! {
+        ev = &mut f1 => ev,
+        _ = &mut f2 => None,
     }
 }
 
@@ -146,17 +159,16 @@ impl QollectPresenter {
     }
 
     pub fn load_ui_prefs(&self) -> UiLayoutPrefs {
-        load_ui_layout_prefs(self.manager().data_dir())
+        self.ui_prefs.read().clone()
     }
 
-    pub fn update_ui_prefs_async(&self, mutate: impl FnOnce(&mut UiLayoutPrefs) + Send + 'static) {
-        let dir = self.manager().data_dir().to_path_buf();
-        qollect_core::async_rt::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                update_ui_layout_prefs(&dir, mutate);
-            })
-            .await;
-        });
+    pub fn update_ui_prefs_async(&self, mutate: impl FnOnce(&mut UiLayoutPrefs)) {
+        let updated = {
+            let mut prefs = self.ui_prefs.write();
+            mutate(&mut prefs);
+            prefs.clone()
+        };
+        self.persist_ui_prefs_in_background(updated);
     }
 
     pub fn is_paused(&self) -> bool {

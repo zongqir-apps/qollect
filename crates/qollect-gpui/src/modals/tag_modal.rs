@@ -11,8 +11,9 @@ use gpui_kit::{
 };
 use qollect_presenter::{Locale, TagFacet, hud_text};
 
-use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HUD_TAG_FILTER_CONTEXT, HudSaveQuickNote, HudSmartEscape};
-use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
+use crate::keymap::{HUD_TAG_FILTER_CONTEXT, HudSaveQuickNote, HudSmartEscape};
+use crate::modals::{field_input_box, modal_backdrop, modal_card, modal_close_btn, modal_header};
+use crate::theme::{MacHudPalette, RADIUS_PILL, RADIUS_SM, TEXT_CONTROL, TEXT_MICRO, lucide_icon, rect_action_btn};
 
 /// Split raw DB tag (`"AI:沟通技巧"` or `"工作"`) into `(clean_label, is_ai)`.
 pub fn parse_display_tag(raw: &str) -> (&str, bool) {
@@ -128,70 +129,58 @@ where
         .take(suggested_cap)
         .collect();
     let (on_bg, on_esc, on_ctrl_enter, on_x, on_ai, on_save) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
+    let close_btn = modal_close_btn("btn-overlay-cancel", Some(h.tip_close_esc), palette)
+        .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, TagPickerEvent::Close, w, cx); }));
 
-    div().id("hud-quick-overlay").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full()
-        .rounded(px(corner_r))
-        .bg(palette.modal_scrim())
-        .flex().items_center().justify_center().px(px(14.))
+    modal_backdrop("hud-quick-overlay", corner_r, palette)
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, TagPickerEvent::Close, w, cx); }))
         .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| { cx.stop_propagation(); on_ctrl_enter(v, TagPickerEvent::Save, w, cx); }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, TagPickerEvent::Close, w, cx); }))
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
-            v_flex().w_full().max_w(px(330.)).p(px(12.)).gap(px(8.)).rounded(px(12.))
-                .bg(palette.drawer_bg).border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex().w_full().items_center().justify_between()
-                        .child(h_flex().items_center().gap(px(5.)).child(lucide_icon("tag", 12.5, palette.accent)).child(div().text_size(px(12.)).font_medium().text_color(palette.text_primary).child(title)))
-                        .child(div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(99.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_close_esc))
-                            .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, TagPickerEvent::Close, w, cx); }))
-                            .child(lucide_icon("x", 11.5, palette.text_secondary))),
-                )
+            modal_card("hud-tag-modal-card", 330.0, palette)
+                .child(modal_header("tag", title, close_btn, palette))
                 .when(!picker.selected_tags.is_empty(), |col| {
                     col.child(h_flex().w_full().flex_wrap().gap(px(4.)).children(picker.selected_tags.iter().enumerate().map(|(ix, t)| {
                         let (rem, cb) = (t.clone(), on_event.clone());
-                        h_flex().id(("tag-picked", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(99.))
-                            .bg(palette.accent_soft_bg).text_size(px(12.)).text_color(palette.accent).cursor_pointer()
+                        h_flex().id(("tag-picked", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
+                            .bg(palette.accent_soft_bg).text_size(px(TEXT_CONTROL)).text_color(palette.accent).cursor_pointer()
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, TagPickerEvent::ToggleTag(rem.clone()), w, cx); }))
                             .child(t.clone()).child(lucide_icon("x", 9.5, palette.accent))
                     })))
                 })
-                .child(div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.)).bg(palette.input_bg).border_1().border_color(palette.input_border).flex().items_center()
-                    .child(Input::new(&picker.input).id("hud-overlay-input").aria_label(h.tag_title_single).appearance(false).bordered(false).w_full()))
+                .child(field_input_box(&picker.input, "hud-overlay-input", Some(h.tag_title_single), palette))
                 .when(!picker.ai_candidates.is_empty(), |col| {
                     col.child(h_flex().w_full().flex_wrap().items_center().gap(px(4.)).child(lucide_icon("sparkles", 11.0, palette.accent))
                         .children(picker.ai_candidates.iter().enumerate().map(|(ix, ai)| {
                             let (p, cb) = (ai.clone(), on_event.clone());
-                            h_flex().id(("tag-ai-cand", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(99.))
-                                .bg(palette.chip_bg).border_1().border_color(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.text_secondary).cursor_pointer()
+                            h_flex().id(("tag-ai-cand", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
+                                .bg(palette.input_bg).border_1().border_color(palette.hairline).text_size(px(TEXT_MICRO)).text_color(palette.text_secondary).cursor_pointer()
                                 .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, TagPickerEvent::PromoteAiTag(p.clone()), w, cx); }))
-                                .child(lucide_icon("plus", 9.0, palette.accent)).child(ai.clone())
+                                .child(lucide_icon("sparkles", 9.0, palette.text_tertiary)).child(ai.clone())
                         })))
                 })
                 .when(!suggested.is_empty(), |col| {
                     col.child(h_flex().id("tag-picker-suggest-scroll").w_full().max_h(px(108.)).overflow_y_scroll().flex_wrap().gap(px(4.)).children(suggested.into_iter().enumerate().map(|(ix, f)| {
                         let active = picker.selected_tags.iter().any(|t| t.eq_ignore_ascii_case(&f.tag));
                         let (tv, cb) = (f.tag.clone(), on_event.clone());
-                        h_flex().id(("tag-suggest", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(99.))
+                        h_flex().id(("tag-suggest", ix)).px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
                             .bg(if active { palette.accent_soft_bg } else { palette.chip_bg })
-                            .text_size(px(10.5)).text_color(if active { palette.accent } else { palette.text_secondary }).cursor_pointer()
+                            .text_size(px(TEXT_MICRO)).text_color(if active { palette.accent } else { palette.text_secondary }).cursor_pointer()
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, TagPickerEvent::ToggleTag(tv.clone()), w, cx); }))
                             .when(f.is_ai_only, |r| r.child(lucide_icon("sparkles", 9.0, palette.text_tertiary)))
-                            .child(f.tag.clone()).child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
+                            .child(f.tag.clone()).child(div().text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(f.count.to_string()))
                     })))
                 })
                 .child(
                     h_flex().w_full().items_center().justify_between().pt(px(2.))
                         .child(div().when(can_ai, |w| w.child(
-                            div().id("btn-tag-ai-gen").w(px(26.)).h(px(26.)).rounded(px(7.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer()
+                            div().id("btn-tag-ai-gen").w(px(26.)).h(px(26.)).rounded(px(RADIUS_SM)).flex().items_center().justify_center().cursor_pointer()
+                                .hover(|s| s.bg(palette.hover_pill_bg))
                                 .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_ai(v, TagPickerEvent::TriggerAiAutoTag, w, cx); }))
-                                .child(lucide_icon("sparkles", 12.5, palette.accent)),
+                                .child(lucide_icon("sparkles", 13.0, palette.icon_muted)),
                         )))
-                        .child(div().id("btn-overlay-save").test_support().h(px(26.)).px(px(14.)).rounded(px(99.)).bg(palette.accent)
-                            .flex().items_center().justify_center().cursor_pointer()
-                            .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_save(v, TagPickerEvent::Save, w, cx); }))
-                            .child(lucide_icon("check", 13.0, palette.text_on_accent))),
+                        .child(rect_action_btn("btn-overlay-save", h.btn_save, true, palette).h(px(26.)).px(px(12.))
+                            .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_save(v, TagPickerEvent::Save, w, cx); }))),
                 )
                 .with_animation(
                     "hud-tag-card-anim",
@@ -221,17 +210,17 @@ where
     v_flex().id("hud-tag-filter-panel").key_context(HUD_TAG_FILTER_CONTEXT).w_full().px(px(12.)).pb(px(7.)).gap(px(5.))
         .child(
             h_flex().w_full().items_center().gap(px(5.))
-                .child(h_flex().flex_1().min_w_0().h(px(24.)).px(px(7.)).gap(px(4.)).items_center().rounded(px(6.)).bg(palette.input_bg).border_1().border_color(palette.input_border)
+                .child(h_flex().flex_1().min_w_0().h(px(24.)).px(px(7.)).gap(px(4.)).items_center().rounded(px(RADIUS_SM)).bg(palette.input_bg).border_1().border_color(palette.input_border)
                     .child(lucide_icon("search", 10.5, palette.text_tertiary))
                     .child(Input::new(search_input).id("hud-tag-filter-search").appearance(false).bordered(false).w_full()))
-                .child(div().id("btn-tag-match-mode").h(px(24.)).px(px(6.)).rounded(px(6.))
+                .child(div().id("btn-tag-match-mode").h(px(24.)).px(px(6.)).rounded(px(RADIUS_SM))
                     .bg(if tag_match_all { palette.accent_soft_bg } else { palette.chip_bg })
-                    .text_size(px(10.5)).font_medium().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })
+                    .text_size(px(TEXT_MICRO)).font_medium().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })
                     .flex().items_center().justify_center().cursor_pointer()
                     .on_click(cx.listener(move |v, _, w, cx| on_mode(v, TagFilterEvent::ToggleMatchMode, w, cx)))
                     .child(if tag_match_all { "AND" } else { "OR" }))
                 .when(!selected_tags.is_empty(), |r| r.child(
-                    div().id("btn-tag-clear-all").w(px(24.)).h(px(24.)).rounded(px(6.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer()
+                    div().id("btn-tag-clear-all").w(px(24.)).h(px(24.)).rounded(px(RADIUS_SM)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer()
                         .on_click(cx.listener(move |v, _, w, cx| on_clear(v, TagFilterEvent::ClearTags, w, cx)))
                         .child(lucide_icon("x", 11.0, palette.text_secondary)),
                 )),
@@ -241,13 +230,13 @@ where
                 .children(visible.into_iter().enumerate().map(|(ix, f)| {
                     let selected = selected_tags.iter().any(|t| t.eq_ignore_ascii_case(&f.tag));
                     let (ts, cb) = (f.tag.clone(), on_event.clone());
-                    h_flex().id(("filter-tag", ix)).test_support().px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(99.))
+                    h_flex().id(("filter-tag", ix)).test_support().px(px(7.)).py(px(2.)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
                         .bg(if selected { palette.accent_soft_bg } else { palette.chip_bg })
-                        .border_1().border_color(if selected { palette.accent } else { palette.hairline })
-                        .text_size(px(10.5)).text_color(if selected { palette.accent } else { palette.text_secondary }).cursor_pointer()
+                        .border_1().border_color(if selected { palette.accent_focus_border() } else { palette.hairline })
+                        .text_size(px(TEXT_MICRO)).text_color(if selected { palette.accent } else { palette.text_secondary }).cursor_pointer()
                         .on_click(cx.listener(move |v, _, w, cx| cb(v, TagFilterEvent::ToggleTag(ts.clone()), w, cx)))
                         .when(f.is_ai_only, |r| r.child(lucide_icon("sparkles", 9.0, if selected { palette.accent } else { palette.text_tertiary })))
-                        .child(f.tag.clone()).child(div().text_size(px(10.5)).text_color(palette.text_tertiary).child(f.count.to_string()))
+                        .child(f.tag.clone()).child(div().text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(f.count.to_string()))
                 })),
         )
         .into_any_element()

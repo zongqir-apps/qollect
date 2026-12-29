@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, MouseButton, Window, div, px};
 use qollect_presenter::{Locale, PasteQueueMode, hud_text};
 
-use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
+use crate::theme::{MacHudPalette, RADIUS_PILL, RADIUS_SM, lucide_icon, text_tooltip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiSelectBarEvent {
@@ -44,7 +44,7 @@ where
             else if primary { (palette.accent, palette.text_on_accent) }
             else { (palette.chip_bg, palette.text_primary) };
         h_flex().id(id).h(px(24.)).px(px(if badge.is_some() { 7. } else { 6. })).gap(px(3.)).items_center().justify_center()
-            .rounded(px(6.)).bg(bg).cursor_pointer().tooltip(text_tooltip(tip))
+            .rounded(px(RADIUS_SM)).bg(bg).cursor_pointer().tooltip(text_tooltip(tip))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, ev, w, cx); }))
             .child(lucide_icon(icon, 12.5, fg))
@@ -58,7 +58,7 @@ where
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex().items_center().gap(px(4.))
-                .child(div().min_w(px(22.)).h(px(22.)).px(px(6.)).rounded(px(99.)).bg(palette.accent_soft_bg)
+                .child(div().min_w(px(22.)).h(px(22.)).px(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent_soft_bg)
                     .flex().items_center().justify_center().text_size(px(12.)).font_medium().text_color(palette.accent)
                     .child(selected_count.to_string()))
                 .child(btn("btn-ms-merge", "copy", h.ms_merge_paste, None, true, false, MultiSelectBarEvent::MergePaste, on_event.clone(), cx))

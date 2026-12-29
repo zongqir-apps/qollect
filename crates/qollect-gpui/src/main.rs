@@ -18,10 +18,10 @@ use gpui_kit::{
 };
 use qollect_gpui::{
     BootstrappedRuntime, HudShellHost, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX,
-    MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, QollectHudView,
-    SettingsRuntimeHandles, TrayDaemonHandle, TrayMenuSnapshot, attach_resident_daemon_coordinator,
-    register_hud_keybindings, resolve_default_app_data_dir, resolve_startup_hotkey,
-    window_size_for_density,
+    MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, NativeSystemIntegrationPort,
+    QollectHudView, SettingsRuntimeHandles, TrayDaemonHandle, TrayMenuSnapshot,
+    attach_resident_daemon_coordinator, register_hud_keybindings, resolve_default_app_data_dir,
+    resolve_startup_hotkey, window_size_for_density,
 };
 
 fn main() {
@@ -77,9 +77,15 @@ fn main() {
         Some(&instance_key),
     );
 
+    presenter.set_system_port(Arc::new(NativeSystemIntegrationPort::new(Some(
+        tray_daemon.clone(),
+    ))));
+    if !initial_visible {
+        presenter.arm_idle_memory_trim();
+    }
+
     let native_host = NativeShellHost::new(Arc::clone(&presenter), initial_visible);
-    let settings_handles =
-        SettingsRuntimeHandles::new(Arc::clone(&presenter), Some(tray_daemon.clone()));
+    let settings_handles = SettingsRuntimeHandles::new(Arc::clone(&presenter));
     settings_handles.enable_auto_update_check();
 
     // Register PuHuiTi 3 into Windows' per-user OS font table BEFORE DirectWrite initializes
@@ -89,7 +95,7 @@ fn main() {
     let initial_theme_mode = startup_cfg.theme_mode.clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(qollect_gpui::QollectAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             qollect_gpui::theme::register_bundled_fonts(cx);

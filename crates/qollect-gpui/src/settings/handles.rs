@@ -9,7 +9,6 @@ use gpui_kit::{
     WindowKind, WindowOptions, px, size,
 };
 use parking_lot::Mutex;
-use qollect_host::TrayDaemonHandle;
 use qollect_presenter::{
     QollectPresenter, SettingsPresenter, UpdateCheckResult, UpdateManifestDto,
 };
@@ -20,7 +19,6 @@ use super::{SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsWindowView};
 pub struct SettingsRuntimeHandles {
     pub presenter: Arc<QollectPresenter>,
     settings: SettingsPresenter,
-    pub tray_daemon: Option<TrayDaemonHandle>,
     available_update: Arc<Mutex<Option<UpdateManifestDto>>>,
     active_window: Arc<Mutex<Option<AnyWindowHandle>>>,
     opening: Arc<AtomicBool>,
@@ -30,15 +28,11 @@ pub struct SettingsRuntimeHandles {
 }
 
 impl SettingsRuntimeHandles {
-    pub fn new(
-        presenter: Arc<QollectPresenter>,
-        tray_daemon: Option<TrayDaemonHandle>,
-    ) -> Self {
+    pub fn new(presenter: Arc<QollectPresenter>) -> Self {
         let settings = presenter.settings();
         Self {
             presenter,
             settings,
-            tray_daemon,
             available_update: Arc::new(Mutex::new(None)),
             active_window: Arc::new(Mutex::new(None)),
             opening: Arc::new(AtomicBool::new(false)),

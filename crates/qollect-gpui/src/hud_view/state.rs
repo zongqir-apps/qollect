@@ -82,6 +82,7 @@ impl QollectHudView {
                 if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
                     let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
                     let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
+                    self.shell_host.update_target_logical_size(cw, ch);
                     self.presenter.update_ui_prefs_async(move |prefs| {
                         prefs.normal_width = Some(cw);
                         prefs.normal_height = Some(ch);
@@ -98,6 +99,7 @@ impl QollectHudView {
                 }
                 WindowDensity::Mini => crate::host::window_size_for_density(WindowDensity::Mini),
             };
+            self.shell_host.update_target_logical_size(win_w, win_h);
             window.resize(size(px(win_w), px(win_h)));
             self.shell_host.clamp_to_work_area(win_w, win_h);
             self.last_shown_at = Instant::now();
@@ -159,6 +161,7 @@ impl QollectHudView {
                 if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
                     let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
                     let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
+                    self.shell_host.update_target_logical_size(cw, ch);
                     self.presenter.update_ui_prefs_async(move |prefs| {
                         prefs.normal_width = Some(cw);
                         prefs.normal_height = Some(ch);
@@ -218,6 +221,8 @@ impl QollectHudView {
             self.last_preview_source_text = next_preview_text.clone();
         }
         if !self.snapshot.is_panel_visible {
+            self.preview_sync_seq = self.preview_sync_seq.wrapping_add(1);
+            self.last_synced_preview_id = None;
             if !self.synced_preview_text.is_empty()
                 || !self.last_preview_source_text.is_empty()
                 || !self.preview_textarea.read(cx).value().is_empty()
@@ -228,14 +233,39 @@ impl QollectHudView {
                 self.last_preview_source_text.shrink_to_fit();
                 self.preview_textarea.update(cx, |ta, cx| ta.set_value("", window, cx));
             }
-        } else if self.expanded_preview_id.is_none() && next_preview_text != self.synced_preview_text {
-            self.synced_preview_text = next_preview_text.clone();
-            self.preview_textarea.update(cx, |ta, cx| {
-                ta.set_value(next_preview_text, window, cx);
-            });
+        } else if self.preview_drawer_open && self.expanded_preview_id.is_none() && next_preview_text != self.synced_preview_text {
+            let sync_now = self.synced_preview_text.is_empty() || next_preview_id == self.last_synced_preview_id;
+            self.preview_sync_seq = self.preview_sync_seq.wrapping_add(1);
+            let seq = self.preview_sync_seq;
+            if sync_now {
+                self.synced_preview_text = next_preview_text.clone();
+                self.last_synced_preview_id = next_preview_id;
+                self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_preview_text, window, cx));
+            } else {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(45)).await;
+                    let _ = this.update_in(cx, |v, w, cx| {
+                        if v.preview_sync_seq == seq && v.preview_drawer_open && v.snapshot.is_panel_visible && v.expanded_preview_id.is_none() {
+                            v.sync_preview_textarea_now(w, cx);
+                        }
+                    });
+                }).detach();
+            }
         }
 
         cx.notify();
+    }
+
+    pub(super) fn sync_preview_textarea_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_sync_seq = self.preview_sync_seq.wrapping_add(1);
+        let loc = self.locale();
+        let next_id = self.snapshot.preview.as_ref().map(|p| p.id.clone());
+        let next_text = self.snapshot.preview.as_ref().map(|p| resolve_preview_display_text(p, loc)).unwrap_or_default();
+        if next_text != self.synced_preview_text {
+            self.synced_preview_text = next_text.clone();
+            self.last_synced_preview_id = next_id;
+            self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_text, window, cx));
+        }
     }
 
     pub(super) fn execute_shell_effects(&mut self, effects: Vec<ShellEffect>, window: &mut Window, cx: &mut Context<Self>) {

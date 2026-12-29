@@ -10,7 +10,7 @@ use qollect_presenter::{PresenterAction, PreviewViewModel, TransformOption, emai
 
 use super::transform_rule_icon;
 use crate::hud_view::{QollectHudView, collapse_whitespace_snippet};
-use crate::theme::{MacHudPalette, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_LG, RADIUS_SM, lucide_icon};
 
 pub(super) struct DrawerToolbarParams {
     pub is_compact: bool,
@@ -102,6 +102,12 @@ impl QollectHudView {
                         if preview.user_note.is_some() { palette.accent } else { palette.icon_muted }, is_compact, palette,
                         cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickNote, window, cx)),
                     ))
+                    .when(preview.tags.is_empty() && preview.code_language.is_none(), |row| {
+                        row.child(self.render_icon_btn_sized(
+                            "btn-preview-tag", "tag", h.tip_preview_tag, false, palette.icon_muted, is_compact, palette,
+                            cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickTag, window, cx)),
+                        ))
+                    })
                     .child(self.render_icon_btn_sized(
                         "btn-preview-share", "qr-code", h.tip_share_qr, self.share_modal.is_some(),
                         if self.share_modal.is_some() { palette.accent } else { palette.icon_muted }, is_compact, palette,
@@ -170,7 +176,7 @@ impl QollectHudView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_btn = |id: (&'static str, usize), icon: &'static str, lbl: String, on_click: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>, cx: &mut Context<Self>| {
-            h_flex().id(id).w_full().h(px(26.)).px(px(8.)).gap(px(6.)).items_center().rounded(px(6.))
+            h_flex().id(id).w_full().h(px(26.)).px(px(8.)).gap(px(6.)).items_center().rounded(px(RADIUS_SM))
                 .cursor_pointer().text_size(px(11.5)).text_color(palette.text_primary)
                 .hover(|s| s.bg(palette.hover_pill_bg))
                 .on_click(cx.listener(move |t, _, w, cx| { t.more_actions_open = false; on_click(t, w, cx); cx.notify(); }))
@@ -181,12 +187,16 @@ impl QollectHudView {
         let loc = self.locale();
         let h = hud_text(loc);
         let mut rows: Vec<AnyElement> = Vec::new();
+        let has_tf_rows = !overflow_tfs.is_empty();
         for (ix, opt) in overflow_tfs.into_iter().enumerate() {
             let rule_id = opt.id;
             rows.push(menu_btn(
                 ("preview-more-tf", ix), transform_rule_icon(rule_id), qollect_presenter::i18n::hud::transform_menu_label(loc, &opt.label),
                 Box::new(move |t, w, cx| t.dispatch_intent(PresenterAction::PreviewAndCopyTransform { rule_id }, w, cx)), cx,
             ).into_any_element());
+        }
+        if has_tf_rows && is_compact {
+            rows.push(div().w_full().h(px(1.)).my(px(2.)).bg(palette.hairline).into_any_element());
         }
         if is_compact && can_ai_text {
             rows.push(menu_btn(
@@ -226,7 +236,7 @@ impl QollectHudView {
 
         v_flex().id("hud-preview-more-menu").occlude().absolute()
             .bottom(px(if is_compact { 38.0 } else { 42.0 })).right(px(8.))
-            .w(px(164.)).p(px(4.)).gap(px(1.)).rounded(px(9.))
+            .w(px(164.)).p(px(4.)).gap(px(1.)).rounded(px(RADIUS_LG))
             .bg(palette.drawer_bg).border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(rows)

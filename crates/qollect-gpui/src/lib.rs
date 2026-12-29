@@ -2,25 +2,16 @@
 
 extern crate gpui_kit as gpui;
 
-pub mod bootstrap;
+pub mod assets; pub use assets::QollectAssets;
+pub mod bootstrap; pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
 pub use modals::context_menu;
-pub mod host;
-pub mod hud_view;
-pub mod keymap;
+pub mod host; pub use host::{HudShellHost, IDLE_MEMORY_TRIM_DELAY, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, NativeSystemIntegrationPort, RecordingShellHost, attach_resident_daemon_coordinator, window_size_for_density};
+pub mod hud_view; pub use hud_view::QollectHudView;
+pub mod keymap; pub use keymap::{HUD_KEY_CONTEXT, register_hud_keybindings};
 pub mod modals;
 pub mod preview;
-pub mod settings;
+pub mod settings; pub use settings::SettingsRuntimeHandles;
 pub mod theme;
-
-pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
-pub use host::{
-    HudShellHost, IDLE_MEMORY_TRIM_DELAY, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX,
-    MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, RecordingShellHost,
-    attach_resident_daemon_coordinator, window_size_for_density,
-};
-pub use hud_view::QollectHudView;
-pub use keymap::{HUD_KEY_CONTEXT, register_hud_keybindings};
-pub use settings::SettingsRuntimeHandles;
 pub use qollect_host::{
     DEFAULT_TOGGLE_SHORTCUT, ParsedGlobalHotkey, TrayDaemonEvent, TrayDaemonHandle, TrayMenuLabels,
     TrayMenuSnapshot, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT, WIN32_MOD_SHIFT,
@@ -336,6 +327,19 @@ mod tests {
                         line_no + 1
                     );
                 }
+                assert!(
+                    !t.contains("rounded(px(99.))"),
+                    "Radius token violation ('rounded(px(99.))'; use RADIUS_PILL for tags/dots/FABs or RADIUS_MD for buttons) in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
+                assert!(
+                    !t.contains("border_color(palette.accent)")
+                        && !t.contains("border_color(p.accent)"),
+                    "Neon border violation ('border_color(accent)'; use accent_focus_border()) in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
             }
         };
 
@@ -363,7 +367,7 @@ mod tests {
             "HUD thin-shell budget exceeded: {hud_prod_lines} LOC >= {MAX_HUD_SHELL_NON_TEST_LOC} LOC"
         );
 
-        for subdir in ["settings", "modals", "preview"] {
+        for subdir in ["hud_view", "settings", "modals", "preview"] {
             let sub_path = src_dir.join(subdir);
             let mut sub_prod_lines = 0usize;
             for entry in std::fs::read_dir(&sub_path).expect("read qollect-gpui subdir") {
@@ -372,6 +376,21 @@ mod tests {
                 if path.extension().and_then(|s| s.to_str()) == Some("rs") {
                     let content = std::fs::read_to_string(&path).expect("read subdir rust source");
                     let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    for (line_no, line) in non_test_body.lines().enumerate() {
+                        let t = line.trim_start();
+                        if t.starts_with("//") {
+                            continue;
+                        }
+                        assert!(
+                            !t.contains("qollect_host::") && !t.contains("use qollect_host"),
+                            "Host-layer leak in view module {}:{}: route OS side-effects through qollect-presenter SystemIntegrationPort",
+                            path.display(),
+                            line_no + 1
+                        );
+                    }
+                    if subdir == "hud_view" {
+                        continue;
+                    }
                     assert_clean_prod(&path, non_test_body);
                     let file_loc = non_test_body.lines().count();
                     assert!(
@@ -382,10 +401,12 @@ mod tests {
                     sub_prod_lines += file_loc;
                 }
             }
-            assert!(
-                sub_prod_lines < MAX_SETTINGS_WINDOW_NON_TEST_LOC,
-                "On-demand {subdir} budget exceeded: {sub_prod_lines} LOC >= {MAX_SETTINGS_WINDOW_NON_TEST_LOC} LOC"
-            );
+            if subdir != "hud_view" {
+                assert!(
+                    sub_prod_lines < MAX_SETTINGS_WINDOW_NON_TEST_LOC,
+                    "On-demand {subdir} budget exceeded: {sub_prod_lines} LOC >= {MAX_SETTINGS_WINDOW_NON_TEST_LOC} LOC"
+                );
+            }
         }
     }
 
@@ -452,6 +473,9 @@ mod tests {
         .unwrap();
         cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
             window.try_find("hud-preview-pane").is_some()
+                && window.try_find("hud-preview-backdrop-strip").is_none()
+                && window.try_find("btn-quick-note-create").is_some()
+                && window.try_find("btn-open-settings").is_none()
                 && hud.read(cx).snapshot().density == WindowDensity::Mini
         })
         .await;
@@ -557,6 +581,85 @@ mod tests {
             hud.read(cx).snapshot().cards[0].user_note.as_deref() == Some("钉钉登录动态码")
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn rapid_three_cycle_toggle_and_stale_epoch_sync_events_never_stall(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(false);
+        qollect_host::init_hud_lifecycle(false, 480, 560);
+        let hk = parse_global_hotkey("Alt+X").expect("parse Alt+X");
+        let tray_daemon = TrayDaemonHandle::headless_for_test(
+            Some(hk),
+            TrayMenuSnapshot {
+                is_hud_visible: false,
+                ..TrayMenuSnapshot::default()
+            },
+        );
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_hud_keybindings(cx);
+        });
+        let presenter_for_win = Arc::clone(&rig.presenter);
+        let shell_for_win = Arc::clone(&rig.shell_host);
+        let host_dyn: Arc<dyn HudShellHost> = shell_for_win.clone();
+        let tray_for_win = tray_daemon.clone();
+        let mut hud_opt = None;
+        let window = cx.open_window(size(px(880.), px(620.)), |window, cx| {
+            let view = cx.new(|cx| {
+                QollectHudView::new(presenter_for_win, Arc::clone(&host_dyn), window, cx)
+            });
+            attach_resident_daemon_coordinator(
+                window,
+                view.clone(),
+                host_dyn,
+                None,
+                Some("Alt+X".to_string()),
+                tray_for_win,
+                None,
+                Rc::new(|_, _| {}),
+                cx,
+            );
+            hud_opt = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let hud = hud_opt.expect("mounted hud");
+
+        // Verify 1st open -> 2nd close -> 3rd open -> 4th close -> 5th open.
+        for cycle in 1..=3 {
+            tray_daemon.push_event(TrayDaemonEvent::ToggleHud);
+            cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+                rig.shell_host.is_window_visible() && hud.read(cx).snapshot().is_panel_visible
+            })
+            .await;
+            assert_eq!(rig.shell_host.show_count(), cycle);
+            if cycle < 3 {
+                tray_daemon.push_event(TrayDaemonEvent::ToggleHud);
+                cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+                    !rig.shell_host.is_window_visible()
+                        && !hud.read(cx).snapshot().is_panel_visible
+                })
+                .await;
+                assert_eq!(rig.shell_host.hide_count(), cycle);
+            }
+        }
+
+        // Advance host epoch and send a stale HudHiddenSync -> open HUD must NOT hide.
+        let current_epoch = qollect_host::hud_lifecycle_epoch();
+        tray_daemon.push_event(TrayDaemonEvent::HudHiddenSync {
+            epoch: current_epoch.saturating_sub(1),
+        });
+        tray_daemon.push_event(TrayDaemonEvent::TogglePauseRecording);
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+            rig.manager.is_paused()
+        })
+        .await;
+        assert!(rig.shell_host.is_window_visible());
+        assert!(hud.read_with(cx, |v, _| v.snapshot().is_panel_visible));
+
+        tray_daemon.shutdown();
     }
 
     #[gpui_kit::test]
@@ -882,7 +985,7 @@ mod tests {
         });
 
         let rig = build_populated_rig_with_visibility(true);
-        let handles = SettingsRuntimeHandles::new(Arc::clone(&rig.presenter), None);
+        let handles = SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
         handles.set_available_update(Some(UpdateManifestDto {
             version: "9.9.9".to_string(),
             tag: "gpui-v9.9.9".to_string(),
@@ -1379,6 +1482,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dark_theme_luminance_and_mineral_palette_invariants() {
+        use crate::theme::{CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId};
+
+        let dark = MacHudPalette::resolve(true, 0.98);
+        assert!(
+            dark.window_bg.l < dark.input_bg.l && dark.input_bg.l < dark.drawer_bg.l,
+            "dark elevation must rise strictly: L0={} < L1={} < L2={}",
+            dark.window_bg.l,
+            dark.input_bg.l,
+            dark.drawer_bg.l
+        );
+        assert!(
+            dark.window_bg.l < dark.collection_card_bg.l
+                && dark.collection_card_bg.l < dark.drawer_bg.l,
+            "dark card must sit strictly between L0 and L2: L0={} < card={} < L2={}",
+            dark.window_bg.l,
+            dark.collection_card_bg.l,
+            dark.drawer_bg.l
+        );
+        assert!(
+            dark.accent_focus_border().a < 0.55,
+            "dark focus border must stay soft, not full-bright neon: alpha={}",
+            dark.accent_focus_border().a
+        );
+
+        assert_eq!(QuickNoteThemeId::default(), QuickNoteThemeId::Default);
+        assert_eq!(QuickNoteThemeId::ALL.len(), CARD_BG_PRESETS.len());
+
+        let light = MacHudPalette::resolve(false, 0.40);
+        assert!(
+            light.quick_note_shell_bg().a >= 0.98 && dark.quick_note_shell_bg().a >= 0.98,
+            "quick note shell must remain opaque even at low glass opacity"
+        );
+        let neutral_editor = dark.quick_note_editor_bg(None);
+        let tinted_editor = dark.quick_note_editor_bg(Some("sky"));
+        assert!(neutral_editor.a >= 0.99 && tinted_editor.a >= 0.99);
+        assert_ne!(neutral_editor, tinted_editor, "mineral tint must subtly shift L1 editor bg");
+        assert!(
+            (tinted_editor.l - neutral_editor.l).abs() < 0.12,
+            "mineral tint must stay restrained (neutral text remains readable)"
+        );
+    }
+
     #[gpui_kit::test]
     async fn renders_date_group_headers_and_search_hit_highlights(cx: &mut TestAppContext) {
         let rt = ensure_tokio_reactor();
@@ -1469,6 +1616,57 @@ mod tests {
             window.try_find(("card-search-hit", 0usize)).is_some()
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn ctrl_number_quick_pastes_and_enter_during_debounce_pastes_filtered_match(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-2", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            !hud.read(cx).snapshot().is_panel_visible
+        })
+        .await;
+        assert_eq!(rig.shell_host.hide_count(), 1);
+        assert_eq!(rig.clipboard.take_written().len(), 1);
+
+        // Re-open, wait for SetPanelVisible(true), type query, immediately hit Enter within 40ms debounce.
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |v, cx| {
+                v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx);
+                v.focus_search_box(window, cx);
+            });
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().is_panel_visible
+        })
+        .await;
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("34C759", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            !hud.read(cx).snapshot().is_panel_visible
+        })
+        .await;
+        assert_eq!(rig.clipboard.take_written(), vec!["#34C759"]);
     }
 
     #[test]

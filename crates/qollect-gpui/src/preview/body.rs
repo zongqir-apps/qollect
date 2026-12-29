@@ -12,7 +12,7 @@ use qollect_presenter::{PreviewViewModel, hud_text};
 
 use crate::hud_view::{QollectHudView, resolve_preview_display_text};
 use crate::modals::{FilePreviewAction, LightboxState, render_file_preview_stage};
-use crate::theme::{MacHudPalette, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, lucide_icon};
 
 impl QollectHudView {
     pub(super) fn render_drawer_body(
@@ -37,8 +37,8 @@ impl QollectHudView {
             return v_flex()
                 .id("hud-preview-image-stage").test_support().flex_1().w_full().px(px(14.)).py(px(4.)).gap_2().overflow_hidden()
                 .child(
-                    div().id("hud-preview-image-box").test_support().flex_1().w_full().min_h(px(150.))
-                        .rounded(px(8.)).bg(palette.input_bg).overflow_hidden().cursor_pointer()
+                    div().id("hud-preview-image-box").test_support().relative().flex_1().w_full().min_h(px(150.))
+                        .rounded(px(RADIUS_MD)).bg(palette.input_bg).border_1().border_color(palette.thumb_inner_border()).overflow_hidden().cursor_pointer()
                         .on_click(cx.listener(move |t, _, _, cx| {
                             t.lightbox = Some(LightboxState::new(lb_id.clone(), lb_path.clone()));
                             cx.notify();
@@ -46,7 +46,7 @@ impl QollectHudView {
                         .when(is_visible, |box_el| {
                             box_el.child(
                                 img(PathBuf::from(img_path)).image_cache(&self.image_cache)
-                                    .id("hud-preview-image").size_full().rounded(px(8.)).object_fit(ObjectFit::Contain)
+                                    .id("hud-preview-image").size_full().rounded(px(RADIUS_MD)).object_fit(ObjectFit::Contain)
                                     .with_loading(move || {
                                         div().size_full().flex().items_center().justify_center()
                                             .text_size(px(12.)).text_color(fg_muted).child(h.body_loading_image).into_any_element()
@@ -56,47 +56,44 @@ impl QollectHudView {
                                             .text_size(px(12.)).text_color(fg_muted).child(h.body_image_missing).into_any_element()
                                     }),
                             )
-                        }),
-                )
-                .child(
-                    h_flex().w_full().items_center().justify_end().gap(px(5.))
-                        .when(ocr_busy, |r| {
-                            r.child(
-                                h_flex().items_center().gap(px(4.))
-                                    .child(Spinner::new().with_size(Size::XSmall).color(palette.accent))
-                                    .child(div().text_size(px(11.)).text_color(palette.accent).child(h.body_ocr_recognizing)),
-                            )
                         })
-                        .child(self.render_icon_btn_tip(
-                            "btn-preview-run-ocr",
-                            if ocr_busy { "loader-circle" } else { "scan-text" },
-                            if ocr_busy { h.tip_ocr_busy } else { h.tip_ocr_extract },
-                            ocr_busy || ocr_clean.is_some(),
-                            if ocr_busy || ocr_clean.is_some() { palette.accent } else { palette.icon_muted },
-                            palette,
-                            cx.listener(move |t, _, w, cx| t.trigger_ocr_for_item_id(ocr_item_id.clone(), w, cx)),
-                        ))
-                        .when_some(ocr_clean.clone(), |row, ocr_copy| {
-                            row.child(self.render_icon_btn_tip(
-                                "btn-preview-copy-ocr", "copy", h.tip_copy_ocr, false, palette.accent, palette,
-                                cx.listener(move |t, _, w, cx| {
-                                    let (presenter, txt) = (Arc::clone(&t.presenter), ocr_copy.clone());
-                                    cx.spawn_in(w, async move |this, cx| {
-                                        let _ = cx
-                                            .background_executor()
-                                            .spawn(async move { presenter.copy_plain_text_async(txt).await })
-                                            .await;
-                                        let _ = this.update_in(cx, |v, w, cx| v.show_toast(hud_text(v.locale()).toast_ocr_copied.to_string(), w, cx));
-                                    }).detach();
+                        .child(
+                            h_flex().absolute().right(px(6.)).bottom(px(6.)).px(px(3.)).py(px(2.)).gap(px(2.)).items_center()
+                                .rounded(px(RADIUS_MD)).bg(palette.drawer_bg).border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
+                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when(ocr_busy, |r| {
+                                    r.child(h_flex().px(px(3.)).items_center().gap(px(4.))
+                                        .child(Spinner::new().with_size(Size::XSmall).color(palette.accent))
+                                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(h.body_ocr_recognizing)))
+                                })
+                                .child(self.render_icon_btn_sized(
+                                    "btn-preview-run-ocr", if ocr_busy { "loader-circle" } else { "scan-text" },
+                                    if ocr_busy { h.tip_ocr_busy } else { h.tip_ocr_extract },
+                                    ocr_busy || ocr_clean.is_some(),
+                                    if ocr_busy || ocr_clean.is_some() { palette.accent } else { palette.icon_muted },
+                                    true, palette,
+                                    cx.listener(move |t, _, w, cx| { cx.stop_propagation(); t.trigger_ocr_for_item_id(ocr_item_id.clone(), w, cx); }),
+                                ))
+                                .when_some(ocr_clean.clone(), |row, ocr_copy| {
+                                    row.child(self.render_icon_btn_sized(
+                                        "btn-preview-copy-ocr", "copy", h.tip_copy_ocr, false, palette.accent, true, palette,
+                                        cx.listener(move |t, _, w, cx| {
+                                            cx.stop_propagation();
+                                            let (presenter, txt) = (Arc::clone(&t.presenter), ocr_copy.clone());
+                                            cx.spawn_in(w, async move |this, cx| {
+                                                let _ = cx.background_executor().spawn(async move { presenter.copy_plain_text_async(txt).await }).await;
+                                                let _ = this.update_in(cx, |v, w, cx| v.show_toast(hud_text(v.locale()).toast_ocr_copied.to_string(), w, cx));
+                                            }).detach();
+                                        }),
+                                    ))
                                 }),
-                            ))
-                        }),
+                        ),
                 )
                 .when_some(ocr_clean, |col, ocr| {
                     col.child(
                         v_flex().id("hud-preview-ocr-drawer").role(Role::Region).test_support()
                             .aria_label(SharedString::from(ocr.clone()))
-                            .w_full().max_h(px(140.)).p(px(8.)).gap(px(4.)).rounded(px(8.)).bg(palette.input_bg).overflow_y_scroll()
+                            .w_full().max_h(px(140.)).p(px(8.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.input_bg).overflow_y_scroll()
                             .child(div().text_size(px(10.5)).text_color(palette.accent).child("OCR"))
                             .child(div().text_size(px(12.)).text_color(palette.text_primary).child(ocr)),
                     )
@@ -135,14 +132,14 @@ impl QollectHudView {
         let is_truncated = preview.is_render_truncated && self.expanded_preview_id.as_deref() != Some(preview.id.as_str());
         let (is_code, expand_id) = (preview.code_language.is_some(), preview.id.clone());
         v_flex().id("hud-preview-body").test_support().aria_label(SharedString::from(display_text))
-            .flex_1().w_full().px(px(12.)).py(px(4.)).gap(px(4.)).overflow_hidden()
+            .flex_1().w_full().px(px(14.)).pt(px(10.)).pb(px(8.)).gap(px(4.)).overflow_hidden()
             .child(
                 div().flex_1().w_full().overflow_hidden().when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
                     .child(Textarea::new(&self.preview_textarea).readonly(true).appearance(false).bordered(false).h_full()),
             )
             .when(is_truncated, |col| {
                 col.child(
-                    h_flex().id("btn-preview-expand-full").w_full().py(px(3.)).gap(px(4.)).rounded(px(6.))
+                    h_flex().id("btn-preview-expand-full").w_full().py(px(3.)).gap(px(4.)).rounded(px(RADIUS_SM))
                         .bg(palette.accent_soft_bg).items_center().justify_center()
                         .text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
                         .on_click(cx.listener(move |t, _, w, cx| t.expand_truncated_preview(expand_id.clone(), w, cx)))

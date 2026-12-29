@@ -5,6 +5,7 @@ pub mod facade;
 pub mod format;
 pub mod i18n;
 pub mod model;
+pub mod ports;
 pub mod presenter;
 pub mod settings;
 pub mod transforms;
@@ -12,7 +13,7 @@ pub mod transforms;
 pub use actions::{PresenterAction, ShellEffect, UndoAction};
 pub use app_runtime::{AppRuntime, StartupConfigSnapshot};
 pub use error::{PresenterError, PresenterResult};
-pub use facade::wait_either;
+pub use facade::{wait_either, wait_event_or_watch};
 pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 pub use format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
@@ -32,7 +33,12 @@ pub use model::{
     CardViewModel, ContentTypeFilter, PasteQueueMode, PreviewViewModel, StreamFilterState,
     SurfaceMode, TimelineGroupOffsets, UiLayoutPrefs, ViewSnapshot, WindowDensity,
     extract_trailing_tag_prefix, extract_trailing_tag_prefix_with_known_tags,
-    load_ui_layout_prefs, parse_inline_tag_query, save_ui_layout_prefs, update_ui_layout_prefs,
+    parse_inline_tag_query, UI_PREFS_CONFIG_KEY,
+};
+pub use ports::{
+    DEEP_IDLE_MEMORY_TRIM_DELAY, DEFAULT_TOGGLE_SHORTCUT, IDLE_MEMORY_TRIM_DELAY,
+    NoopSystemIntegrationPort, SystemIntegrationPort, WORKING_SET_EMPTY_IDLE_DELAY,
+    build_merged_email_relay_config, cycle_smtp_encryption, split_email_recipients,
 };
 pub use presenter::{
     ClockFn, PreparedShareModal, PresenterEventBridge, QollectPresenter, SEARCH_DEBOUNCE_DELAY_MS,

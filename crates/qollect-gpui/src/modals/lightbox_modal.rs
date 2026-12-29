@@ -15,7 +15,7 @@ use gpui_kit::{
 use crate::hud_view::BoundedImageCache;
 
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSmartEscape};
-use crate::theme::{MacHudPalette, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_PILL, lucide_icon};
 
 #[derive(Debug, Clone)]
 pub struct LightboxState {
@@ -86,7 +86,7 @@ where
 
     let bar_btn = |id: &'static str, icon: &'static str, label: Option<&'static str>, ev: LightboxEvent, cb: F, cx: &mut Context<V>| -> AnyElement {
         h_flex().id(id).test_support().h(px(28.)).px(px(if label.is_some() { 10. } else { 8. })).gap(px(5.)).items_center().justify_center()
-            .rounded(px(99.)).bg(pbg).border_1().border_color(pborder).cursor_pointer().hover(move |s| s.bg(phov))
+            .rounded(px(RADIUS_PILL)).bg(pbg).border_1().border_color(pborder).cursor_pointer().hover(move |s| s.bg(phov))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, ev, w, cx); }))
             .child(lucide_icon(icon, 13.0, fg))
@@ -136,7 +136,7 @@ where
                 .child(
                     div()
                         .id("hud-lightbox-image-frame").relative().left(px(lb.pan_x)).top(px(lb.pan_y))
-                        .w(px(stage_w)).h(px(stage_h)).rounded(px(8.)).overflow_hidden().cursor_grab()
+                        .w(px(stage_w)).h(px(stage_h)).rounded(px(RADIUS_MD)).overflow_hidden().cursor_grab()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, w, cx| {
                             cx.stop_propagation();
                             on_down(v, LightboxEvent::DragStart(f32::from(ev.position.x), f32::from(ev.position.y)), w, cx);
@@ -153,7 +153,7 @@ where
                 h_flex().gap(px(6.)).items_center()
                     .child(bar_btn("btn-lb-zoom-out", "zoom-out", None, LightboxEvent::ZoomOut, on_event.clone(), cx))
                     .child(
-                        div().id("btn-lb-zoom-reset").h(px(28.)).px(px(10.)).rounded(px(99.)).bg(pbg).border_1().border_color(pborder)
+                        div().id("btn-lb-zoom-reset").h(px(28.)).px(px(10.)).rounded(px(RADIUS_PILL)).bg(pbg).border_1().border_color(pborder)
                             .flex().items_center().justify_center().cursor_pointer().text_size(px(11.5)).font_medium().text_color(fg).hover(move |s| s.bg(phov))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_reset(v, LightboxEvent::ZoomReset, w, cx); }))

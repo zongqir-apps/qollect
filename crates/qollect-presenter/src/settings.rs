@@ -382,6 +382,7 @@ pub struct UpdateDownloadProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     pub general: GeneralSettingsDto,
+    pub autostart_actual: bool,
     pub email: EmailRelayConfig,
     pub ai: AiSettingsDto,
     pub ocr: OcrSettingsDto,
@@ -403,8 +404,14 @@ impl SettingsPresenter {
     pub fn load_snapshot_sync(&self) -> SettingsSnapshot {
         let mgr = self.presenter.manager();
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
+        let port = self.presenter.system_port();
         qollect_core::async_rt::block_on(async move {
             let general = mgr.load_general_config().await.unwrap_or_default();
+            let autostart_actual = if port.has_native_autostart() {
+                port.is_autostart_enabled()
+            } else {
+                general.autostart_enabled
+            };
             let email = mgr
                 .load_email_relay_config()
                 .await
@@ -416,6 +423,7 @@ impl SettingsPresenter {
             let (active_count, db_bytes) = mgr.get_storage_summary().await;
             SettingsSnapshot {
                 general: GeneralSettingsDto::from(general),
+                autostart_actual,
                 email,
                 ai: AiSettingsDto::from_core(&ai),
                 ocr: OcrSettingsDto::from(ocr),
@@ -427,6 +435,105 @@ impl SettingsPresenter {
                 },
             }
         })
+    }
+
+    pub fn window_corner_radius_px(&self) -> f32 {
+        self.presenter.window_corner_radius_px()
+    }
+
+    pub fn default_toggle_shortcut(&self) -> &'static str {
+        crate::ports::DEFAULT_TOGGLE_SHORTCUT
+    }
+
+    pub fn validate_hotkey(&self, raw: &str) -> Result<String, String> {
+        self.presenter.system_port().parse_and_validate_hotkey(raw)
+    }
+
+    pub fn suspend_hotkey_for_recording(&self) {
+        self.presenter.system_port().suspend_global_hotkey();
+    }
+
+    pub fn restore_hotkey(&self, enabled: bool, shortcut: &str) {
+        self.presenter
+            .system_port()
+            .restore_global_hotkey(enabled, shortcut);
+    }
+
+    pub fn launch_installer_and_quit(&self, installer_path: &std::path::Path) -> Result<(), String> {
+        self.presenter
+            .system_port()
+            .launch_installer_and_quit(installer_path)
+    }
+
+    /// Atomically update OS autostart and persist `GeneralSettingsDto`, rolling back the OS change on DB failure.
+    pub async fn toggle_autostart_async(
+        &self,
+        mut base: GeneralSettingsDto,
+        enabled: bool,
+    ) -> crate::error::PresenterResult<GeneralSettingsDto> {
+        let port = self.presenter.system_port();
+        port.set_autostart(enabled)
+            .map_err(crate::error::PresenterError::internal)?;
+        base.autostart_enabled = enabled;
+        match self.save_general_async(base).await {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                let _ = port.set_autostart(!enabled);
+                Err(err)
+            }
+        }
+    }
+
+    /// Validate, rebind OS global hotkey (with rollback on failure), and persist `GeneralSettingsDto`.
+    pub async fn apply_hotkey_async(
+        &self,
+        mut base: GeneralSettingsDto,
+        enabled: bool,
+        raw_shortcut: String,
+    ) -> crate::error::PresenterResult<GeneralSettingsDto> {
+        let locale = crate::i18n::Locale::from_tag(&base.language);
+        let s = crate::i18n::settings::settings_text(locale);
+        let port = self.presenter.system_port();
+        let trimmed = raw_shortcut.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            port.restore_global_hotkey(base.toggle_window_shortcut_enabled, &base.toggle_window_shortcut);
+            return Err(crate::error::PresenterError::validation_detail(
+                crate::i18n::errors::ErrorMessageKey::InvalidInput,
+                s.toast_hk_empty,
+            ));
+        }
+        let canonical = if enabled {
+            match port.parse_and_validate_hotkey(&trimmed) {
+                Ok(c) => c,
+                Err(_) => {
+                    port.restore_global_hotkey(
+                        base.toggle_window_shortcut_enabled,
+                        &base.toggle_window_shortcut,
+                    );
+                    return Err(crate::error::PresenterError::validation_detail(
+                        crate::i18n::errors::ErrorMessageKey::InvalidInput,
+                        crate::i18n::settings::unsupported_hotkey(locale, &trimmed),
+                    ));
+                }
+            }
+        } else {
+            trimmed
+        };
+        let prev_enabled = base.toggle_window_shortcut_enabled;
+        let prev_shortcut = base.toggle_window_shortcut.clone();
+        if let Err(err) = port.rebind_global_hotkey(enabled, &canonical) {
+            let _ = port.rebind_global_hotkey(prev_enabled, &prev_shortcut);
+            return Err(crate::error::PresenterError::internal(err));
+        }
+        base.toggle_window_shortcut_enabled = enabled;
+        base.toggle_window_shortcut = canonical;
+        match self.save_general_async(base).await {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                let _ = port.rebind_global_hotkey(prev_enabled, &prev_shortcut);
+                Err(err)
+            }
+        }
     }
 
     pub async fn save_general_async(
@@ -766,15 +873,14 @@ impl SettingsPresenter {
             mgr.clear_all_data()
                 .await
                 .map_err(crate::error::PresenterError::storage)?;
-            let dir_for_scrub = data_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                crate::model::update_ui_layout_prefs(&dir_for_scrub, |prefs| {
-                    prefs.recent_searches.clear();
-                    prefs.collection_recent_searches.clear();
-                    prefs.quick_note_draft.clear();
-                });
-            })
-            .await;
+            let scrubbed = {
+                let mut prefs = presenter.ui_prefs.write();
+                prefs.recent_searches.clear();
+                prefs.collection_recent_searches.clear();
+                prefs.quick_note_draft.clear();
+                prefs.clone()
+            };
+            presenter.save_ui_prefs_now(&scrubbed).await;
             presenter.clear_ephemeral_ui_state().await;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
             Ok::<_, crate::error::PresenterError>(mgr.get_storage_summary().await)
@@ -1085,7 +1191,7 @@ mod tests {
         let rig = build_rig();
         let rt = ensure_rt();
         let settings = rig.presenter.settings();
-        crate::model::update_ui_layout_prefs(&rig.dir, |prefs| {
+        rig.presenter.update_ui_prefs_async(|prefs| {
             prefs.density = crate::model::WindowDensity::Mini;
             prefs.glass_opacity = Some(0.82);
             prefs.recent_searches = vec!["secret keyword".to_string()];
@@ -1097,12 +1203,25 @@ mod tests {
             settings.clear_all_data_async().await.expect("clear all data");
         });
 
-        let after = crate::model::load_ui_layout_prefs(&rig.dir);
+        let after = rig.presenter.load_ui_prefs();
         assert_eq!(after.density, crate::model::WindowDensity::Mini);
         assert_eq!(after.glass_opacity, Some(0.82));
         assert!(after.recent_searches.is_empty());
         assert!(after.collection_recent_searches.is_empty());
         assert!(after.quick_note_draft.is_empty());
+
+        let persisted: crate::model::UiLayoutPrefs = rt.block_on(async {
+            let raw = rig
+                .presenter
+                .manager()
+                .config_repo()
+                .load_raw_config_value(crate::model::UI_PREFS_CONFIG_KEY)
+                .await
+                .unwrap()
+                .expect("ui_prefs persisted in SQLite app_config");
+            serde_json::from_str(&raw).unwrap()
+        });
+        assert_eq!(persisted, after);
     }
 
     #[test]
@@ -1257,5 +1376,133 @@ mod tests {
             bad.encryption = "bogus".to_string();
             assert!(settings.save_or_test_email_async(bad, false).await.is_err());
         });
+    }
+
+    #[test]
+    fn system_port_orchestrates_autostart_and_hotkey_rollback_and_smtp_helpers() {
+        struct MockPort {
+            autostart: Mutex<bool>,
+            fail_autostart: Mutex<bool>,
+            rebound: Mutex<Vec<(bool, String)>>,
+            fail_next_rebind: Mutex<bool>,
+        }
+
+        impl crate::ports::SystemIntegrationPort for MockPort {
+            fn has_native_autostart(&self) -> bool {
+                true
+            }
+            fn is_autostart_enabled(&self) -> bool {
+                *self.autostart.lock()
+            }
+            fn set_autostart(&self, enabled: bool) -> Result<(), String> {
+                if *self.fail_autostart.lock() {
+                    return Err("registry denied".to_string());
+                }
+                *self.autostart.lock() = enabled;
+                Ok(())
+            }
+            fn parse_and_validate_hotkey(&self, raw: &str) -> Result<String, String> {
+                let norm = raw.trim().to_ascii_lowercase();
+                if norm == "bad" {
+                    Err("invalid".to_string())
+                } else {
+                    Ok(norm)
+                }
+            }
+            fn rebind_global_hotkey(&self, enabled: bool, shortcut: &str) -> Result<(), String> {
+                let mut fail = self.fail_next_rebind.lock();
+                if *fail {
+                    *fail = false;
+                    return Err("already registered".to_string());
+                }
+                self.rebound.lock().push((enabled, shortcut.to_string()));
+                Ok(())
+            }
+        }
+
+        let rig = build_rig();
+        let rt = ensure_rt();
+        let port = Arc::new(MockPort {
+            autostart: Mutex::new(false),
+            fail_autostart: Mutex::new(true),
+            rebound: Mutex::new(Vec::new()),
+            fail_next_rebind: Mutex::new(false),
+        });
+        rig.presenter.set_system_port(port.clone());
+        let settings = rig.presenter.settings();
+        let base = settings.load_snapshot_sync().general;
+
+        // Autostart failure leaves DB untouched.
+        let res = rt.block_on(settings.toggle_autostart_async(base.clone(), true));
+        assert!(res.is_err());
+        assert!(!settings.load_snapshot_sync().autostart_actual);
+
+        *port.fail_autostart.lock() = false;
+        let saved = rt
+            .block_on(settings.toggle_autostart_async(base.clone(), true))
+            .unwrap();
+        assert!(saved.autostart_enabled);
+        assert!(settings.load_snapshot_sync().autostart_actual);
+
+        // Empty / invalid hotkey rejected.
+        assert!(
+            rt.block_on(settings.apply_hotkey_async(saved.clone(), true, "   ".into()))
+                .is_err()
+        );
+        assert!(
+            rt.block_on(settings.apply_hotkey_async(saved.clone(), true, "bad".into()))
+                .is_err()
+        );
+
+        // Failed OS rebind rolls back to previous hotkey.
+        *port.fail_next_rebind.lock() = true;
+        assert!(
+            rt.block_on(settings.apply_hotkey_async(saved.clone(), true, "ctrl+shift+v".into()))
+                .is_err()
+        );
+        let last = port.rebound.lock().last().cloned();
+        assert_eq!(
+            last,
+            Some((saved.toggle_window_shortcut_enabled, saved.toggle_window_shortcut.clone()))
+        );
+
+        // Valid rebind persists normalized hotkey.
+        let hk_saved = rt
+            .block_on(settings.apply_hotkey_async(saved, true, "CTRL+ALT+Q".into()))
+            .unwrap();
+        assert_eq!(hk_saved.toggle_window_shortcut, "ctrl+alt+q");
+
+        // Pure SMTP helpers.
+        assert_eq!(
+            crate::ports::cycle_smtp_encryption("tls", "465"),
+            ("starttls", Some("587"))
+        );
+        assert_eq!(
+            crate::ports::cycle_smtp_encryption("starttls", "587"),
+            ("none", Some("25"))
+        );
+        assert_eq!(
+            crate::ports::cycle_smtp_encryption("none", "2525"),
+            ("tls", None)
+        );
+        let mut base_em = EmailRelayConfig::default();
+        base_em.password = "keep-me".to_string();
+        let merged = crate::ports::build_merged_email_relay_config(
+            &base_em,
+            true,
+            false,
+            " smtp.local ",
+            "587",
+            "starttls",
+            " user ",
+            "",
+            " a@b.c ",
+            "x@y.z；m@n.o",
+            false,
+        );
+        assert_eq!(merged.password, "keep-me");
+        assert_eq!(merged.smtp_host, "smtp.local");
+        assert_eq!(merged.smtp_port, 587);
+        assert_eq!(merged.default_recipients, vec!["x@y.z", "m@n.o"]);
     }
 }

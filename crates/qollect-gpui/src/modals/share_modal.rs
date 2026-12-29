@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -13,7 +12,8 @@ use gpui_kit::{
     SharedString, Window, div, ease_out_quint, img, px,
 };
 
-use crate::theme::{MacHudPalette, lucide_icon, pill_button};
+use crate::modals::{modal_backdrop, modal_card, modal_close_btn, modal_header};
+use crate::theme::{MacHudPalette, RADIUS_XL, action_button, lucide_icon};
 
 #[derive(Clone)]
 pub enum ShareModalPhase {
@@ -98,7 +98,7 @@ where
                         .w(px(176.))
                         .h(px(176.))
                         .p(px(10.))
-                        .rounded(px(12.))
+                        .rounded(px(RADIUS_XL))
                         .bg(palette.qr_surface_bg())
                         .border_1()
                         .border_color(palette.hairline)
@@ -138,7 +138,7 @@ where
                         .justify_end()
                         .gap(px(8.))
                         .child(
-                            pill_button("btn-share-copy-text", h.share_copy_text, true)
+                            action_button("btn-share-copy-text", h.share_copy_text, true)
                                 .px(px(14.))
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     cx.stop_propagation();
@@ -154,7 +154,7 @@ where
             .py(px(16.))
             .gap(px(10.))
             .items_center()
-            .child(lucide_icon("alert-circle", 22.0, palette.danger_fg))
+            .child(lucide_icon("circle-alert", 22.0, palette.danger_fg))
             .child(
                 div()
                     .w_full()
@@ -165,77 +165,19 @@ where
             .into_any_element(),
     };
 
-    div()
-        .id("hud-share-modal-backdrop")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .size_full()
-        .rounded(px(corner_r))
-        .bg(palette.modal_scrim())
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(14.))
+    let close_btn = modal_close_btn("btn-share-modal-close", None, palette)
+        .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x_close(v, ShareModalEvent::Close, w, cx); }));
+
+    modal_backdrop("hud-share-modal-backdrop", corner_r, palette)
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| {
             cx.stop_propagation();
             on_bg_close(v, ShareModalEvent::Close, w, cx);
         }))
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(
-            v_flex()
-                .id("hud-share-modal-card")
-                .occlude()
-                .w_full()
-                .max_w(px(300.))
+            modal_card("hud-share-modal-card", 300.0, palette)
                 .max_h(px(410.))
                 .overflow_y_scroll()
-                .p(px(14.))
-                .gap(px(12.))
-                .rounded(px(12.))
-                .bg(palette.drawer_bg)
-                .border_1()
-                .border_color(palette.input_border)
-                .shadow(palette.drawer_shadows())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(lucide_icon("qr-code", 15.0, palette.accent))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_medium()
-                                        .text_color(palette.text_primary)
-                                        .child(h.share_title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-share-modal-close")
-                                .w(px(24.))
-                                .h(px(24.))
-                                .rounded(px(99.))
-                                .bg(palette.chip_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.hover_pill_bg))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    cx.stop_propagation();
-                                    on_x_close(v, ShareModalEvent::Close, w, cx);
-                                }))
-                                .child(lucide_icon("x", 12.5, palette.text_secondary)),
-                        ),
-                )
+                .child(modal_header("qr-code", h.share_title, close_btn, palette))
                 .child(body)
                 .with_animation(
                     ("hud-share-card-anim", modal.seq),

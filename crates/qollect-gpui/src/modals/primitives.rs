@@ -1,0 +1,107 @@
+//! Shared L2 modal primitives (`modal_backdrop`, `modal_card`, `modal_header`, `modal_close_btn`, `field_input_box`)
+//! so every overlay/dialog speaks the exact same spacing, radius, and border grammar.
+
+use gpui_kit::base::ObservedElement;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{Div, ElementId, Entity, MouseButton, SharedString, Stateful, TestSupportExt as _, div, px};
+
+use crate::keymap::HUD_QUICK_NOTE_CONTEXT;
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, RADIUS_XL, TEXT_CONTROL, lucide_icon, text_tooltip};
+
+pub fn modal_backdrop(id: impl Into<ElementId>, corner_r: f32, palette: &MacHudPalette) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .key_context(HUD_QUICK_NOTE_CONTEXT)
+        .occlude()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .rounded(px(corner_r))
+        .bg(palette.modal_scrim())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(14.))
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+pub fn modal_card(id: impl Into<ElementId>, max_w: f32, palette: &MacHudPalette) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .occlude()
+        .w_full()
+        .max_w(px(max_w))
+        .p(px(14.))
+        .gap(px(10.))
+        .rounded(px(RADIUS_XL))
+        .bg(palette.drawer_bg)
+        .border_1()
+        .border_color(palette.input_border)
+        .shadow(palette.drawer_shadows())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub fn modal_close_btn(id: impl Into<ElementId>, tip: Option<&'static str>, palette: &MacHudPalette) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .w(px(24.))
+        .h(px(24.))
+        .rounded(px(RADIUS_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.hover_pill_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_some(tip, |el, t| el.tooltip(text_tooltip(t)))
+        .child(lucide_icon("x", 12.5, palette.icon_muted))
+}
+
+pub fn modal_header(
+    icon: &'static str,
+    title: impl Into<SharedString>,
+    close_btn: impl IntoElement,
+    palette: &MacHudPalette,
+) -> Div {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .child(lucide_icon(icon, 14.0, palette.accent))
+                .child(div().text_size(px(TEXT_CONTROL)).font_medium().text_color(palette.text_primary).child(title.into())),
+        )
+        .child(close_btn)
+}
+
+pub fn field_input_box(
+    state: &Entity<InputState>,
+    id: &'static str,
+    aria_label: Option<&'static str>,
+    palette: &MacHudPalette,
+) -> Div {
+    let input = Input::new(state).id(id).appearance(false).bordered(false).w_full();
+    let input = if let Some(lbl) = aria_label { input.aria_label(lbl) } else { input };
+    div()
+        .w_full()
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(RADIUS_MD))
+        .bg(palette.input_bg)
+        .border_1()
+        .border_color(palette.input_border)
+        .flex()
+        .items_center()
+        .child(input)
+}

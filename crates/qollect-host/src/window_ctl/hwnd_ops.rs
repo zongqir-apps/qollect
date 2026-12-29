@@ -120,21 +120,28 @@ pub fn is_win32_hwnd_occluded_by_foreground(_raw_hwnd: usize) -> bool {
 }
 
 /// Convert logical DIP dimensions to physical pixels for the monitor nearest `cursor`,
-/// position the HUD near the cursor within that monitor's work area, and bring it to foreground.
+/// position the HUD near the cursor within that monitor's work area, and bring it to foreground
+/// directly on the UI thread (zero synthetic `SendInput(VK_MENU)`).
 #[cfg(target_os = "windows")]
-pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i32) {
+pub fn show_win32_hwnd_near_cursor_with_topmost(
+    raw_hwnd: usize,
+    logical_w: i32,
+    logical_h: i32,
+    always_on_top: bool,
+) {
     use std::mem::size_of;
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
         MONITOR_DEFAULTTONEAREST,
     };
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
 
     if raw_hwnd == 0 {
@@ -214,9 +221,14 @@ pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i
             cursor.x, cursor.y, phys_w, phys_h, scr_x, scr_y, scr_w, scr_h, scale,
         );
 
+        let z_order = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_TOP
+        };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
+            Some(z_order),
             x,
             y,
             phys_w,
@@ -225,6 +237,8 @@ pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
         if GetForegroundWindow() != hwnd {
             let fg = GetForegroundWindow();
             let fg_tid = if fg.is_invalid() {
@@ -233,18 +247,41 @@ pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i
                 GetWindowThreadProcessId(fg, None)
             };
             let cur_tid = GetCurrentThreadId();
-            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
             if attached {
                 let _ = AttachThreadInput(cur_tid, fg_tid, false);
             }
+        }
+        if GetForegroundWindow() != hwnd && !always_on_top {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetForegroundWindow(hwnd);
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn show_win32_hwnd_near_cursor(_raw_hwnd: usize, _logical_w: i32, _logical_h: i32) {}
+pub fn show_win32_hwnd_near_cursor_with_topmost(
+    _raw_hwnd: usize,
+    _logical_w: i32,
+    _logical_h: i32,
+    _always_on_top: bool,
+) {
+}
+
+pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i32) {
+    show_win32_hwnd_near_cursor_with_topmost(
+        raw_hwnd,
+        logical_w,
+        logical_h,
+        super::is_hud_always_on_top(),
+    );
+}
 
 /// Clamp a visible Win32 window's position inside its current monitor's work area after a density
 /// resize (e.g. Mini -> Normal near screen right/bottom edge) so it never overflows off-screen.
@@ -337,6 +374,7 @@ pub fn set_win32_hwnd_always_on_top(raw_hwnd: usize, always_on_top: bool) {
 
     if raw_hwnd != 0 && raw_hwnd == super::registered_hud_hwnd() {
         super::HUD_ALWAYS_ON_TOP.store(always_on_top, std::sync::atomic::Ordering::SeqCst);
+        super::HUD_LIFECYCLE.lock().set_always_on_top(always_on_top);
     }
     if raw_hwnd == 0 {
         return;

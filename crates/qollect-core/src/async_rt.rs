@@ -1,9 +1,12 @@
 use std::future::Future;
 use std::sync::OnceLock;
-use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::runtime::Handle;
+#[cfg(test)]
+use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
 static SHARED_HANDLE: OnceLock<Handle> = OnceLock::new();
+#[cfg(test)]
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Register an authoritative Tokio runtime handle during host startup (GPUI, CLI daemon, or headless test)
@@ -13,7 +16,9 @@ pub fn init_runtime_handle(handle: Handle) {
     let _ = SHARED_HANDLE.set(handle);
 }
 
-/// Return the active or shared Tokio runtime handle (initializing the fallback runtime if needed).
+/// Return the active or shared Tokio runtime handle.
+/// Production code MUST register a handle via [`init_runtime_handle`] during host startup;
+/// only `#[cfg(test)]` lazily initializes a single-threaded fallback runtime.
 pub fn runtime_handle() -> Handle {
     if let Ok(handle) = Handle::try_current() {
         return handle;
@@ -21,16 +26,23 @@ pub fn runtime_handle() -> Handle {
     if let Some(handle) = SHARED_HANDLE.get() {
         return handle.clone();
     }
-    let rt = FALLBACK_RUNTIME.get_or_init(|| {
-        eprintln!("[qollect-core] WARN: initializing fallback Tokio runtime (worker_threads=1)");
-        Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("qollect-core-fallback-rt")
-            .build()
-            .expect("failed to build fallback qollect-core tokio runtime")
-    });
-    rt.handle().clone()
+    #[cfg(test)]
+    {
+        let rt = FALLBACK_RUNTIME.get_or_init(|| {
+            eprintln!("[qollect-core] WARN: initializing test fallback Tokio runtime (worker_threads=1)");
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .thread_name("qollect-core-test-fallback-rt")
+                .build()
+                .expect("failed to build fallback qollect-core test tokio runtime")
+        });
+        rt.handle().clone()
+    }
+    #[cfg(not(test))]
+    {
+        panic!("qollect_core::async_rt::init_runtime_handle must be called before spawning outside Tokio");
+    }
 }
 
 /// Safely spawn an async task from *any* thread (inside a Tokio context OR from a raw OS thread).

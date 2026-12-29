@@ -6,8 +6,7 @@ pub(crate) mod overlays;
 mod toolbar;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::separator::Separator;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{Animation, AnimationExt as _, Context, MouseButton, div, ease_out_quint, px};
@@ -17,7 +16,7 @@ use self::overlays::render_swatch_chip;
 use self::toolbar::DrawerToolbarParams;
 use crate::hud_view::QollectHudView;
 use crate::modals::{LightboxState, parse_display_tag};
-use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XL, TEXT_META, TEXT_MICRO, lucide_icon, text_tooltip};
 
 pub fn transform_rule_icon(rule: TransformRuleId) -> &'static str {
     match rule {
@@ -48,7 +47,7 @@ impl QollectHudView {
         let can_reveal = matches!(preview.item_type.as_str(), "image" | "file");
         let delete_armed = self.pending_delete_id.as_deref() == Some(preview.id.as_str());
         let ai_tags_busy = self.in_flight_ai_tag_ids.contains(&preview.id);
-        let (top_px, indent_px) = if is_compact { (28.0, 28.0) } else { (34.0, 58.0) };
+        let (top_px, indent_px) = if is_compact { (0.0, 0.0) } else { (34.0, 58.0) };
         let inline_tf_cap = if is_compact { 2usize } else { 4usize };
         let overflow_tfs: Vec<_> = preview.available_transforms.iter().skip(inline_tf_cap).cloned().collect();
         let has_overflow_menu = !overflow_tfs.is_empty() || is_compact;
@@ -56,9 +55,9 @@ impl QollectHudView {
 
         v_flex().id("hud-preview-pane").test_support().occlude().absolute()
             .top(px(top_px)).bottom_0().left(px(indent_px)).right_0()
-            .rounded_tl(px(12.)).rounded_br(px(corner_r))
-            .bg(palette.drawer_bg).border_l_1().border_t_1().border_color(palette.hairline)
-            .shadow(palette.drawer_shadows()).overflow_hidden()
+            .when(is_compact, |el| el.rounded(px(corner_r)))
+            .when(!is_compact, |el| el.rounded_tl(px(RADIUS_XL)).rounded_br(px(corner_r)).border_l_1().border_t_1().border_color(palette.window_border).shadow(palette.drawer_shadows()))
+            .bg(palette.drawer_bg).overflow_hidden()
             .child(
                 h_flex().w_full().h(px(40.)).px(px(12.)).items_center().justify_between()
                     .border_b_1().border_color(palette.hairline)
@@ -76,14 +75,19 @@ impl QollectHudView {
                             .child(
                                 h_flex().min_w_0().items_center().gap(px(6.)).overflow_hidden()
                                     .child(
-                                        div().flex_shrink_0().px(px(8.)).py(px(2.)).rounded(px(99.))
-                                            .bg(palette.accent_soft_bg).text_size(px(12.)).text_color(palette.accent)
+                                        div().flex_shrink_0().px(px(6.5)).py(px(1.5)).rounded(px(RADIUS_SM))
+                                            .bg(palette.chip_bg).text_size(px(TEXT_META)).font_medium().text_color(palette.text_secondary)
                                             .child(type_label),
                                     )
-                                    .when(!preview.source_app.is_empty(), |row| {
-                                        row.child(Separator::vertical().w(px(1.)).h(px(11.)).color(palette.input_border))
-                                            .child(div().truncate().text_size(px(12.)).text_color(palette.text_secondary).child(preview.source_app.clone()))
-                                    }),
+                                    .child(
+                                        div().min_w_0().truncate().text_size(px(11.)).text_color(palette.text_tertiary).child(
+                                            if preview.source_app.is_empty() {
+                                                preview.time_label.clone()
+                                            } else {
+                                                format!("{} · {}", preview.source_app, preview.time_label)
+                                            },
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -105,18 +109,20 @@ impl QollectHudView {
                                     this.dispatch_intent(PresenterAction::CopyItemOnly { item_id: copy_id.clone(), plain_text_only: false }, window, cx);
                                 }),
                             ))
-                            .child(self.render_icon_btn_tip(
+                            .child(self.render_icon_btn_sized_bg(
                                 "btn-preview-fav", "star",
                                 if preview.is_collection_favorite { h.tip_preview_unfav } else { h.tip_preview_fav },
                                 preview.is_collection_favorite,
+                                palette.favorite_soft_bg,
                                 if preview.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted },
+                                false,
                                 palette,
                                 cx.listener(move |this, _, window, cx| {
                                     this.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(item_id.clone()) }, window, cx);
                                 }),
                             ))
                             .child(
-                                div().id("btn-preview-delete").test_support().w(px(26.)).h(px(26.)).rounded(px(8.))
+                                div().id("btn-preview-delete").test_support().w(px(26.)).h(px(26.)).rounded(px(RADIUS_MD))
                                     .flex().items_center().justify_center().cursor_pointer()
                                     .tooltip(text_tooltip(if delete_armed { h.tip_preview_del_confirm } else { h.tip_preview_del }))
                                     .when(delete_armed, |d| d.bg(palette.danger_hover_bg))
@@ -128,49 +134,51 @@ impl QollectHudView {
                             ),
                     ),
             )
-            .child(
-                h_flex().w_full().px(px(14.)).pt(px(6.)).pb(px(3.)).items_center().justify_between()
-                    .child(
-                        h_flex().flex_wrap().items_center().gap(px(4.))
-                            .when_some(preview.code_language.clone(), |r, lang| {
-                                r.child(
-                                    div().px(px(6.)).py(px(1.)).rounded(px(99.)).bg(palette.accent_soft_bg)
-                                        .text_size(px(10.5)).font_medium().text_color(palette.accent).child(lang.to_uppercase()),
-                                )
-                            })
-                            .children(preview.tags.iter().enumerate().map(|(t_ix, raw_t)| {
-                                let (lbl, is_ai) = parse_display_tag(raw_t);
-                                let (filter_tag, item_id_rem) = (lbl.to_string(), preview.id.clone());
-                                let remaining_tags: Vec<String> = preview.tags.iter().enumerate()
-                                    .filter(|(i, _)| *i != t_ix).map(|(_, s)| s.clone()).collect();
-                                h_flex().id(("preview-tag-chip", t_ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center()
-                                    .rounded(px(99.)).bg(if is_ai { palette.input_bg } else { palette.chip_bg })
-                                    .border_1().border_color(palette.hairline).text_size(px(10.5))
-                                    .text_color(palette.text_secondary).cursor_pointer()
-                                    .on_click(cx.listener(move |t, _, w, cx| {
-                                        t.preview_drawer_open = false;
-                                        t.focus_root(w, cx);
-                                        t.dispatch_intent(PresenterAction::ToggleTagFilter(filter_tag.clone()), w, cx);
-                                    }))
-                                    .when(is_ai, |r| r.child(lucide_icon("sparkles", 9.0, palette.text_tertiary)))
-                                    .child(lbl.to_string())
-                                    .child(
-                                        div().id(("preview-tag-del", t_ix)).cursor_pointer()
-                                            .hover(|s| s.text_color(palette.danger_fg))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |t, _, w, cx| {
-                                                cx.stop_propagation();
-                                                t.dispatch_intent(PresenterAction::SetItemTags { item_id: item_id_rem.clone(), tags: remaining_tags.clone() }, w, cx);
-                                            }))
-                                            .child(lucide_icon("x", 9.0, palette.text_tertiary)),
+            .when(!preview.tags.is_empty() || preview.code_language.is_some(), |drawer| {
+                drawer.child(
+                    h_flex().w_full().px(px(14.)).pt(px(8.)).pb(px(2.)).items_center().justify_between()
+                        .child(
+                            h_flex().flex_wrap().items_center().gap(px(4.))
+                                .when_some(preview.code_language.clone(), |r, lang| {
+                                    r.child(
+                                        div().px(px(6.)).py(px(1.)).rounded(px(RADIUS_SM)).bg(palette.chip_bg)
+                                            .text_size(px(TEXT_MICRO)).font_medium().text_color(palette.text_secondary).child(lang.to_uppercase()),
                                     )
-                            })),
-                    )
-                    .child(self.render_icon_btn_tip(
-                        "btn-preview-tag", "plus", h.tip_preview_tag, false, palette.icon_muted, palette,
-                        cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickTag, window, cx)),
-                    )),
-            )
+                                })
+                                .children(preview.tags.iter().enumerate().map(|(t_ix, raw_t)| {
+                                    let (lbl, is_ai) = parse_display_tag(raw_t);
+                                    let (filter_tag, item_id_rem) = (lbl.to_string(), preview.id.clone());
+                                    let remaining_tags: Vec<String> = preview.tags.iter().enumerate()
+                                        .filter(|(i, _)| *i != t_ix).map(|(_, s)| s.clone()).collect();
+                                    h_flex().id(("preview-tag-chip", t_ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center()
+                                        .rounded(px(RADIUS_PILL)).bg(if is_ai { palette.input_bg } else { palette.chip_bg })
+                                        .border_1().border_color(palette.hairline).text_size(px(10.5))
+                                        .text_color(palette.text_secondary).cursor_pointer()
+                                        .on_click(cx.listener(move |t, _, w, cx| {
+                                            t.preview_drawer_open = false;
+                                            t.focus_root(w, cx);
+                                            t.dispatch_intent(PresenterAction::ToggleTagFilter(filter_tag.clone()), w, cx);
+                                        }))
+                                        .when(is_ai, |r| r.child(lucide_icon("sparkles", 9.0, palette.text_tertiary)))
+                                        .child(lbl.to_string())
+                                        .child(
+                                            div().id(("preview-tag-del", t_ix)).cursor_pointer()
+                                                .hover(|s| s.text_color(palette.danger_fg))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |t, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    t.dispatch_intent(PresenterAction::SetItemTags { item_id: item_id_rem.clone(), tags: remaining_tags.clone() }, w, cx);
+                                                }))
+                                                .child(lucide_icon("x", 9.0, palette.text_tertiary)),
+                                        )
+                                })),
+                        )
+                        .child(self.render_icon_btn_tip(
+                            "btn-preview-tag", "plus", h.tip_preview_tag, false, palette.icon_muted, palette,
+                            cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickTag, window, cx)),
+                        )),
+                )
+            })
             .when_some(
                 self.overlay_editor
                     .as_ref()
@@ -194,10 +202,11 @@ impl QollectHudView {
                 |col, note| {
                     col.child(
                         h_flex().id("hud-preview-note-banner").mx(px(14.)).mb(px(4.)).px(px(9.)).py(px(5.)).gap(px(6.))
-                            .items_center().rounded(px(8.)).bg(palette.accent_soft_bg).cursor_pointer()
+                            .items_center().rounded_r(px(RADIUS_SM)).bg(palette.chip_bg)
+                            .border_l_2().border_color(palette.accent_focus_border()).cursor_pointer()
                             .tooltip(text_tooltip(h.tip_preview_edit_note))
                             .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::RequestQuickNote, w, cx)))
-                            .child(lucide_icon("sticky-note", 11.5, palette.accent))
+                            .child(lucide_icon("sticky-note", 11.5, palette.text_tertiary))
                             .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(palette.text_primary).child(note)),
                     )
                 },
@@ -268,10 +277,11 @@ impl QollectHudView {
                         .child(render_swatch_chip(swatch, cx))
                         .children(specs.into_iter().map(|(id, val)| {
                             let click_val = val.clone();
-                            div().id(id).test_support().px(px(7.)).py(px(2.)).rounded(px(99.))
-                                .bg(palette.chip_bg).text_size(px(11.5)).text_color(palette.text_secondary)
+                            div().id(id).test_support().px(px(6.5)).py(px(1.5)).rounded(px(RADIUS_SM))
+                                .bg(palette.chip_bg).font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(TEXT_META)).text_color(palette.text_secondary)
                                 .cursor_pointer().tooltip(text_tooltip(h.tip_copy_swatch))
-                                .hover(|s| s.bg(palette.accent_soft_bg))
+                                .hover(|s| s.bg(palette.hover_pill_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.dispatch_intent(PresenterAction::PasteQuickEntity { value: click_val.clone() }, window, cx);
                                 }))
@@ -286,10 +296,6 @@ impl QollectHudView {
                 col.child(h_flex().px(px(14.)).pb(px(4.)).flex_wrap().items_center().gap(px(5.)).children(btns))
             })
             .child(self.render_drawer_body(preview, palette, cx))
-            .child(
-                h_flex().w_full().px(px(14.)).pb(px(5.)).justify_end()
-                    .text_size(px(10.5)).text_color(palette.text_tertiary).child(preview.time_label.clone()),
-            )
             .child(self.render_drawer_toolbar(
                 preview,
                 DrawerToolbarParams { is_compact, is_text, can_ai_text, can_open, can_reveal, ai_tags_busy, inline_tf_cap, has_overflow_menu, img_path_opt },
@@ -304,7 +310,13 @@ impl QollectHudView {
             .with_animation(
                 ("hud-preview-drawer-anim", self.preview_open_seq),
                 Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_DRAWER_MS)).with_easing(ease_out_quint()),
-                move |el, d| el.left(px(indent_px + (1.0 - d) * 16.0)).opacity(0.25 + 0.75 * d),
+                move |el, d| {
+                    if is_compact {
+                        el.opacity(0.35 + 0.65 * d)
+                    } else {
+                        el.left(px(indent_px + (1.0 - d) * 16.0)).opacity(0.25 + 0.75 * d)
+                    }
+                },
             )
     }
 }

@@ -3,7 +3,7 @@ mod dispatch_items;
 mod dispatch_paste;
 mod projection;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
@@ -18,13 +18,17 @@ use crate::actions::{PresenterAction, ShellEffect};
 use crate::error::{PresenterError, PresenterResult};
 use crate::i18n::{self, Locale, errors::ErrorMessageKey};
 use crate::model::{
-    PasteQueueMode, PreviewViewModel, StreamFilterState, SurfaceMode, ViewSnapshot, WindowDensity,
-    DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT, update_ui_layout_prefs,
+    PasteQueueMode, PreviewViewModel, StreamFilterState, SurfaceMode, UiLayoutPrefs, ViewSnapshot,
+    WindowDensity, DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT, UI_PREFS_CONFIG_KEY,
+};
+use crate::ports::{
+    DEEP_IDLE_MEMORY_TRIM_DELAY, IDLE_MEMORY_TRIM_DELAY, NoopSystemIntegrationPort,
+    SystemIntegrationPort, WORKING_SET_EMPTY_IDLE_DELAY,
 };
 use self::projection::project_preview_model;
 use crate::transforms::TransformRuleId;
 
-pub const SEARCH_DEBOUNCE_DELAY_MS: u64 = 120;
+pub const SEARCH_DEBOUNCE_DELAY_MS: u64 = 40;
 pub const HIDDEN_RETAINED_ITEMS: usize = 16;
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -44,6 +48,8 @@ pub(super) struct PresenterState {
     pub(super) surface_mode: SurfaceMode,
     pub(super) density: WindowDensity,
     pub(super) is_panel_visible: bool,
+    pub(super) dirty_while_hidden: bool,
+    pub(super) truncated_on_hide: bool,
     pub(super) history_filter: StreamFilterState,
     pub(super) collection_filter: StreamFilterState,
     pub(super) raw_items: Vec<ClipboardItem>,
@@ -73,6 +79,8 @@ impl Default for PresenterState {
             surface_mode: SurfaceMode::History,
             density: WindowDensity::Normal,
             is_panel_visible: false,
+            dirty_while_hidden: false,
+            truncated_on_hide: false,
             history_filter: StreamFilterState::default(),
             collection_filter: StreamFilterState::default(),
             raw_items: Vec::new(),
@@ -112,19 +120,6 @@ pub(super) fn extract_mergeable_text(item: &ClipboardItem) -> Option<String> {
     }
 }
 
-pub(super) fn persist_recent_searches_async(
-    data_dir: std::path::PathBuf,
-    history_recent: Vec<String>,
-    collection_recent: Vec<String>,
-) {
-    tokio::task::spawn_blocking(move || {
-        update_ui_layout_prefs(&data_dir, |prefs| {
-            prefs.recent_searches = history_recent;
-            prefs.collection_recent_searches = collection_recent;
-        });
-    });
-}
-
 pub(super) fn reset_on_panel_hidden(state: &mut PresenterState) {
     state.is_panel_visible = false;
     state.cached_full_focused = None;
@@ -137,7 +132,8 @@ pub(super) fn reset_on_panel_hidden(state: &mut PresenterState) {
     if state.collection_filter.page_limit > DEFAULT_PAGE_SIZE {
         state.collection_filter.page_limit = DEFAULT_PAGE_SIZE;
     }
-    if state.raw_items.len() > HIDDEN_RETAINED_ITEMS {
+    state.truncated_on_hide = state.raw_items.len() > HIDDEN_RETAINED_ITEMS;
+    if state.truncated_on_hide {
         state.raw_items.truncate(HIDDEN_RETAINED_ITEMS);
         state.raw_items.shrink_to_fit();
     }
@@ -232,6 +228,10 @@ impl CoreEventSink for PresenterEventBridge {
 pub struct QollectPresenter {
     pub(super) manager: Arc<ClipboardManager>,
     pub(super) state: Mutex<PresenterState>,
+    pub(super) ui_prefs: Arc<RwLock<UiLayoutPrefs>>,
+    pub(super) system_port: RwLock<Arc<dyn SystemIntegrationPort>>,
+    pub(super) idle_trim_generation: Arc<AtomicU64>,
+    pub(super) idle_trim_visible: Arc<AtomicBool>,
     pub(super) snapshot_tx: watch::Sender<Arc<ViewSnapshot>>,
     _snapshot_rx: watch::Receiver<Arc<ViewSnapshot>>,
     pub(super) now_fn: ClockFn,
@@ -254,10 +254,108 @@ impl QollectPresenter {
         Arc::new(Self {
             manager,
             state: Mutex::new(initial_state),
+            ui_prefs: Arc::new(RwLock::new(UiLayoutPrefs::default())),
+            system_port: RwLock::new(Arc::new(NoopSystemIntegrationPort)),
+            idle_trim_generation: Arc::new(AtomicU64::new(0)),
+            idle_trim_visible: Arc::new(AtomicBool::new(false)),
             snapshot_tx,
             _snapshot_rx: snapshot_rx,
             now_fn,
         })
+    }
+
+    /// Inject the platform OS side-effect adapter during desktop host startup.
+    pub fn set_system_port(&self, port: Arc<dyn SystemIntegrationPort>) {
+        *self.system_port.write() = port;
+    }
+
+    pub fn system_port(&self) -> Arc<dyn SystemIntegrationPort> {
+        Arc::clone(&self.system_port.read())
+    }
+
+    pub fn window_corner_radius_px(&self) -> f32 {
+        self.system_port().window_corner_radius_px()
+    }
+
+    /// Cancel any pending staged idle memory trim (invoked whenever HUD becomes visible).
+    pub fn cancel_idle_memory_trim(&self) {
+        self.idle_trim_generation.fetch_add(1, Ordering::SeqCst);
+        self.idle_trim_visible.store(true, Ordering::SeqCst);
+    }
+
+    /// Arm staged idle memory trim (`15s -> 180s -> 3600s`) using the injected [`SystemIntegrationPort`].
+    pub fn arm_idle_memory_trim(&self) {
+        self.idle_trim_visible.store(false, Ordering::SeqCst);
+        let target_gen = self.idle_trim_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = Arc::clone(&self.idle_trim_generation);
+        let vis_ref = Arc::clone(&self.idle_trim_visible);
+        let port = self.system_port();
+        self.schedule_idle_memory_trim(
+            vec![
+                IDLE_MEMORY_TRIM_DELAY,
+                DEEP_IDLE_MEMORY_TRIM_DELAY,
+                WORKING_SET_EMPTY_IDLE_DELAY,
+            ],
+            Arc::new(move || {
+                gen_ref.load(Ordering::SeqCst) == target_gen && !vis_ref.load(Ordering::SeqCst)
+            }),
+            Arc::new(move |stage_idx| {
+                if stage_idx >= 2 {
+                    port.trim_working_set();
+                } else {
+                    port.trim_process_heap();
+                }
+            }),
+        );
+    }
+
+    pub(super) fn persist_ui_prefs_in_background(&self, snapshot: UiLayoutPrefs) {
+        let config_repo = Arc::clone(self.manager.config_repo());
+        qollect_core::async_rt::spawn(async move {
+            if let Ok(json) = serde_json::to_string(&snapshot) {
+                let _ = config_repo
+                    .save_raw_config_value(UI_PREFS_CONFIG_KEY, &json)
+                    .await;
+            }
+        });
+    }
+
+    pub(super) async fn save_ui_prefs_now(&self, snapshot: &UiLayoutPrefs) {
+        if let Ok(json) = serde_json::to_string(snapshot) {
+            let _ = self
+                .manager
+                .config_repo()
+                .save_raw_config_value(UI_PREFS_CONFIG_KEY, &json)
+                .await;
+        }
+    }
+
+    pub(super) async fn load_ui_prefs_from_db(&self) -> UiLayoutPrefs {
+        let loaded = self
+            .manager
+            .config_repo()
+            .load_raw_config_value(UI_PREFS_CONFIG_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<UiLayoutPrefs>(&raw).ok())
+            .unwrap_or_default();
+        *self.ui_prefs.write() = loaded.clone();
+        loaded
+    }
+
+    pub(super) fn persist_recent_searches(
+        &self,
+        history_recent: Vec<String>,
+        collection_recent: Vec<String>,
+    ) {
+        let snapshot = {
+            let mut prefs = self.ui_prefs.write();
+            prefs.recent_searches = history_recent;
+            prefs.collection_recent_searches = collection_recent;
+            prefs.clone()
+        };
+        self.persist_ui_prefs_in_background(snapshot);
     }
 
     /// Lock-free synchronous snapshot read for 120fps GPU render callbacks.
@@ -481,6 +579,7 @@ impl QollectPresenter {
         }
 
         let mut state = self.state.lock().await;
+        let was_visible = state.is_panel_visible;
         let mut effects = Vec::new();
         state.last_error = None;
 
@@ -519,7 +618,9 @@ impl QollectPresenter {
             | PresenterAction::CyclePasteQueueMode
             | PresenterAction::SetPasteQueueMode(_)
             | PresenterAction::ConfirmPaste { .. }
+            | PresenterAction::SearchAndConfirmPaste { .. }
             | PresenterAction::QuickPasteById { .. }
+            | PresenterAction::QuickPasteVisibleIndex { .. }
             | PresenterAction::ConfirmMergeSelectedPaste { .. }
             | PresenterAction::CopyMergedSelected { .. }
             | PresenterAction::CopyFocusedOrSelected
@@ -535,6 +636,14 @@ impl QollectPresenter {
                 self.dispatch_item_action(&mut state, &mut effects, action)
                     .await?;
             }
+        }
+
+        if !was_visible && state.is_panel_visible {
+            self.cancel_idle_memory_trim();
+        } else if (was_visible && !state.is_panel_visible)
+            || effects.iter().any(|e| matches!(e, ShellEffect::HideWindow))
+        {
+            self.arm_idle_memory_trim();
         }
 
         Ok(effects)

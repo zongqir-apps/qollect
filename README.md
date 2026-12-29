@@ -49,6 +49,7 @@ cd collector && go vet ./... && go test -race ./...
 ## 文档索引
 
 - 工程纪律与协作规范：[`AGENTS.md`](./AGENTS.md)
-- 现役待办与规划：[`docs/plans/`](./docs/plans/)
+- 现役待办与待裁决：[`docs/plans/active-todo.md`](./docs/plans/active-todo.md)
+- 日常微瑕积压清单：[`docs/polish-backlog.md`](./docs/polish-backlog.md)
 - 历史设计归档（非现役权威）：[`docs/archive/README.md`](./docs/archive/README.md)
 - Collector 部署指南：[`collector/README.md`](./collector/README.md)

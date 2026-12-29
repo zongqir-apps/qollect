@@ -16,7 +16,7 @@ impl QollectHudView {
         let search_pb = if is_mini { 6.0 } else { 8.0 };
         let search_gap = if is_mini { 4.0 } else { 6.0 };
         let ctrl_h = if is_mini { 24.0 } else { 29.0 };
-        let ctrl_r = if is_mini { 7.0 } else { 9.0 };
+        let ctrl_r = if is_mini { RADIUS_SM } else { RADIUS_MD };
         let ctrl_icon = if is_mini { 11.5 } else { 13.0 };
 
         let calm = |el: gpui_kit::AnyElement, keep_bright: bool| if keep_bright { el } else { div().opacity(if is_mini { 0.58 } else { 0.78 }).group_hover("hud-titlebar-group", |s| s.opacity(1.0)).child(el).into_any_element() };
@@ -62,27 +62,25 @@ impl QollectHudView {
                                 palette.icon_muted, is_mini, palette,
                                 cx.listener(|this, _, window, cx| this.open_quick_note_modal(window, cx)),
                             ), self.quick_note_modal.is_some()))
-                            .when(self.settings_handles.is_some(), |row| {
-                                let tip = match update_badge.as_ref() {
-                                    Some(u) => qollect_presenter::i18n::hud::settings_update_tooltip(loc, &u.version),
-                                    None => h.tip_settings.to_string(),
-                                };
-                                row.child(calm(
-                                    div().relative()
-                                        .child(self.render_icon_btn_sized(
-                                            "btn-open-settings", "settings", tip, false, palette.icon_muted, is_mini, palette,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(ref handles) = this.settings_handles {
-                                                    handles.open_or_focus(cx);
-                                                }
-                                            }),
-                                        ))
-                                        .when(update_badge.is_some(), |w| {
-                                            w.child(div().id("hud-update-dot").absolute().top(px(3.)).right(px(3.)).w(px(6.)).h(px(6.)).rounded(px(99.)).bg(palette.accent))
-                                        }).into_any_element(),
-                                    update_badge.is_some(),
-                                ))
-                            })
+                            .when_some(
+                                self.settings_handles.as_ref().and(update_badge.as_ref()),
+                                |row, u| {
+                                    let tip = qollect_presenter::i18n::hud::settings_update_tooltip(loc, &u.version);
+                                    row.child(
+                                        div().relative()
+                                            .child(self.render_icon_btn_sized(
+                                                "btn-open-settings", "settings", tip, false, palette.icon_muted, is_mini, palette,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Some(ref handles) = this.settings_handles {
+                                                        handles.open_or_focus(cx);
+                                                    }
+                                                }),
+                                            ))
+                                            .child(div().id("hud-update-dot").absolute().top(px(3.)).right(px(3.)).w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent))
+                                            .into_any_element(),
+                                    )
+                                },
+                            )
                             .child(calm(self.render_icon_btn_sized(
                                 "btn-always-on-top", "pin", if is_always_on_top { h.tip_unpin } else { h.tip_pin }, is_always_on_top,
                                 if is_always_on_top { palette.accent } else { palette.icon_muted }, is_mini, palette,
@@ -115,7 +113,7 @@ impl QollectHudView {
                     )
                     .child(
                         div().id("tab-collection").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                            .when(is_collection, |d| d.border_1().border_color(palette.favorite_gold))
+                            .when(is_collection, |d| d.border_1().border_color(palette.favorite_active_border()))
                             .bg(if is_collection { palette.favorite_soft_bg } else { palette.chip_bg })
                             .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(if is_collection { h.tip_back_history } else { h.tip_open_collection })).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::ToggleSurfaceMode, window, cx)))
@@ -125,7 +123,7 @@ impl QollectHudView {
                         let tag_on = self.tag_filter_open || !self.snapshot.active_filter.selected_tags.is_empty();
                         row.child(
                             div().id("btn-tag-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                                .when(tag_on, |d| d.border_1().border_color(palette.accent))
+                                .when(tag_on, |d| d.border_1().border_color(palette.accent_focus_border()))
                                 .bg(if tag_on { palette.accent_soft_bg } else { palette.chip_bg })
                                 .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_tag)).hover(|s| s.bg(palette.hover_pill_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -138,7 +136,7 @@ impl QollectHudView {
                     })
                     .child(
                         div().id("btn-type-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                            .when(has_type_filter || self.type_filter_open, |d| d.border_1().border_color(palette.accent))
+                            .when(has_type_filter || self.type_filter_open, |d| d.border_1().border_color(palette.accent_focus_border()))
                             .bg(if has_type_filter || self.type_filter_open { palette.accent_soft_bg } else { palette.chip_bg })
                             .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_type)).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -167,7 +165,7 @@ impl QollectHudView {
                             .child(lucide_icon("tag", 10.5, palette.accent))
                             .children(matches.into_iter().enumerate().map(|(ix, f)| {
                                 let tag = f.tag.clone();
-                                h_flex().id(("inline-tag-sug", ix)).px(px(7.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(99.))
+                                h_flex().id(("inline-tag-sug", ix)).px(px(7.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
                                     .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |t, _, w, cx| {
@@ -193,7 +191,7 @@ impl QollectHudView {
                                     .children(self.snapshot.active_filter.recent_searches.iter().take(4).enumerate().map(|(ix, q)| {
                                         let query = q.clone();
                                         let rem = q.clone();
-                                        h_flex().id(("recent-search", ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(99.))
+                                        h_flex().id(("recent-search", ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
                                             .bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_secondary)
                                             .cursor_pointer().hover(|s| s.bg(palette.accent_soft_bg))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -242,7 +240,7 @@ impl QollectHudView {
                             ))
                             .children(self.snapshot.active_filter.selected_tags.iter().enumerate().map(|(ix, tag)| {
                                 let rem = tag.clone();
-                                h_flex().id(("active-tag-chip", ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(99.))
+                                h_flex().id(("active-tag-chip", ix)).px(px(6.)).py(px(1.5)).gap(px(3.)).items_center().rounded(px(RADIUS_PILL))
                                     .bg(palette.accent_soft_bg).text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
                                     .on_click(cx.listener(move |t, _, w, cx| t.dispatch_intent(PresenterAction::ToggleTagFilter(rem.clone()), w, cx)))
                                     .child(tag.clone())
@@ -324,6 +322,26 @@ impl QollectHudView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_icon_btn_sized_bg(
+        &self,
+        id: impl Into<ElementId>,
+        icon: &'static str,
+        tip: impl Into<String>,
+        active: bool,
+        active_bg: Hsla,
+        icon_color: Hsla,
+        compact: bool,
+        palette: &MacHudPalette,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui_kit::AnyElement {
+        let (box_px, r_px, icon_px) = if compact { (22.0, RADIUS_SM, 11.5) } else { (26.0, RADIUS_MD, 13.0) };
+        div().id(id).test_support().w(px(box_px)).h(px(box_px)).rounded(px(r_px)).flex().items_center().justify_center().cursor_pointer()
+            .tooltip(text_tooltip(tip))
+            .when(active, |el| el.bg(active_bg)).hover(|s| s.bg(palette.hover_pill_bg))
+            .on_click(on_click).child(lucide_icon(icon, icon_px, icon_color)).into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_icon_btn_sized(
         &self,
         id: impl Into<ElementId>,
@@ -335,11 +353,7 @@ impl QollectHudView {
         palette: &MacHudPalette,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui_kit::AnyElement {
-        let (box_px, r_px, icon_px) = if compact { (22.0, 6.0, 11.5) } else { (26.0, 8.0, 13.0) };
-        div().id(id).test_support().w(px(box_px)).h(px(box_px)).rounded(px(r_px)).flex().items_center().justify_center().cursor_pointer()
-            .tooltip(text_tooltip(tip))
-            .when(active, |el| el.bg(palette.accent_soft_bg)).hover(|s| s.bg(palette.hover_pill_bg))
-            .on_click(on_click).child(lucide_icon(icon, icon_px, icon_color)).into_any_element()
+        self.render_icon_btn_sized_bg(id, icon, tip, active, palette.accent_soft_bg, icon_color, compact, palette, on_click)
     }
 
     #[allow(clippy::too_many_arguments)]

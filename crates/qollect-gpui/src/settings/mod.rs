@@ -19,17 +19,15 @@ use gpui_kit::{
     AnyWindowHandle, Context, Entity, FocusHandle, KeyDownEvent, SharedString, Subscription,
     Window, WindowControlArea, div, px,
 };
-use qollect_host::{is_win32_autostart_enabled, parse_global_hotkey};
 use qollect_presenter::{
     AiSettingsDto, CollectorSettingsDto, EmailRelayConfig, GeneralSettingsDto, Locale,
     OcrSettingsDto, StorageSummaryDto, settings_text,
 };
 
-use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, lucide_icon};
+use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_PILL, RADIUS_SM, lucide_icon};
 
 pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
-pub(super) const AUTOSTART_REG_NAME: &str = "Qollect";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -135,18 +133,13 @@ impl SettingsWindowView {
     ) -> Self {
         let snap = handles.settings().load_snapshot_sync();
         let general = snap.general;
+        let autostart_actual = snap.autostart_actual;
         let email = snap.email;
         let ai = snap.ai;
         let ocr = snap.ocr;
         let collector = snap.collector;
         let storage = snap.storage;
         let s = settings_text(Locale::from_tag(&general.language));
-
-        let autostart_actual = if cfg!(target_os = "windows") {
-            is_win32_autostart_enabled(AUTOSTART_REG_NAME)
-        } else {
-            general.autostart_enabled
-        };
 
         let mk = |ph: &'static str, val: String, w: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(w, cx).placeholder(ph).default_value(val))
@@ -272,10 +265,10 @@ impl Render for SettingsWindowView {
                     if ev.keystroke.modifiers.platform { parts.push("win".into()); }
                     parts.push(k);
                     let spec = parts.join("+");
-                    match parse_global_hotkey(&spec) {
-                        Ok(parsed) => {
+                    match this.handles.settings().validate_hotkey(&spec) {
+                        Ok(canonical) => {
                             this.recording_shortcut = false;
-                            this.shortcut_input.update(cx, |i, cx| i.set_value(parsed.canonical.clone(), window, cx));
+                            this.shortcut_input.update(cx, |i, cx| i.set_value(canonical, window, cx));
                             this.apply_hotkey(window, cx);
                         }
                         Err(err) => this.show_error_toast(qollect_presenter::i18n::settings::invalid_hotkey(loc, &spec, &err), window, cx),
@@ -292,7 +285,7 @@ impl Render for SettingsWindowView {
             }))
             .relative()
             .size_full()
-            .rounded(px(qollect_host::hud_window_corner_radius_px()))
+            .rounded(px(self.handles.settings().window_corner_radius_px()))
             .border_1()
             .border_color(palette.window_border)
             .overflow_hidden()
@@ -323,7 +316,7 @@ impl Render for SettingsWindowView {
                     )
                     .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(
-                        div().id("btn-settings-close").w(px(26.)).h(px(26.)).rounded(px(6.))
+                        div().id("btn-settings-close").w(px(26.)).h(px(26.)).rounded(px(RADIUS_SM))
                             .flex().items_center().justify_center().cursor_pointer()
                             .hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -364,7 +357,7 @@ impl Render for SettingsWindowView {
                                     .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
                                     .child(div().flex_1().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(tab.label(loc)))
                                     .when(tab == SettingsTab::About && self.handles.available_update().is_some(), |r| {
-                                        r.child(div().w(px(6.)).h(px(6.)).rounded(px(99.)).bg(palette.accent))
+                                        r.child(div().w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent))
                                     })
                             }))
                             .child(div().flex_1())
@@ -394,7 +387,7 @@ impl Render for SettingsWindowView {
                 let toast_bg = palette.toast_bg(is_error);
                 root.child(
                     div().absolute().bottom(px(14.)).left(px(180.)).right(px(18.)).flex().justify_center().child(
-                        div().px(px(14.)).py(px(6.)).rounded(px(99.)).bg(toast_bg)
+                        div().px(px(14.)).py(px(6.)).rounded(px(RADIUS_PILL)).bg(toast_bg)
                             .border_1().border_color(palette.toast_border())
                             .text_size(px(11.5)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows())
                             .child(msg),

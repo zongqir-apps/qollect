@@ -7,13 +7,12 @@ use std::time::Duration;
 
 use gpui_kit::{Context, SharedString, Window};
 use parking_lot::Mutex;
-use qollect_host::{DEFAULT_TOGGLE_SHORTCUT, resolve_startup_hotkey, set_win32_autostart};
 use qollect_presenter::{
-    AiSaveRequest, CollectorSaveRequest, MASKED_EMAIL_PASSWORD, UpdateCheckResult,
-    UpdateDownloadProgress, i18n::settings as st_i18n, settings_text,
+    AiSaveRequest, CollectorSaveRequest, UpdateCheckResult, UpdateDownloadProgress,
+    build_merged_email_relay_config, i18n::settings as st_i18n, settings_text,
 };
 
-use super::{AUTOSTART_REG_NAME, SettingsWindowView};
+use super::SettingsWindowView;
 
 impl SettingsWindowView {
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -43,16 +42,15 @@ impl SettingsWindowView {
 
     pub(super) fn reset_default_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording_shortcut = false;
-        self.shortcut_input.update(cx, |i, cx| i.set_value(DEFAULT_TOGGLE_SHORTCUT.to_string(), window, cx));
+        let def = self.handles.settings().default_toggle_shortcut();
+        self.shortcut_input.update(cx, |i, cx| i.set_value(def.to_string(), window, cx));
         self.apply_hotkey(window, cx);
     }
 
     pub(super) fn toggle_shortcut_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording_shortcut = !self.recording_shortcut;
         if self.recording_shortcut {
-            if let Some(ref daemon) = self.handles.tray_daemon {
-                let _ = daemon.rebind_hotkey_sync(None);
-            }
+            self.handles.settings().suspend_hotkey_for_recording();
             self.focus_handle.focus(window, cx);
             self.show_toast(settings_text(self.locale()).toast_hk_recording, window, cx);
         } else {
@@ -62,13 +60,10 @@ impl SettingsWindowView {
     }
 
     pub(super) fn restore_current_hotkey(&self) {
-        if let Some(ref daemon) = self.handles.tray_daemon {
-            let parsed = resolve_startup_hotkey(
-                self.general.toggle_window_shortcut_enabled,
-                &self.general.toggle_window_shortcut,
-            );
-            let _ = daemon.rebind_hotkey_sync(parsed);
-        }
+        self.handles.settings().restore_hotkey(
+            self.general.toggle_window_shortcut_enabled,
+            &self.general.toggle_window_shortcut,
+        );
     }
 
     pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -92,15 +87,21 @@ impl SettingsWindowView {
 
     pub(super) fn toggle_autostart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.autostart_actual;
-        match set_win32_autostart(AUTOSTART_REG_NAME, next, "--minimized") {
-            Ok(()) => {
-                self.autostart_actual = next;
-                self.general.autostart_enabled = next;
-                let s = settings_text(self.locale());
-                self.save_general_now(if next { s.toast_autostart_on } else { s.toast_autostart_off }, window, cx);
-            }
-            Err(err) => self.show_toast(err, window, cx),
-        }
+        let base = self.general.clone();
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = settings.toggle_autostart_async(base, next).await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(saved) => {
+                    view.autostart_actual = next;
+                    view.general = saved;
+                    let s = settings_text(view.locale());
+                    view.show_toast(if next { s.toast_autostart_on } else { s.toast_autostart_off }, window, cx);
+                }
+                Err(err) => view.show_error_toast(err.localized(view.locale()), window, cx),
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cancel_shortcut_recording(&mut self) {
@@ -111,71 +112,47 @@ impl SettingsWindowView {
     }
 
     pub(super) fn apply_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let loc = self.locale();
-        let s = settings_text(loc);
-        let was_recording = self.recording_shortcut;
         self.recording_shortcut = false;
-        let raw = self.shortcut_input.read(cx).value().trim().to_ascii_lowercase();
-        if raw.is_empty() {
-            if was_recording {
-                self.restore_current_hotkey();
-            }
-            self.show_error_toast(s.toast_hk_empty, window, cx);
-            return;
-        }
-        let parsed = resolve_startup_hotkey(self.general.toggle_window_shortcut_enabled, &raw);
-        if self.general.toggle_window_shortcut_enabled && parsed.is_none() {
-            if was_recording {
-                self.restore_current_hotkey();
-            }
-            self.show_error_toast(st_i18n::unsupported_hotkey(loc, &raw), window, cx);
-            return;
-        }
-        if let Some(daemon) = self.handles.tray_daemon.clone() {
-            let fallback = resolve_startup_hotkey(
-                self.general.toggle_window_shortcut_enabled,
-                &self.general.toggle_window_shortcut,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let r = daemon.rebind_hotkey_sync(parsed);
-                        if r.is_err() {
-                            let _ = daemon.rebind_hotkey_sync(fallback);
-                        }
-                        r
-                    })
-                    .await;
-                let _ = this.update_in(cx, |view, window, cx| match res {
-                    Ok(()) => {
-                        view.general.toggle_window_shortcut = raw;
-                        view.save_general_now(settings_text(view.locale()).toast_hk_saved, window, cx);
-                    }
-                    Err(err) => {
-                        view.shortcut_input.update(cx, |i, cx| {
-                            i.set_value(view.general.toggle_window_shortcut.clone(), window, cx);
-                        });
-                        view.show_error_toast(err, window, cx);
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        self.general.toggle_window_shortcut = raw;
-        self.save_general_now(s.toast_hk_saved, window, cx);
+        let raw = self.shortcut_input.read(cx).value().to_string();
+        let base = self.general.clone();
+        let enabled = self.general.toggle_window_shortcut_enabled;
+        let prev_shortcut = self.general.toggle_window_shortcut.clone();
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = settings.apply_hotkey_async(base, enabled, raw).await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(saved) => {
+                    view.shortcut_input.update(cx, |i, cx| {
+                        i.set_value(saved.toggle_window_shortcut.clone(), window, cx);
+                    });
+                    view.general = saved;
+                    view.show_toast(settings_text(view.locale()).toast_hk_saved, window, cx);
+                }
+                Err(err) => {
+                    view.shortcut_input.update(cx, |i, cx| {
+                        i.set_value(prev_shortcut, window, cx);
+                    });
+                    view.show_error_toast(err.localized(view.locale()), window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn save_or_test_email(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut cfg = self.email.clone();
-        cfg.smtp_host = self.email_host.read(cx).value().trim().to_string();
-        cfg.smtp_port = self.email_port.read(cx).value().trim().parse::<u16>().unwrap_or(465);
-        cfg.from_address = self.email_from.read(cx).value().trim().to_string();
-        cfg.username = self.email_user.read(cx).value().trim().to_string();
-        let raw_pass = self.email_pass.read(cx).value().to_string();
-        cfg.password = if raw_pass.trim().is_empty() { MASKED_EMAIL_PASSWORD.to_string() } else { raw_pass };
-        cfg.default_recipients = self.email_recips.read(cx).value().split([',', ';', '\u{ff0c}', '\u{ff1b}']).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
+        let cfg = build_merged_email_relay_config(
+            &self.email,
+            self.email.enabled,
+            self.email.allow_insecure_certs,
+            &self.email_host.read(cx).value(),
+            &self.email_port.read(cx).value(),
+            &self.email.encryption,
+            &self.email_user.read(cx).value(),
+            &self.email_pass.read(cx).value(),
+            &self.email_from.read(cx).value(),
+            &self.email_recips.read(cx).value(),
+            true,
+        );
         let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = settings.save_or_test_email_async(cfg, test_only).await;
@@ -421,7 +398,7 @@ impl SettingsWindowView {
             }
         }).detach();
         let settings = self.handles.settings().clone();
-        let tray = self.handles.tray_daemon.clone();
+        let settings_install = settings.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = settings
                 .download_and_verify_update_async(
@@ -439,11 +416,8 @@ impl SettingsWindowView {
                 match res {
                     Ok(exe_path) => {
                         v.update_status = Some(s.status_installing_update.into());
-                        match qollect_host::launch_silent_windows_installer(&exe_path) {
-                            Ok(()) => {
-                                if let Some(ref d) = tray { d.request_graceful_quit(); }
-                            }
-                            Err(err) => v.update_error = Some(err),
+                        if let Err(err) = settings_install.launch_installer_and_quit(&exe_path) {
+                            v.update_error = Some(err);
                         }
                     }
                     Err(err) => {

@@ -69,6 +69,10 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 10. **热路径纪律（惰性加载 + 零无谓分配）**
     - 渲染循环（如 `stream.rs`）、预览与剪贴板入库路径坚持惰性解码（缩略图封顶 `640px`，原图仅灯箱解）、隐藏真清缓存、慢 I/O 移出状态锁与冷启动帧；禁止在每帧循环里高频 `clone` 整张视图模型或重复做无意义字符串拼接。
 
+11. **反复修补三振熔断**（停止打补丁，转向局部重构）
+    - **触发阈值**：同一模块、状态流或缺陷在 `git log` 中已历经 `>= 3` 轮补丁修复仍反复复发，或每次修补都引发“**修 A 坏 B**”的跷跷板回归时，**立即停止继续叠加特判补丁**。
+    - **强制先设计再动刀**：先翻查该模块的历史修复提交、定位共同根因，输出**有边界的局部重构方案**（明确新状态机/所有权边界、不得破坏的不变量、权衡代价与回滚范围），经用户拍板后再动代码；严禁借机无边界重写无关模块，也不得破坏四层架构防火墙与核心刚需红线。
+
 ## 代码结构（现役）
 
 - `crates/qollect-core/`: 核心领域模型、SQLite/FTS5 仓储、剪贴板监听、AI/本地 OCR/翻译守卫、离线二维码生成、Collector 上报（零 GUI 依赖）。
@@ -77,7 +81,7 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 - `crates/qollect-gpui/`: 原生 GPU 界面壳（`#![forbid(unsafe_code)]`，含 HUD、预览抽屉、弹窗、设置页与内置资源）。
 - `packaging/windows/`: Inno Setup 安装包脚本（`qollect-gpui.iss`）。
 - `collector/`: 独立 Go 自托管采集与归档服务（`/healthz`、`/v1/clipboard-events`）。
-- `docs/plans/`: 设计调研与待办规划文档（当前重点参考 [`docs/plans/2026-12-29-ui-polish-todo-and-acrylic-research.md`](docs/plans/2026-12-29-ui-polish-todo-and-acrylic-research.md)）。
+- `docs/plans/`: 现役待办与待裁决清单（唯一入口 [`docs/plans/active-todo.md`](docs/plans/active-todo.md)）。
 
 ## 常用命令与本地门禁
 
