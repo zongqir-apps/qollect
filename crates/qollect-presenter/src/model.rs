@@ -13,6 +13,12 @@ use crate::format::{
 use crate::transforms::{TransformOption, TransformRuleId};
 
 /// Persisted lightweight UI layout preferences (`<data_dir>/gpui_ui_state.json`).
+///
+/// Dual-source truth boundary:
+/// - SQLite `config_repo` is authoritative for business/integration/secret settings (general, AI, OCR, collector).
+/// - `gpui_ui_state.json` stores ephemeral UI layout (`density`, `normal_width/height`, `glass_opacity`)
+///   and local input MRU/drafts (`recent_searches`, `collection_recent_searches`, `quick_note_draft`).
+///   Plaintext MRU/draft fields are scrubbed together with SQLite in `SettingsPresenter::clear_all_data_async`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiLayoutPrefs {
     #[serde(default)]
@@ -31,6 +37,8 @@ pub struct UiLayoutPrefs {
     pub quick_note_bg: Option<String>,
     #[serde(default)]
     pub glass_opacity: Option<f32>,
+    #[serde(default)]
+    pub tray_pin_hint_dismissed: bool,
 }
 
 impl Default for UiLayoutPrefs {
@@ -44,6 +52,7 @@ impl Default for UiLayoutPrefs {
             quick_note_draft: String::new(),
             quick_note_bg: None,
             glass_opacity: None,
+            tray_pin_hint_dismissed: false,
         }
     }
 }
@@ -469,6 +478,8 @@ pub struct ViewSnapshot {
     pub timeline_offsets: TimelineGroupOffsets,
     pub has_more: bool,
     pub scroll_to_top_seq: u64,
+    pub today_count: usize,
+    pub latest_capture_seq: u64,
     pub last_error: Option<String>,
 }
 
@@ -491,6 +502,8 @@ impl Default for ViewSnapshot {
             timeline_offsets: TimelineGroupOffsets::default(),
             has_more: false,
             scroll_to_top_seq: 0,
+            today_count: 0,
+            latest_capture_seq: 0,
             last_error: None,
         }
     }

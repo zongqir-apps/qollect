@@ -1,13 +1,17 @@
 //! Independent on-demand `720×560` GPUI Settings Window (0 MB idle memory when closed).
 //! Covers General, Capture, Shortcuts (live Win32 hotkey rebind), Integrations (AI, Native OCR, Collector), and Data.
 
+mod handles;
 mod panels;
+
+pub use handles::SettingsRuntimeHandles;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     input::{InputEvent, InputState},
@@ -15,19 +19,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, SharedString,
-    Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
-    WindowOptions, div, px, size,
+    AnyWindowHandle, Context, Entity, FocusHandle, KeyDownEvent, SharedString, Subscription,
+    Window, WindowControlArea, div, px,
 };
 use parking_lot::Mutex;
 use qollect_host::{
-    DEFAULT_TOGGLE_SHORTCUT, TrayDaemonHandle, is_win32_autostart_enabled, parse_global_hotkey,
+    DEFAULT_TOGGLE_SHORTCUT, is_win32_autostart_enabled, parse_global_hotkey,
     resolve_startup_hotkey, set_win32_autostart,
 };
 use qollect_presenter::{
     AiSaveRequest, AiSettingsDto, CollectorSaveRequest, CollectorSettingsDto, GeneralSettingsDto,
-    OcrSettingsDto, QollectPresenter, SettingsPresenter, StorageSummaryDto, UpdateCheckResult,
-    UpdateDownloadProgress, UpdateManifestDto,
+    OcrSettingsDto, StorageSummaryDto, UpdateCheckResult, UpdateDownloadProgress,
 };
 
 use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, lucide_icon, rgba_alpha};
@@ -58,136 +60,7 @@ impl SettingsTab {
     ];
 }
 
-#[derive(Clone)]
-pub struct SettingsRuntimeHandles {
-    pub presenter: Arc<QollectPresenter>,
-    settings: SettingsPresenter,
-    pub tray_daemon: Option<TrayDaemonHandle>,
-    available_update: Arc<Mutex<Option<UpdateManifestDto>>>,
-    active_window: Arc<Mutex<Option<AnyWindowHandle>>>,
-    opening: Arc<AtomicBool>,
-    hud_window: Arc<Mutex<Option<AnyWindowHandle>>>,
-}
-
-impl SettingsRuntimeHandles {
-    pub fn new(
-        presenter: Arc<QollectPresenter>,
-        tray_daemon: Option<TrayDaemonHandle>,
-    ) -> Self {
-        let settings = presenter.settings();
-        Self {
-            presenter,
-            settings,
-            tray_daemon,
-            available_update: Arc::new(Mutex::new(None)),
-            active_window: Arc::new(Mutex::new(None)),
-            opening: Arc::new(AtomicBool::new(false)),
-            hud_window: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn settings(&self) -> &SettingsPresenter {
-        &self.settings
-    }
-
-    pub fn available_update(&self) -> Option<UpdateManifestDto> {
-        self.available_update.lock().clone()
-    }
-
-    pub fn set_available_update(&self, manifest: Option<UpdateManifestDto>) {
-        *self.available_update.lock() = manifest;
-    }
-
-    pub fn bind_hud_window(&self, handle: AnyWindowHandle) {
-        *self.hud_window.lock() = Some(handle);
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.opening.load(Ordering::SeqCst) || self.active_window.lock().is_some()
-    }
-
-    pub fn activate_hud_window(&self, cx: &mut App) {
-        if let Some(hud) = *self.hud_window.lock() {
-            let _ = cx.update_window(hud, |_, window, _| {
-                window.activate_window();
-            });
-        }
-    }
-
-    /// Open the independent `720×560` Settings Window on demand, or activate the existing one.
-    pub fn open_or_focus(&self, cx: &mut App) {
-        if let Some(existing) = *self.active_window.lock() {
-            let focused = cx
-                .update_window(existing, |_, window, _| {
-                    window.activate_window();
-                })
-                .is_ok();
-            if focused {
-                return;
-            }
-            *self.active_window.lock() = None;
-        }
-        if self
-            .opening
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-
-        let handles = self.clone();
-        let bounds = Bounds::centered(
-            None,
-            size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)),
-            cx,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(620.), px(460.))),
-            titlebar: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            kind: WindowKind::Normal,
-            focus: true,
-            show: true,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: true,
-            app_id: Some(crate::APP_IDENTIFIER.to_string()),
-            ..WindowOptions::default()
-        };
-
-        let active_slot = Arc::clone(&self.active_window);
-        let opening_flag = Arc::clone(&self.opening);
-        let opening_err = Arc::clone(&self.opening);
-        let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            crate::host::apply_window_rounding_for_gpui_window(window, cx.theme().is_dark());
-            let my_handle = window.window_handle();
-            *active_slot.lock() = Some(my_handle);
-            opening_flag.store(false, Ordering::SeqCst);
-            let slot_close = Arc::clone(&active_slot);
-            let view = cx.new(|cx| SettingsWindowView::new(handles, my_handle, window, cx));
-            let view_close = view.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                let _ = view_close.update(cx, |v, _| v.cancel_shortcut_recording());
-                let mut slot = slot_close.lock();
-                if *slot == Some(my_handle) {
-                    *slot = None;
-                }
-                true
-            });
-            view
-        });
-        cx.spawn(async move |_| {
-            if let Err(err) = task.await {
-                opening_err.store(false, Ordering::SeqCst);
-                eprintln!("[qollect-gpui] failed to open settings window: {err}");
-            }
-        })
-        .detach();
-    }
-}
-
-pub(super) struct SettingsWindowView {
+pub(crate) struct SettingsWindowView {
     pub(super) handles: SettingsRuntimeHandles,
     window_handle: AnyWindowHandle,
     focus_handle: FocusHandle,
@@ -231,21 +104,18 @@ impl Drop for SettingsWindowView {
             self.recording_shortcut = false;
             self.restore_current_hotkey();
         }
-        let mut slot = self.handles.active_window.lock();
-        if *slot == Some(self.window_handle) {
-            *slot = None;
-        }
+        self.handles.clear_window_slot(self.window_handle);
     }
 }
 
 impl SettingsWindowView {
-    pub fn new(
+    pub(crate) fn new(
         handles: SettingsRuntimeHandles,
         window_handle: AnyWindowHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snap = handles.settings.load_snapshot_sync();
+        let snap = handles.settings().load_snapshot_sync();
         let general = snap.general;
         let ai = snap.ai;
         let ocr = snap.ocr;
@@ -386,12 +256,9 @@ impl SettingsWindowView {
 
     pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.general.clone();
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.save_general_sync(&cfg) })
-                .await;
+            let res = settings.save_general_async(cfg).await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(saved) => {
                     view.general = saved;
@@ -489,12 +356,9 @@ impl SettingsWindowView {
             api_key_input: self.ai_key.read(cx).value().to_string(),
             model_input: self.ai_model.read(cx).value().to_string(),
         };
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.save_or_test_ai_sync(req, test_only) })
-                .await;
+            let res = settings.save_or_test_ai_async(req, test_only).await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
@@ -514,12 +378,9 @@ impl SettingsWindowView {
 
     pub(super) fn save_or_test_ocr(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.ocr.clone();
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.save_or_test_ocr_sync(cfg, test_only) })
-                .await;
+            let res = settings.save_or_test_ocr_async(cfg, test_only).await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
@@ -538,12 +399,9 @@ impl SettingsWindowView {
             endpoint_input: self.collector_endpoint.read(cx).value().to_string(),
             token_input: self.collector_token.read(cx).value().to_string(),
         };
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.save_or_test_collector_sync(req, test_only) })
-                .await;
+            let res = settings.save_or_test_collector_async(req, test_only).await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
@@ -562,13 +420,10 @@ impl SettingsWindowView {
     }
 
     pub(super) fn sync_collector_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         self.show_toast("正在触发 Collector 同步...", window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.sync_collector_now_sync() })
-                .await;
+            let res = settings.sync_collector_now_async().await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(r) => view.show_toast(
                     format!("同步完成：本次上传 {} 条，今日共 {} 条，待传 {} 条", r.uploaded, r.today_uploaded, r.pending),
@@ -584,13 +439,10 @@ impl SettingsWindowView {
         let items_raw = self.cleanup_max_items_input.read(cx).value().to_string();
         let days_raw = self.cleanup_max_days_input.read(cx).value().to_string();
         let base = self.general.clone();
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    settings.validate_and_save_cleanup_policy_sync(&base, &items_raw, &days_raw)
-                })
+            let res = settings
+                .validate_and_save_cleanup_policy_async(base, items_raw, days_raw)
                 .await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(saved) => {
@@ -604,12 +456,9 @@ impl SettingsWindowView {
     }
 
     pub(super) fn compact_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.compact_database_sync() })
-                .await;
+            let res = settings.compact_database_async().await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(storage) => {
                     view.storage = storage;
@@ -622,7 +471,7 @@ impl SettingsWindowView {
     }
 
     pub(super) fn open_data_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -646,12 +495,9 @@ impl SettingsWindowView {
         cx.notify();
         let current_ver = env!("QOLLECT_APP_VERSION").to_string();
         let handles = self.handles.clone();
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.check_for_update_sync(&current_ver) })
-                .await;
+            let res = settings.check_for_update_async(current_ver).await;
             let _ = this.update_in(cx, |v, _, cx| {
                 v.update_checking = false;
                 match res {
@@ -700,19 +546,16 @@ impl SettingsWindowView {
                 }).is_err() { break; }
             }
         }).detach();
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         let tray = self.handles.tray_daemon.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    settings.download_and_verify_update_sync(
-                        &manifest,
-                        |p: UpdateDownloadProgress| {
-                            *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
-                        },
-                    )
-                })
+            let res = settings
+                .download_and_verify_update_async(
+                    manifest,
+                    move |p: UpdateDownloadProgress| {
+                        *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
+                    },
+                )
                 .await;
             done_flag.store(true, Ordering::Relaxed);
             let _ = this.update_in(cx, |v, w, cx| {
@@ -758,18 +601,72 @@ impl SettingsWindowView {
             return;
         }
         self.clear_all_armed = false;
-        let settings = self.handles.settings.clone();
+        let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.clear_all_data_sync() })
-                .await;
+            let res = settings.clear_all_data_async().await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(storage) => {
                     view.storage = storage;
                     view.show_toast("已清空全部本地剪贴板历史与收藏", window, cx);
                 }
                 Err(e) => view.show_error_toast(format!("清空失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn export_json_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_new_path(std::path::Path::new(&self.storage.data_dir_display), Some("qollect-backup.json"));
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest_path))) = rx.await else {
+                return;
+            };
+            let res = settings.export_json_backup_async(dest_path).await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(stats) => {
+                    let msg = if stats.skipped_binary_count > 0 {
+                        format!("已导出 {} 条文本记录（跳过 {} 条图片/文件）", stats.exported_count, stats.skipped_binary_count)
+                    } else {
+                        format!("已导出 {} 条文本记录", stats.exported_count)
+                    };
+                    view.show_toast(msg, window, cx);
+                }
+                Err(e) => view.show_error_toast(format!("导出失败: {e}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn import_json_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Qollect JSON 备份文件".into()),
+        });
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(src_path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = settings.import_json_backup_async(src_path).await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(stats) => {
+                    view.storage = stats.storage;
+                    view.show_toast(
+                        format!(
+                            "已导入 {} 条 · 合并 {} 条 · 跳过 {} 条",
+                            stats.imported_count, stats.merged_count, stats.skipped_count
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                Err(e) => view.show_error_toast(format!("导入失败: {e}"), window, cx),
             });
         })
         .detach();
@@ -795,11 +692,7 @@ impl SettingsWindowView {
 
     fn close_and_return_to_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_shortcut_recording();
-        let mut slot = self.handles.active_window.lock();
-        if *slot == Some(self.window_handle) {
-            *slot = None;
-        }
-        drop(slot);
+        self.handles.clear_window_slot(self.window_handle);
         let handles = self.handles.clone();
         window.remove_window();
         cx.defer(move |cx| {
@@ -860,6 +753,7 @@ impl Render for SettingsWindowView {
             .border_color(palette.window_border)
             .overflow_hidden()
             .bg(palette.window_bg)
+            .shadow(palette.window_rim_shadows())
             .text_color(palette.text_primary)
             .child(
                 h_flex()
@@ -879,9 +773,9 @@ impl Render for SettingsWindowView {
                                     .child(lucide_icon("arrow-left", 13.0, palette.text_primary))
                                     .child(div().text_size(px(11.5)).text_color(palette.text_primary).child("返回")),
                             )
-                            .child(div().w(px(1.)).h(px(14.)).bg(palette.hairline))
+                            .child(Separator::vertical().w(px(1.)).h(px(14.)).color(palette.hairline))
                             .child(lucide_icon("settings", 14.0, palette.accent))
-                            .child(div().text_size(px(13.)).font_semibold().child("Qollect 设置")),
+                            .child(div().text_size(px(13.)).font_medium().child("Qollect 设置")),
                     )
                     .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(

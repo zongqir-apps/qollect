@@ -115,10 +115,12 @@ pub enum PresenterAction {
     OpenQuickNoteById { item_id: String },
     /// Atomically open the Quick Tag overlay for a specific item ID.
     OpenQuickTagById { item_id: String },
-    /// Delete a specific item by ID (context menu delete).
+    /// Delete a specific item by ID (soft delete with Undo Toast).
     DeleteItem { item_id: String },
-    /// Delete focused item (or all `selected_ids` when multi-select is active).
+    /// Delete focused item (or all `selected_ids` when multi-select is active; soft delete with Undo Toast).
     DeleteFocusedOrSelected,
+    /// Restore previously soft-deleted items (from Undo Toast).
+    RestoreDeletedItems { item_ids: Vec<String> },
     /// Edit the original text body of an existing item in place.
     UpdateItemContent { item_id: String, content: String },
     /// Prepare an offline QR code payload for a text/link/code item.
@@ -172,6 +174,13 @@ pub enum PresenterAction {
     RefreshFromCore,
 }
 
+/// Action attached to a 4-second Undo Toast banner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UndoAction {
+    RestoreDeleted(Vec<String>),
+    RestoreFavorite(Vec<String>),
+}
+
 /// Declarative side-effects returned to the thin UI shell after state transitions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShellEffect {
@@ -183,4 +192,5 @@ pub enum ShellEffect {
     OpenQuickNoteOverlay { item_id: String },
     OpenQuickTagOverlay { item_ids: Vec<String> },
     ToastFeedback { message: String },
+    UndoToast { message: String, undo: UndoAction },
 }

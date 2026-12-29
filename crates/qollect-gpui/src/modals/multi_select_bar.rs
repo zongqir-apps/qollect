@@ -45,7 +45,7 @@ where
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, ev, w, cx); }))
             .child(lucide_icon(icon, 12.5, fg))
-            .when_some(badge, |r, b| r.child(div().text_size(px(10.5)).font_semibold().text_color(fg).child(b)))
+            .when_some(badge, |r, b| r.child(div().text_size(px(10.5)).font_medium().text_color(fg).child(b)))
             .into_any_element()
     };
 
@@ -56,7 +56,7 @@ where
         .child(
             h_flex().items_center().gap(px(4.))
                 .child(div().min_w(px(22.)).h(px(22.)).px(px(6.)).rounded(px(99.)).bg(palette.accent_soft_bg)
-                    .flex().items_center().justify_center().text_size(px(12.)).font_semibold().text_color(palette.accent)
+                    .flex().items_center().justify_center().text_size(px(12.)).font_medium().text_color(palette.accent)
                     .child(selected_count.to_string()))
                 .child(btn("btn-ms-merge", "copy", "合并复制所选内容 (Ctrl+C)", None, true, false, MultiSelectBarEvent::MergePaste, on_event.clone(), cx))
                 .child(btn("btn-ms-note", "square-pen", "合并存为一条收藏笔记", None, false, false, MultiSelectBarEvent::MergeAsNote, on_event.clone(), cx))

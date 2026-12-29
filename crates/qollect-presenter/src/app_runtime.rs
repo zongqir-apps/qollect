@@ -155,6 +155,7 @@ async fn init_core_and_presenter(
 
     let presenter = QollectPresenter::new(Arc::clone(&manager));
     bridge.bind(&presenter);
+    manager.spawn_startup_integrity_check();
 
     if let Err(err) = manager.start_monitoring().await {
         eprintln!("[qollect-presenter] Warning: clipboard listener registration failed: {err}");

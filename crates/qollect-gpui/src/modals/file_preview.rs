@@ -63,7 +63,7 @@ where
                         .child(lucide_icon(icon, 15.0, if entry.exists { palette.accent } else { palette.text_tertiary }))
                         .child(
                             v_flex().flex_1().min_w_0().gap(px(2.))
-                                .child(div().text_size(px(12.)).font_semibold().text_color(palette.text_primary).truncate().child(entry.name.clone()))
+                                .child(div().text_size(px(12.)).font_medium().text_color(palette.text_primary).truncate().child(entry.name.clone()))
                                 .child(div().text_size(px(10.5)).text_color(if entry.exists { palette.text_tertiary } else { palette.danger_fg }).truncate().child(meta_line)),
                         ),
                 )

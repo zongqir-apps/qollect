@@ -3,7 +3,7 @@
 extern crate gpui_kit as gpui;
 
 pub mod bootstrap;
-pub mod context_menu;
+pub use modals::context_menu;
 pub mod host;
 pub mod hud_view;
 pub mod keymap;
@@ -216,6 +216,7 @@ mod tests {
         presenter: Arc<QollectPresenter>,
         shell_host: Arc<RecordingShellHost>,
     ) -> (WindowHandle<Root>, Entity<QollectHudView>) {
+        cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
             register_hud_keybindings(cx);
@@ -314,6 +315,18 @@ mod tests {
                     path.display(),
                     line_no + 1
                 );
+                assert!(
+                    !t.contains(".font_semibold()"),
+                    "Typography violation ('.font_semibold()'; use '.font_medium()') in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
+                assert!(
+                    !t.contains(".font_family(\"Consolas\")"),
+                    "Typography violation (hardcoded 'Consolas'; use theme.mono_font_family) in {}:{}",
+                    path.display(),
+                    line_no + 1
+                );
             }
         };
 
@@ -351,7 +364,13 @@ mod tests {
                     let content = std::fs::read_to_string(&path).expect("read subdir rust source");
                     let non_test_body = content.split("#[cfg(test)]").next().unwrap_or(&content);
                     assert_clean_prod(&path, non_test_body);
-                    sub_prod_lines += non_test_body.lines().count();
+                    let file_loc = non_test_body.lines().count();
+                    assert!(
+                        file_loc < MAX_HUD_SINGLE_FILE_NON_TEST_LOC,
+                        "Single-file {subdir} budget exceeded in {}: {file_loc} LOC >= {MAX_HUD_SINGLE_FILE_NON_TEST_LOC} LOC",
+                        path.display()
+                    );
+                    sub_prod_lines += file_loc;
                 }
             }
             assert!(
@@ -547,6 +566,7 @@ mod tests {
         let quit_observed = Arc::new(AtomicBool::new(false));
         let quit_flag_for_cb = Arc::clone(&quit_observed);
 
+        cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
             register_hud_keybindings(cx);
@@ -673,12 +693,12 @@ mod tests {
             Arc::clone(&rig.shell_host),
         );
 
-        // Verify card thumbnail container, split-pane full image stage, OCR drawer, and GPU cache load!
+        // Verify card thumbnail container, split-pane preview reusing thumbnail (NO raw image decode yet!), and OCR drawer!
         cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
             window.try_find(("hud-card-thumb-box", 0usize)).is_some()
                 && window.try_find("hud-preview-image-box").is_some()
                 && window.try_find("hud-preview-ocr-drawer").is_some()
-                && hud.read(cx).cached_image_count(cx) == 2
+                && hud.read(cx).cached_image_count(cx) == 1
         })
         .await;
 
@@ -687,9 +707,32 @@ mod tests {
                 window.find("hud-preview-ocr-drawer").label(),
                 Some("会议室截图 验证码 718293")
             );
-            assert_eq!(hud.read(cx).cached_image_count(cx), 2);
+            assert_eq!(hud.read(cx).cached_image_count(cx), 1);
         })
         .unwrap();
+
+        // Clicking preview image opens Lightbox which decodes `shot_raw.png` on demand (cache grows 1 -> 2).
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("hud-preview-image-box", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            window.try_find("hud-lightbox-backdrop").is_some()
+                && hud.read(cx).cached_image_count(cx) == 2
+        })
+        .await;
+
+        // Closing Lightbox clears the image cache immediately (evicting `shot_raw.png`); the next
+        // visible frame reloads only the thumbnail (`shot_thumb.png`), dropping cache count 2 -> 1.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-lb-close", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            window.try_find("hud-lightbox-backdrop").is_none()
+                && hud.read(cx).cached_image_count(cx) == 1
+        })
+        .await;
 
         // 1-click OCR OTP extracted directly from the screenshot (`718293`) -> copies WITHOUT hiding HUD!
         cx.update_window(window.into(), |_, window, cx| {
@@ -790,5 +833,154 @@ mod tests {
         .await;
         assert!(hud.read_with(cx, |v, _| v.snapshot().is_panel_visible));
         assert_eq!(rig.shell_host.hide_count(), 0);
+    }
+
+    #[gpui_kit::test]
+    async fn calibrates_theme_tokens_and_renders_migrated_settings_controls_in_light_and_dark_modes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::ActiveTheme as _;
+        use qollect_presenter::UpdateManifestDto;
+
+        use crate::settings::{SettingsRuntimeHandles, SettingsTab, SettingsWindowView};
+        use crate::theme;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::apply_theme_mode("light", None, cx);
+            assert_eq!(cx.theme().tokens.primary.color, theme::rgba_alpha(0x007AFF, 1.0));
+            assert_eq!(
+                cx.theme().tokens.button_primary.color,
+                theme::rgba_alpha(0x007AFF, 1.0)
+            );
+            assert_eq!(
+                cx.theme().tokens.progress_bar.color,
+                theme::rgba_alpha(0x007AFF, 1.0)
+            );
+            assert_eq!(
+                cx.theme().tokens.switch.color,
+                theme::rgba_alpha(0x8E8E93, 0.35)
+            );
+            assert_eq!(
+                cx.theme().tokens.switch_thumb.color,
+                theme::rgba_alpha(0xFFFFFF, 1.0)
+            );
+            assert_eq!(cx.theme().tokens.background.color.a, 0.0);
+
+            theme::apply_theme_mode("dark", None, cx);
+            assert_eq!(cx.theme().tokens.primary.color, theme::rgba_alpha(0x0A84FF, 1.0));
+            assert_eq!(
+                cx.theme().tokens.button_primary.color,
+                theme::rgba_alpha(0x0A84FF, 1.0)
+            );
+            assert_eq!(cx.theme().tokens.background.color.a, 0.0);
+        });
+
+        let rig = build_populated_rig_with_visibility(true);
+        let handles = SettingsRuntimeHandles::new(Arc::clone(&rig.presenter), None);
+        handles.set_available_update(Some(UpdateManifestDto {
+            version: "9.9.9".to_string(),
+            tag: "gpui-v9.9.9".to_string(),
+            notes: "Test release".to_string(),
+            url: "https://dl.zongqir.com/releases/latest/Qollect-Setup-9.9.9-x64.exe".to_string(),
+            sha256: "0".repeat(64),
+            size_bytes: Some(1024),
+        }));
+
+        cx.executor().allow_parking();
+        let mut settings_entity = None;
+        let window = cx.open_window(size(px(720.), px(560.)), |window, cx| {
+            let my_handle = window.window_handle();
+            let view = cx.new(|cx| SettingsWindowView::new(handles, my_handle, window, cx));
+            settings_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let settings = settings_entity.expect("mounted SettingsWindowView");
+
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Shortcuts,
+            SettingsTab::Data,
+            SettingsTab::About,
+        ] {
+            cx.update_window(window.into(), |_, window, cx| {
+                settings.update(cx, |v, cx| {
+                    v.active_tab = tab;
+                    if tab == SettingsTab::About {
+                        v.update_progress = Some((50, Some(100)));
+                    }
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn undo_toast_restores_deleted_card_and_key_hint_bar_renders_in_normal_and_mini(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-key-hint-bar").is_some()
+                && window
+                    .find("hud-status-summary")
+                    .label()
+                    .is_some_and(|l| l.contains("cards=2|"))
+        })
+        .await;
+
+        // Trigger delete via preview delete button twice (arm -> confirm)
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-preview-delete", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-preview-delete", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("btn-toast-undo").is_some()
+                && window
+                    .find("hud-status-summary")
+                    .label()
+                    .is_some_and(|l| l.contains("cards=1|"))
+        })
+        .await;
+
+        // Click Undo button on the 4s Toast -> restores deleted card immediately
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-toast-undo", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            window.try_find("btn-toast-undo").is_none()
+                && window
+                    .find("hud-status-summary")
+                    .label()
+                    .is_some_and(|l| l.contains("cards=2|"))
+                && hud.read(cx).snapshot().focused_index == Some(0)
+        })
+        .await;
+
+        // Toggle Mini density and verify hint bar remains present
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-density-toggle", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            window.try_find("hud-key-hint-bar").is_some()
+                && hud.read(cx).snapshot().density == WindowDensity::Mini
+        })
+        .await;
     }
 }

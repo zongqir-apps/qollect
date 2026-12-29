@@ -1,6 +1,27 @@
 use super::*;
 
 impl QollectHudView {
+    pub(crate) fn run_tokio_bg<T: Send + 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+        on_done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let out = cx.background_executor().spawn(fut).await;
+            let _ = this.update_in(cx, |v, w, cx| on_done(v, out, w, cx));
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_text_with_toast(&self, text: String, msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let presenter = Arc::clone(&self.presenter);
+        self.run_tokio_bg(window, cx, async move { presenter.copy_plain_text_async(text).await }, move |v, _, w, cx| {
+            v.show_toast(msg.to_string(), w, cx);
+        });
+    }
+
     pub(super) fn open_note_overlay(&mut self, item_id: String, initial_text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.tag_picker = None;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入备注，回车保存 (留空清除)...").default_value(initial_text));
@@ -12,7 +33,7 @@ impl QollectHudView {
             }
         });
         input.update(cx, |inp, cx| inp.focus(window, cx));
-        self.overlay_editor = Some(QuickNoteOverlayEditor { item_id, input, _subscription: sub });
+        self.overlay_editor = Some(ItemNoteInlineEditor { item_id, input, _subscription: sub });
         cx.notify();
     }
 
@@ -99,30 +120,19 @@ impl QollectHudView {
             PresenterAction::CreateQuickNote { content, card_bg, auto_favorite: true }
         };
         let presenter = Arc::clone(&self.presenter);
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { presenter.dispatch_sync(action) })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| match outcome {
-                Ok((snap, effects)) => {
-                    view.quick_note_modal = None;
-                    if is_new {
-                        view.presenter.update_ui_prefs_async(|prefs| {
-                            prefs.quick_note_draft.clear();
-                        });
-                    }
-                    view.apply_snapshot(snap, window, cx);
-                    view.execute_shell_effects(effects, window, cx);
-                    view.focus_root(window, cx);
-                    cx.notify();
+        self.run_tokio_bg(window, cx, async move { presenter.dispatch_async(action).await }, move |view, outcome, window, cx| match outcome {
+            Ok((snap, effects)) => {
+                view.quick_note_modal = None;
+                if is_new {
+                    view.presenter.update_ui_prefs_async(|prefs| prefs.quick_note_draft.clear());
                 }
-                Err(err) => {
-                    // Keep modal & user content intact on failure so nothing is ever lost.
-                    view.show_toast(format!("保存失败：{err}"), window, cx);
-                }
-            });
-        }).detach();
+                view.apply_snapshot(snap, window, cx);
+                view.execute_shell_effects(effects, window, cx);
+                view.focus_root(window, cx);
+                cx.notify();
+            }
+            Err(err) => view.show_toast(format!("保存失败：{err}"), window, cx),
+        });
     }
 
     pub(crate) fn open_share_modal_for_item(
@@ -134,22 +144,16 @@ impl QollectHudView {
         self.focus_root(window, cx);
         cx.notify();
         let presenter = Arc::clone(&self.presenter);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { presenter.prepare_share_modal_sync(&item_id) })
-                .await;
-            let _ = this.update_in(cx, |view, _, cx| {
-                let Some(modal) = view.share_modal.as_mut().filter(|m| m.seq == seq) else { return };
-                modal.phase = match res {
-                    Ok(PreparedShareModal { qr_png_bytes, text }) => ShareModalPhase::LocalQr {
-                        qr_image: ShareModalState::make_png_image(qr_png_bytes), text,
-                    },
-                    Err(message) => ShareModalPhase::Error { message },
-                };
-                cx.notify();
-            });
-        }).detach();
+        self.run_tokio_bg(window, cx, async move { presenter.prepare_share_modal_async(item_id).await }, move |view, res, _, cx| {
+            let Some(modal) = view.share_modal.as_mut().filter(|m| m.seq == seq) else { return };
+            modal.phase = match res {
+                Ok(PreparedShareModal { qr_png_bytes, text }) => ShareModalPhase::LocalQr {
+                    qr_image: ShareModalState::make_png_image(qr_png_bytes), text,
+                },
+                Err(message) => ShareModalPhase::Error { message },
+            };
+            cx.notify();
+        });
     }
 
     pub(super) fn handle_share_modal_event(&mut self, ev: ShareModalEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -166,14 +170,7 @@ impl QollectHudView {
                     _ => None,
                 });
                 if let Some((val, msg)) = payload {
-                    let presenter = Arc::clone(&self.presenter);
-                    cx.spawn_in(window, async move |this, cx| {
-                        let _ = cx
-                            .background_executor()
-                            .spawn(async move { presenter.copy_plain_text_sync(&val) })
-                            .await;
-                        let _ = this.update_in(cx, |v, w, cx| v.show_toast(msg.to_string(), w, cx));
-                    }).detach();
+                    self.copy_text_with_toast(val, msg, window, cx);
                 }
             }
         }
@@ -261,23 +258,15 @@ impl QollectHudView {
         let source = m.source_text.clone();
         let presenter = Arc::clone(&self.presenter);
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    presenter.run_ai_assistant_sync(&source, preset, custom.as_deref())
-                })
-                .await;
-            let _ = this.update_in(cx, |v, w, cx| {
-                let Some(modal) = v.ai_modal.as_mut().filter(|m| m.seq == seq) else { return };
-                modal.is_loading = false;
-                match res {
-                    Ok(out) => modal.set_output(Some(out), w, cx),
-                    Err(e) => modal.error = Some(e),
-                }
-                cx.notify();
-            });
-        }).detach();
+        self.run_tokio_bg(window, cx, async move { presenter.run_ai_assistant_async(source, preset, custom).await }, move |v, res, w, cx| {
+            let Some(modal) = v.ai_modal.as_mut().filter(|m| m.seq == seq) else { return };
+            modal.is_loading = false;
+            match res {
+                Ok(out) => modal.set_output(Some(out), w, cx),
+                Err(e) => modal.error = Some(e),
+            }
+            cx.notify();
+        });
     }
 
     pub(super) fn handle_ai_modal_event(&mut self, ev: AiModalEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -311,14 +300,7 @@ impl QollectHudView {
                     .map(|m| m.output_textarea.read(cx).value().to_string())
                     .filter(|s| !s.trim().is_empty());
                 if let Some(out) = live_out {
-                    let presenter = Arc::clone(&self.presenter);
-                    cx.spawn_in(window, async move |this, cx| {
-                        let _ = cx
-                            .background_executor()
-                            .spawn(async move { presenter.copy_plain_text_sync(&out) })
-                            .await;
-                        let _ = this.update_in(cx, |v, w, cx| v.show_toast("已复制 AI 生成结果".to_string(), w, cx));
-                    }).detach();
+                    self.copy_text_with_toast(out, "已复制 AI 生成结果", window, cx);
                 }
             }
             AiModalEvent::ReplaceOriginal => {
@@ -364,22 +346,16 @@ impl QollectHudView {
         self.show_toast("正在用 AI 生成标签与标题...".to_string(), window, cx);
         let presenter = Arc::clone(&self.presenter);
         let id_done = id.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { presenter.generate_ai_tags_sync(&id) })
-                .await;
-            let _ = this.update_in(cx, |v, w, cx| {
-                v.in_flight_ai_tag_ids.remove(&id_done);
-                match res {
-                    Ok(tags) => {
-                        v.show_toast(format!("AI 已生成 {} 个标签", tags.len()), w, cx);
-                        v.dispatch_intent(PresenterAction::RefreshFromCore, w, cx);
-                    }
-                    Err(e) => v.show_toast(e, w, cx),
+        self.run_tokio_bg(window, cx, async move { presenter.generate_ai_tags_async(id).await }, move |v, res, w, cx| {
+            v.in_flight_ai_tag_ids.remove(&id_done);
+            match res {
+                Ok(tags) => {
+                    v.show_toast(format!("AI 已生成 {} 个标签", tags.len()), w, cx);
+                    v.dispatch_intent(PresenterAction::RefreshFromCore, w, cx);
                 }
-            });
-        }).detach();
+                Err(e) => v.show_toast(e, w, cx),
+            }
+        });
     }
 
     pub(crate) fn trigger_ocr_for_item_id(&mut self, item_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -390,25 +366,14 @@ impl QollectHudView {
         self.show_toast("正在识别图片文字...".to_string(), window, cx);
         let presenter = Arc::clone(&self.presenter);
         let id_done = item_id.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    presenter.dispatch_sync(PresenterAction::RecognizeItemOcr { item_id })
-                })
-                .await;
-            let _ = this.update_in(cx, |v, w, cx| {
-                v.in_flight_ocr_ids.remove(&id_done);
-                match outcome {
-                    Ok((snap, effects)) => {
-                        v.apply_snapshot(snap, w, cx);
-                        v.execute_shell_effects(effects, w, cx);
-                    }
-                    Err(err) => v.show_toast(err, w, cx),
-                }
-                cx.notify();
-            });
-        }).detach();
+        self.run_tokio_bg(window, cx, async move { presenter.dispatch_async(PresenterAction::RecognizeItemOcr { item_id }).await }, move |v, outcome, w, cx| {
+            v.in_flight_ocr_ids.remove(&id_done);
+            match outcome {
+                Ok((snap, effects)) => { v.apply_snapshot(snap, w, cx); v.execute_shell_effects(effects, w, cx); }
+                Err(err) => v.show_toast(err, w, cx),
+            }
+            cx.notify();
+        });
     }
 
     pub(super) fn handle_lightbox_event(&mut self, ev: LightboxEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -467,16 +432,10 @@ impl QollectHudView {
 
     pub(crate) fn save_image_to_downloads(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let presenter = Arc::clone(&self.presenter);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { presenter.save_image_copy_and_reveal_sync(&path) })
-                .await;
-            let _ = this.update_in(cx, |v, w, cx| match res {
-                Ok(name) => v.show_toast(format!("已保存到下载目录: {name}"), w, cx),
-                Err(e) => v.show_toast(e, w, cx),
-            });
-        }).detach();
+        self.run_tokio_bg(window, cx, async move { presenter.save_image_copy_and_reveal_sync(&path) }, |v, res, w, cx| match res {
+            Ok(name) => v.show_toast(format!("已保存到下载目录: {name}"), w, cx),
+            Err(e) => v.show_toast(e, w, cx),
+        });
     }
 
     pub(super) fn handle_multi_select_event(&mut self, ev: MultiSelectBarEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,21 +472,15 @@ impl QollectHudView {
     pub(crate) fn expand_truncated_preview(&mut self, item_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let presenter = Arc::clone(&self.presenter);
         let id_load = item_id.clone();
-        let res_future = cx
-            .background_executor()
-            .spawn(async move { presenter.load_full_item_content_sync(&id_load) });
-        cx.spawn_in(window, async move |this, cx| {
-            let res = res_future.await;
-            let _ = this.update_in(cx, |v, w, cx| match res {
-                Ok(full) => {
-                    v.expanded_preview_id = Some(item_id);
-                    v.synced_preview_text = full.clone();
-                    v.preview_textarea.update(cx, |ta, cx| ta.set_value(full, w, cx));
-                    cx.notify();
-                }
-                Err(e) => v.show_toast(e, w, cx),
-            });
-        }).detach();
+        self.run_tokio_bg(window, cx, async move { presenter.load_full_item_content_async(id_load).await }, move |v, res, w, cx| match res {
+            Ok(full) => {
+                v.expanded_preview_id = Some(item_id);
+                v.synced_preview_text = full.clone();
+                v.preview_textarea.update(cx, |ta, cx| ta.set_value(full, w, cx));
+                cx.notify();
+            }
+            Err(e) => v.show_toast(e, w, cx),
+        });
     }
 
     pub(super) fn handle_context_menu_command(
@@ -572,16 +525,10 @@ impl QollectHudView {
             ContextMenuCommand::EditContent => {
                 let presenter = Arc::clone(&self.presenter);
                 let id_for_load = item_id.clone();
-                cx.spawn_in(window, async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { presenter.load_full_item_content_sync(&id_for_load) })
-                        .await;
-                    let _ = this.update_in(cx, |view, window, cx| match res {
-                        Ok(full_text) => view.open_text_editor_modal(Some(item_id), full_text, window, cx),
-                        Err(err) => view.show_toast(err, window, cx),
-                    });
-                }).detach();
+                self.run_tokio_bg(window, cx, async move { presenter.load_full_item_content_async(id_for_load).await }, move |view, res, window, cx| match res {
+                    Ok(full_text) => view.open_text_editor_modal(Some(item_id), full_text, window, cx),
+                    Err(err) => view.show_toast(err, window, cx),
+                });
             }
             ContextMenuCommand::Share => {
                 let summary = if menu.snippet.trim().is_empty() { format!("[{}]", menu.item_type) } else { collapse_whitespace_snippet(&menu.snippet, 48) };

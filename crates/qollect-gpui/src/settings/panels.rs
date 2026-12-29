@@ -1,8 +1,13 @@
 //! Declarative tab panels for the independent `720×560` GPUI Settings Window.
 
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    h_flex,
+    Sizable as _, Size, h_flex,
     input::{Input, InputState},
     v_flex,
 };
@@ -10,7 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px};
 
 use super::SettingsWindowView;
-use crate::theme::{MacHudPalette, rgba_alpha};
+use crate::theme::{MacHudPalette, pill_button};
 
 impl SettingsWindowView {
     pub(super) fn render_general_tab(
@@ -157,6 +162,7 @@ impl SettingsWindowView {
         let cheatsheet = [
             ("↑ / ↓ 或 Ctrl+J / K", "在历史流中上下移动焦点"),
             ("Enter / Shift+Enter", "自动粘贴 / 纯文本粘贴"),
+            ("中键卡片 / 托盘", "纯文本粘贴 / 暂停或恢复记录"),
             ("Tab", "在「历史」与「收藏」之间切换"),
             ("F2 / Alt+T", "快速编辑备注 / 标签"),
             ("Alt+D / Ctrl+M", "快捷切换 320×450 ↔ 480×560 尺寸"),
@@ -189,9 +195,9 @@ impl SettingsWindowView {
                     .child(
                         h_flex().w_full().items_end().gap(px(6.))
                             .child(div().flex_1().child(labeled_input("全局唤出热键（可点击录制或直接输入）", &self.shortcut_input, "st-hk-input", p)))
-                            .child(action_pill("st-hk-rec", if self.recording_shortcut { "等待按键..." } else { "按键录制" }, self.recording_shortcut, p, cx, |t, w, cx| t.toggle_shortcut_recording(w, cx)))
-                            .child(action_pill("st-hk-reset", "恢复默认", false, p, cx, |t, w, cx| t.reset_default_hotkey(w, cx)))
-                            .child(action_pill("st-hk-apply", "应用", true, p, cx, |t, w, cx| t.apply_hotkey(w, cx))),
+                            .child(action_pill("st-hk-rec", if self.recording_shortcut { "等待按键..." } else { "按键录制" }, self.recording_shortcut, cx, |t, w, cx| t.toggle_shortcut_recording(w, cx)))
+                            .child(action_pill("st-hk-reset", "恢复默认", false, cx, |t, w, cx| t.reset_default_hotkey(w, cx)))
+                            .child(action_pill("st-hk-apply", "应用", true, cx, |t, w, cx| t.apply_hotkey(w, cx))),
                     ),
             ))
             .child(card_shell(
@@ -199,11 +205,19 @@ impl SettingsWindowView {
                 v_flex()
                     .w_full()
                     .gap(px(6.))
-                    .child(div().text_size(px(12.)).font_semibold().text_color(p.text_primary).child("常用操作快捷键"))
+                    .child(div().text_size(px(12.)).font_medium().text_color(p.text_primary).child("常用操作快捷键"))
                     .children(cheatsheet.into_iter().map(|(k, desc)| {
                         h_flex().w_full().justify_between().items_center().py(px(3.))
                             .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(desc))
-                            .child(div().px(px(7.)).py(px(2.)).rounded(px(5.)).bg(p.chip_bg).text_size(px(11.)).text_color(p.text_primary).child(k))
+                            .child(
+                                Kbd::label(k)
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(p.chip_bg)
+                                    .text_size(px(11.))
+                                    .text_color(p.text_primary),
+                            )
                     })),
             ))
             .into_any_element()
@@ -228,7 +242,7 @@ impl SettingsWindowView {
                     .child(toggle_row("st-ai-en", "AI 智能打标与命名", "自动为剪贴板内容生成 #AI: 语义标签与标题", self.ai.enabled, p, cx, |t, _, cx| { t.ai.enabled = !t.ai.enabled; cx.notify(); }))
                     .child(h_flex().w_full().justify_between().items_center()
                         .child(div().text_size(px(12.)).text_color(p.text_secondary).child(format!("当前供应商: {ai_provider_label}")))
-                        .child(action_pill("st-ai-prov", "切换供应商", false, p, cx, |t, w, cx| t.cycle_ai_provider(w, cx))))
+                        .child(action_pill("st-ai-prov", "切换供应商", false, cx, |t, w, cx| t.cycle_ai_provider(w, cx))))
                     .when(is_custom_ai, |col| {
                         col.child(labeled_input("自定义 Base URL (OpenAI 兼容)", &self.ai_custom_url, "st-ai-url", p))
                     })
@@ -236,8 +250,8 @@ impl SettingsWindowView {
                         .child(div().flex_1().child(labeled_secret_input("API Key", &self.ai_key, "st-ai-key", p)))
                         .child(div().flex_1().child(labeled_input("模型名称", &self.ai_model, "st-ai-model", p))))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-ai-test", "测试连接", false, p, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
-                        .child(action_pill("st-ai-save", "保存 AI 配置", true, p, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
+                        .child(action_pill("st-ai-test", "测试连接", false, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
+                        .child(action_pill("st-ai-save", "保存 AI 配置", true, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
             ))
             // 2. Native Offline OCR Config
             .child(card_shell(
@@ -246,8 +260,8 @@ impl SettingsWindowView {
                     .child(toggle_row("st-ocr-en", "本地系统文字识别（OCR）", "调用 OS 原生离线引擎（Windows.Media.Ocr / macOS Vision）", self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
                     .child(toggle_row("st-ocr-auto", "新图片自动 OCR", "截屏或复制图片进入历史时自动提取可搜索文本", self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-ocr-test", "测试引擎", false, p, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
-                        .child(action_pill("st-ocr-save", "保存 OCR 配置", true, p, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
+                        .child(action_pill("st-ocr-test", "测试引擎", false, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
+                        .child(action_pill("st-ocr-save", "保存 OCR 配置", true, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
             ))
             // 3. Collector Config
             .child(card_shell(
@@ -257,9 +271,9 @@ impl SettingsWindowView {
                     .child(labeled_input("上报端点 URL", &self.collector_endpoint, "st-col-url", p))
                     .child(labeled_secret_input("认证 Token", &self.collector_token, "st-col-tok", p))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-col-test", "测试连接", false, p, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
-                        .child(action_pill("st-col-sync", "立即同步", false, p, cx, |t, w, cx| t.sync_collector_now(w, cx)))
-                        .child(action_pill("st-col-save", "保存配置", true, p, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
+                        .child(action_pill("st-col-test", "测试连接", false, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
+                        .child(action_pill("st-col-sync", "立即同步", false, cx, |t, w, cx| t.sync_collector_now(w, cx)))
+                        .child(action_pill("st-col-save", "保存配置", true, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
             ))
             .into_any_element()
     }
@@ -287,7 +301,19 @@ impl SettingsWindowView {
                     .child(
                         h_flex().w_full().justify_between().items_center().gap(px(8.))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(p.text_tertiary).child(format!("目录: {dir_str}")))
-                            .child(action_pill("st-open-dir", "打开数据目录", false, p, cx, |t, w, cx| t.open_data_folder(w, cx))),
+                            .child(action_pill("st-open-dir", "打开数据目录", false, cx, |t, w, cx| t.open_data_folder(w, cx))),
+                    )
+                    .child(hairline(p))
+                    .child(
+                        h_flex().w_full().justify_between().items_center().gap(px(8.))
+                            .child(v_flex().gap(px(2.))
+                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child("JSON 备份与恢复"))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("仅包含文本/链接/代码、标签、备注与收藏（不含大图片）")))
+                            .child(
+                                h_flex().gap(px(6.)).flex_shrink_0()
+                                    .child(action_pill("st-export-json", "导出 JSON", false, cx, |t, w, cx| t.export_json_backup(w, cx)))
+                                    .child(action_pill("st-import-json", "导入 JSON", false, cx, |t, w, cx| t.import_json_backup(w, cx))),
+                            ),
                     )
                     .child(hairline(p))
                     .child(
@@ -295,7 +321,7 @@ impl SettingsWindowView {
                             .child(v_flex().gap(px(2.))
                                 .child(div().text_size(px(12.5)).text_color(p.text_primary).child("压缩整理数据库"))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("执行 WAL Checkpoint + VACUUM，回收已删除条目空间")))
-                            .child(action_pill("st-compact-db", "立即压缩", true, p, cx, |t, w, cx| t.compact_db(w, cx))),
+                            .child(action_pill("st-compact-db", "立即压缩", true, cx, |t, w, cx| t.compact_db(w, cx))),
                     )
                     .child(hairline(p))
                     .child(
@@ -303,14 +329,19 @@ impl SettingsWindowView {
                             .child(v_flex().gap(px(2.))
                                 .child(div().text_size(px(12.5)).text_color(p.danger_fg).child("清空全部数据"))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("永久清除本地全部剪贴板历史、收藏与图片缓存（需二次确认）")))
-                            .child(
-                                div().id("st-clear-all").h(px(28.)).px(px(12.)).rounded(px(99.))
-                                    .bg(if self.clear_all_armed { p.danger_fg } else { p.danger_hover_bg })
-                                    .text_color(if self.clear_all_armed { p.text_on_accent } else { p.danger_fg })
-                                    .text_size(px(11.5)).font_semibold().flex().items_center().justify_center().cursor_pointer()
-                                    .on_click(cx.listener(|t, _, w, cx| t.arm_or_confirm_clear_all_data(w, cx)))
-                                    .child(if self.clear_all_armed { "再点一次确认清空" } else { "清空全部数据" }),
-                            ),
+                            .child({
+                                let btn = Button::new("st-clear-all")
+                                    .label(if self.clear_all_armed { "再点一次确认清空" } else { "清空全部数据" })
+                                    .xsmall()
+                                    .rounded(ButtonRounded::Size(px(99.)))
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .font_medium()
+                                    .cursor_pointer()
+                                    .danger();
+                                let btn = if self.clear_all_armed { btn } else { btn.outline() };
+                                btn.on_click(cx.listener(|t, _, w, cx| t.arm_or_confirm_clear_all_data(w, cx)))
+                            }),
                     ),
             ))
             .child(card_shell(
@@ -328,7 +359,7 @@ impl SettingsWindowView {
                     .child(h_flex().w_full().gap(px(8.))
                         .child(div().flex_1().child(labeled_input("最大保留条数", &self.cleanup_max_items_input, "st-clean-max", p)))
                         .child(div().flex_1().child(labeled_input("最长保留天数", &self.cleanup_max_days_input, "st-clean-days", p))))
-                    .child(h_flex().w_full().justify_end().child(action_pill("st-clean-save", "保存清理策略", true, p, cx, |t, w, cx| t.save_cleanup_policy(w, cx)))),
+                    .child(h_flex().w_full().justify_end().child(action_pill("st-clean-save", "保存清理策略", true, cx, |t, w, cx| t.save_cleanup_policy(w, cx)))),
             ))
             .into_any_element()
     }
@@ -351,21 +382,22 @@ impl SettingsWindowView {
                 v_flex().w_full().gap(px(10.))
                     .child(h_flex().w_full().justify_between().items_center()
                         .child(v_flex().gap(px(2.))
-                            .child(div().text_size(px(13.5)).font_semibold().text_color(p.text_primary).child(format!("Qollect Native GPUI v{cur}")))
+                            .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect Native GPUI v{cur}")))
                             .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("零 WebView2 纯 Rust 原生剪贴板引擎 · 托盘休眠约 2 MB")))
-                        .child(action_pill(
-                            "st-upd-check",
-                            if self.update_checking { "检查中..." } else { "检查更新" },
-                            avail.is_none(),
-                            p,
-                            cx,
-                            |t, w, cx| t.check_for_updates_now(w, cx),
-                        )))
+                        .child(
+                            pill_button(
+                                "st-upd-check",
+                                if self.update_checking { "检查中..." } else { "检查更新" },
+                                avail.is_none(),
+                            )
+                            .loading(self.update_checking)
+                            .on_click(cx.listener(|t, _, w, cx| t.check_for_updates_now(w, cx))),
+                        ))
                     .when_some(self.update_status.clone(), |c, s| c.child(div().text_size(px(11.5)).text_color(p.accent).child(s)))
                     .when_some(self.update_error.clone(), |c, e| c.child(div().text_size(px(11.5)).text_color(p.danger_fg).child(e)))
                     .when_some(avail, |c, m| {
                         c.child(hairline(p))
-                            .child(div().text_size(px(12.5)).font_semibold().text_color(p.text_primary).child(format!("新版本可用：v{}", m.version)))
+                            .child(div().text_size(px(12.5)).font_medium().text_color(p.text_primary).child(format!("新版本可用：v{}", m.version)))
                             .when(!m.notes.trim().is_empty(), |col| col.child(div().text_size(px(11.5)).text_color(p.text_secondary).child(m.notes.clone())))
                             .when_some(prog, |col, (d, tot)| {
                                 let mb = d as f64 / (1024.0 * 1024.0);
@@ -374,18 +406,25 @@ impl SettingsWindowView {
                                     _ => format!("{mb:.1} MB"),
                                 };
                                 col.child(v_flex().w_full().gap(px(4.))
-                                    .child(div().w_full().h(px(6.)).rounded(px(99.)).bg(p.chip_bg).overflow_hidden()
-                                        .child(div().h_full().rounded(px(99.)).bg(p.accent).w(gpui_kit::relative(pct.unwrap_or(15.0) as f32 / 100.0))))
+                                    .child(
+                                        Progress::new("st-upd-progress")
+                                            .with_size(Size::Small)
+                                            .color(p.accent)
+                                            .loading(pct.is_none())
+                                            .value(pct.unwrap_or(0.0) as f32)
+                                            .accessibility_label("更新下载进度"),
+                                    )
                                     .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(info)))
                             })
-                            .child(h_flex().w_full().justify_end().child(action_pill(
-                                "st-upd-install",
-                                if self.update_downloading { "下载并校验中..." } else { "一键下载并安装" },
-                                true,
-                                p,
-                                cx,
-                                |t, w, cx| t.download_and_install_update(w, cx),
-                            )))
+                            .child(h_flex().w_full().justify_end().child(
+                                pill_button(
+                                    "st-upd-install",
+                                    if self.update_downloading { "下载并校验中..." } else { "一键下载并安装" },
+                                    true,
+                                )
+                                .loading(self.update_downloading)
+                                .on_click(cx.listener(|t, _, w, cx| t.download_and_install_update(w, cx))),
+                            ))
                     }),
             ))
             .into_any_element()
@@ -396,7 +435,7 @@ impl SettingsWindowView {
 
 fn section_heading(title: &'static str, subtitle: &'static str, p: &MacHudPalette) -> impl IntoElement {
     v_flex().w_full().gap(px(2.))
-        .child(div().text_size(px(15.)).font_semibold().text_color(p.text_primary).child(title))
+        .child(div().text_size(px(15.)).font_medium().text_color(p.text_primary).child(title))
         .child(div().text_size(px(11.5)).text_color(p.text_tertiary).child(subtitle))
 }
 
@@ -406,13 +445,13 @@ fn card_shell(p: &MacHudPalette, content: impl IntoElement) -> impl IntoElement 
 }
 
 fn hairline(p: &MacHudPalette) -> impl IntoElement {
-    div().w_full().h(px(1.)).bg(p.hairline)
+    Separator::horizontal().w_full().h(px(1.)).color(p.hairline)
 }
 
 fn stat_tile(label: &'static str, value: String, p: &MacHudPalette) -> impl IntoElement {
     v_flex().flex_1().p(px(10.)).rounded(px(8.)).bg(p.input_bg).gap(px(2.))
         .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(label))
-        .child(div().text_size(px(15.)).font_semibold().text_color(p.text_primary).child(value))
+        .child(div().text_size(px(15.)).font_medium().text_color(p.text_primary).child(value))
 }
 
 fn labeled_input(label: &'static str, state: &Entity<InputState>, id: &'static str, p: &MacHudPalette) -> impl IntoElement {
@@ -452,12 +491,14 @@ where
                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(desc)),
         )
         .child(
-            div()
-                .id(id).w(px(38.)).h(px(22.)).p(px(2.)).rounded(px(99.)).cursor_pointer().flex().items_center()
-                .bg(if checked { p.accent } else { rgba_alpha(0x8E8E93, 0.35) })
-                .when(checked, |el| el.justify_end())
-                .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)))
-                .child(div().w(px(18.)).h(px(18.)).rounded(px(99.)).bg(rgba_alpha(0xFFFFFF, 1.0))),
+            Switch::new(id)
+                .checked(checked)
+                .color(p.accent)
+                .accessibility_label(title)
+                .cursor_pointer()
+                .on_change(cx.listener(move |this, _next: &bool, window, cx| {
+                    on_toggle(this, window, cx);
+                })),
         )
 }
 
@@ -500,20 +541,12 @@ fn action_pill<F>(
     id: &'static str,
     label: &'static str,
     primary: bool,
-    p: &MacHudPalette,
     cx: &mut Context<SettingsWindowView>,
     on_click: F,
 ) -> impl IntoElement
 where
     F: Fn(&mut SettingsWindowView, &mut Window, &mut Context<SettingsWindowView>) + 'static,
 {
-    let hover_bg = if primary { p.accent } else { p.hover_pill_bg };
-    div()
-        .id(id).h(px(28.)).px(px(12.)).rounded(px(99.)).cursor_pointer()
-        .bg(if primary { p.accent } else { p.chip_bg })
-        .text_color(if primary { p.text_on_accent } else { p.text_primary })
-        .text_size(px(11.5)).font_semibold().flex().items_center().justify_center().flex_shrink_0()
-        .hover(move |s| s.bg(hover_bg))
+    pill_button(id, label, primary)
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(label)
 }

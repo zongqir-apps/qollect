@@ -8,6 +8,15 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 
 核心产品取舍：**功能做减法，颜值与交互不妥协**——零配置可用、高质感深浅主题与顺手交互、低运行内存常驻。
 
+一句话主心智：**热键瞬开 → 毫秒检索 → 粘贴即走 → 零打扰低占用**。任何新需求立项前先过这一关：是否拖慢唤出、抬高常驻内存、增加配置噪点或破坏简洁度。
+
+### 明确不做清单（Non-goals）
+
+- 不做桌面悬浮球（360 式圆球）、不做多张常驻钉屏小窗、不做插件市场或脚本扩展运行时。
+- 不做默认“闲置销毁重建 HUD 窗”；临时 A/B 实验只允许短期环境变量开关，结论落地后必须删净，禁止长期保留隐藏分支或暴露成用户设置项。
+- 不迁移离 GPUI / 不自研渲染引擎；不引入重型运行时库或未成熟小众依赖（先过下方“依赖三问”）。
+- 不做 UI Automation 抓浏览器地址（仅保留轻量 `CF_HTML SourceURL:`）；不写死 Windows 私有注册表 hack（如 `NotifyIconSettings`）。
+
 ## 仓库核心工程铁律
 
 1. **尽可能模块化**（四层单向硬边界）
@@ -40,12 +49,21 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 6. **单文件代码行数红线与存量棘轮**
    - **计量口径**：按**非测试生产代码行数**计算（`#[cfg(test)]` 超过约 200 行时独立拆至同级 `*_tests.rs` 或 `tests/`，避免因压行数抑制单测）。
    - **新增文件**：推荐 `<= 800` 行，硬上限 `1,000` 行；必须按领域职责内聚拆分，禁止机械横切（如 `part1.rs / part2.rs`）。
-   - **存量超标文件棘轮原则**：现有 6 个超过 1,000 行非测试代码的存量文件（`clipboard_repo.rs` 2,450 行、`clipboard_manager.rs` 2,235 行、`presenter.rs` 2,186 行、`platform/windows.rs` 1,279 行、`window_ctl.rs` 1,223 行、`preview/mod.rs` 1,041 行）执行“**只减不增**”——改动时不得继续净膨胀，优先顺手按职责抽离一个内聚子模块逐步消化，不搞高风险一次性重写。注：原超标文件 `settings/mod.rs`（973 行）、`transforms.rs`（382 行）、`collector/main.go`（787 行）、`ai/mod.rs`（892 行）已降至 1,000 行以下，`presenter/lib.rs` 非测试代码为 27 行。
+   - **单文件上限与零存量负债**：全仓所有 Rust 生产文件均已收敛至 1,000 行非测试代码以下（原超标文件 `clipboard_repo/`、`clipboard_manager/`、`presenter/`、`platform/windows/`、`window_ctl/`、`preview/` 均已按职责拆为内聚子模块目录，`settings/mod.rs`、`ai/mod.rs`、`tray_daemon.rs`、`collector/main.go` 亦均在 1,000 行以下，`presenter/lib.rs` 非测试代码为 27 行）；`qollect-host` 与 `qollect-gpui` 防火墙测试已将单文件 `< 1,000` 非测试行固化为自动门禁。
 
 7. **单测与自动化测试优先**（防回归）
    - 新功能设计优先考虑可测性：业务逻辑、筛选、转换、状态流转下沉到无 GUI 依赖的 `qollect-core` / `qollect-presenter` 跑毫秒级单测；关键 UI 交互链由 `qollect-gpui` 的 `#[gpui_kit::test]` 覆盖。
    - **修 Bug 必补回归测试**：修复真实缺陷或重构状态机时，至少补充 1 条复现该问题的自动化单测。
    - **规则机器化**：架构边界、依赖禁令、零 `unsafe` 与 LOC 预算优先写进自动化防火墙测试与 CI 门禁。
+
+8. **性能与内存预算即 Bug（硬门禁先于口号）**
+   - 仿照现有 4 条架构防火墙，逐步将关键底线固化为可回归的自动化断言或基准（如隐藏后 `raw_items <= 16`、`image_cache == 0`、核心投影/检索耗时上限）；无实测数据支撑的“性能优化”一律先量化再动刀。
+
+9. **零沉没成本，敢当场收刀**
+   - 维护债大于真实收益的代码、原型 flag（含临时 `QOLLECT_EXPERIMENTAL_*`）和已废弃方案文档，不因“已经写过”而滞留；实验结束或收益证伪后立即删除/回滚，禁止僵尸分支长期腐蚀热路径。
+
+10. **热路径纪律（惰性加载 + 零无谓分配）**
+    - 渲染循环（如 `stream.rs`）、预览与剪贴板入库路径坚持惰性解码（缩略图封顶 `640px`，原图仅灯箱解）、隐藏真清缓存、慢 I/O 移出状态锁与冷启动帧；禁止在每帧循环里高频 `clone` 整张视图模型或重复做无意义字符串拼接。
 
 ## 代码结构（现役）
 
@@ -60,6 +78,10 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 ## 常用命令与本地门禁
 
 ```bash
+# 开发内循环定向单测（改后端/状态层 ~6s；改 UI ~5s，日常迭代优先使用）
+cargo test -p qollect-core -p qollect-presenter -p qollect-host --no-fail-fast
+cargo test -p qollect-gpui --no-fail-fast
+
 # Workspace 全量单测（含架构防火墙与 GPUI 交互测试）
 cargo test --workspace --no-fail-fast
 
@@ -72,6 +94,8 @@ cargo clippy --workspace --lib -- -D clippy::correctness
 # Collector Go 检查与竞态单测
 cd collector && go vet ./... && go test -race ./...
 ```
+
+- **低核/NAS 环境串行校验**：不要并发执行 Linux `cargo test` 与 Windows `cargo check`（避免多核争抢与 Swap 抖动拖慢 10 倍以上），提交前按顺序串行执行全量验证。
 
 ## 检索筛选与数据语义约束
 
@@ -110,8 +134,12 @@ cd collector && go vet ./... && go test -race ./...
 ## 通用开发与提交前自检
 
 1. 对话与说明优先使用中文；变更尽量小步，避免无关重构；不提交临时文件或调试产物。
-2. 提交前自检：
-   1. 跑通 `cargo test --workspace --no-fail-fast` 与 Windows 交叉检查。
+2. **验证通过默认即提交**（防 `autosync` 吞没与冗余来回）：
+   - 在开发分支完成一轮改动并跑通对应验证门禁后，**无需等待用户催问，直接精确暂存改动文件并执行本地提交**（严禁 `git add -A` / `git add .`）。
+   - 默认仅执行本地 `git commit`，不自动 `git push`、打 Tag 或升级版本号（除非用户明确要求）。
+   - 仅在验证失败、用户明确叫停提交、或存在未拍板的破坏性决策时暂缓提交。
+3. 提交前自检：
+   1. 串行跑通 `cargo test --workspace --no-fail-fast` 与 Windows 交叉检查（涉及 `collector/` 时补跑 Go 检查）。
    2. 检查新增文件是否超过 800/1,000 行（非测试代码）、存量超标文件是否净增。
    3. 检查是否补齐回归单测。
    4. UI 改动是否覆盖 Mini/Normal 双模式与四处视图。

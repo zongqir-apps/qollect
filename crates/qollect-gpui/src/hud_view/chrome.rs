@@ -215,7 +215,12 @@ impl QollectHudView {
                     )
                 },
             )
-            .when(self.type_filter_open, |col| col.child(self.render_type_filter_strip(palette, cx)))
+            .when(self.type_filter_open, |col| {
+                col.child(
+                    div().child(self.render_type_filter_strip(palette, cx))
+                        .with_animation("hud-type-strip-anim", Animation::new(Duration::from_millis(ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d)),
+                )
+            })
             .when(
                 (!self.tag_filter_open || self.snapshot.tag_facets.is_empty())
                     && !self.snapshot.active_filter.selected_tags.is_empty(),
@@ -226,7 +231,7 @@ impl QollectHudView {
                         h_flex().w_full().px(px(12.)).pb(px(6.)).flex_wrap().items_center().gap(px(4.))
                             .when(multi, |r| r.child(
                                 div().id("btn-active-tag-mode").px(px(5.)).py(px(1.5)).rounded(px(5.)).bg(palette.chip_bg)
-                                    .text_size(px(10.5)).font_semibold().text_color(palette.accent).cursor_pointer()
+                                    .text_size(px(10.5)).font_medium().text_color(palette.accent).cursor_pointer()
                                     .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::ToggleTagMatchMode, w, cx)))
                                     .child(if match_all { "AND" } else { "OR" }),
                             ))
@@ -244,17 +249,59 @@ impl QollectHudView {
             .when(
                 self.tag_filter_open && !self.snapshot.tag_facets.is_empty(),
                 |col| {
-                    col.child(render_tag_filter_panel(
-                        &self.snapshot.tag_facets,
-                        &self.snapshot.active_filter.selected_tags,
-                        self.snapshot.active_filter.tag_match_all,
-                        &self.tag_filter_search,
-                        palette,
-                        cx,
-                        |view, ev, window, cx| view.handle_tag_filter_event(ev, window, cx),
-                    ))
+                    col.child(
+                        div().child(render_tag_filter_panel(
+                            &self.snapshot.tag_facets,
+                            &self.snapshot.active_filter.selected_tags,
+                            self.snapshot.active_filter.tag_match_all,
+                            &self.tag_filter_search,
+                            palette,
+                            cx,
+                            |view, ev, window, cx| view.handle_tag_filter_event(ev, window, cx),
+                        ))
+                        .with_animation("hud-tag-panel-anim", Animation::new(Duration::from_millis(ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d)),
+                    )
                 },
             )
+            .when(self.tray_pin_hint_visible, |col| {
+                col.child(
+                    h_flex()
+                        .id("hud-tray-pin-hint")
+                        .test_support()
+                        .w_full()
+                        .px(px(if is_mini { 8. } else { 12. }))
+                        .py(px(4.))
+                        .gap(px(6.))
+                        .items_center()
+                        .justify_between()
+                        .bg(palette.accent_soft_bg)
+                        .border_t_1()
+                        .border_color(palette.hairline)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_secondary)
+                                .child("想鼠标一点就开？点右下角 ^ 把 Qollect 图标拖到任务栏即可（或随时按当前热键）"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-dismiss-tray-hint")
+                                .test_support()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tray_pin_hint_visible = false;
+                                    this.presenter.update_ui_prefs_async(|prefs| {
+                                        prefs.tray_pin_hint_dismissed = true;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon("x", 11.0, palette.text_tertiary)),
+                        ),
+                )
+            })
             .child(div().w_full().h(px(1.)).bg(palette.hairline))
     }
 

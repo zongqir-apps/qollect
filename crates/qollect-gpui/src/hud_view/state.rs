@@ -7,11 +7,28 @@ impl QollectHudView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            &action,
+            PresenterAction::CopyItemOnly { .. }
+                | PresenterAction::CopyFocusedOrSelected
+                | PresenterAction::PasteQuickEntity { .. }
+                | PresenterAction::PreviewAndCopyTransform { .. }
+        ) {
+            let target_id = match &action {
+                PresenterAction::CopyItemOnly { item_id, .. } => Some(item_id.clone()),
+                _ => self.snapshot.focused_index
+                    .and_then(|i| self.snapshot.cards.get(i))
+                    .map(|c| c.id.clone()),
+            };
+            if let Some(id) = target_id {
+                self.flash_copied_item(id, window, cx);
+            }
+        }
         let presenter = Arc::clone(&self.presenter);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { presenter.dispatch_sync(action) })
+                .spawn(async move { presenter.dispatch_async(action).await })
                 .await;
 
             let _ = this.update_in(cx, |view, window, cx| match outcome {
@@ -70,6 +87,9 @@ impl QollectHudView {
             window.resize(size(px(win_w), px(win_h)));
             self.shell_host.clamp_to_work_area(win_w, win_h);
             self.preview_drawer_open = self.snapshot.density == WindowDensity::Normal;
+            if self.preview_drawer_open {
+                self.preview_open_seq = self.preview_open_seq.wrapping_add(1);
+            }
             self.more_actions_open = false;
             self.type_filter_open = false;
             self.tag_filter_open = false;
@@ -99,6 +119,22 @@ impl QollectHudView {
 
         if !was_visible && self.snapshot.is_panel_visible {
             self.last_shown_at = Instant::now();
+        }
+        if self.snapshot.latest_capture_seq != self.last_capture_seq {
+            self.last_capture_seq = self.snapshot.latest_capture_seq;
+            if self.snapshot.is_panel_visible && self.last_capture_seq != 0 {
+                if let Some(top_id) = self.snapshot.cards.first().map(|c| c.id.clone()) {
+                    self.new_card_flash_seq = self.new_card_flash_seq.wrapping_add(1);
+                    let seq = self.new_card_flash_seq;
+                    self.new_card_flash = Some((top_id, seq));
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(ANIM_NEW_CARD_MS + 120)).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if v.new_card_flash_seq == seq { v.new_card_flash = None; cx.notify(); }
+                        });
+                    }).detach();
+                }
+            }
         }
 
         if was_visible && !self.snapshot.is_panel_visible {
@@ -161,11 +197,17 @@ impl QollectHudView {
             self.expanded_preview_id = None;
             self.last_preview_source_text = next_preview_text.clone();
         }
-        if !self.snapshot.is_panel_visible && self.synced_preview_text.len() > 2048 {
-            self.synced_preview_text.clear();
-            self.synced_preview_text.shrink_to_fit();
-            self.last_preview_source_text.clear();
-            self.preview_textarea.update(cx, |ta, cx| ta.set_value("", window, cx));
+        if !self.snapshot.is_panel_visible {
+            if !self.synced_preview_text.is_empty()
+                || !self.last_preview_source_text.is_empty()
+                || !self.preview_textarea.read(cx).value().is_empty()
+            {
+                self.synced_preview_text.clear();
+                self.synced_preview_text.shrink_to_fit();
+                self.last_preview_source_text.clear();
+                self.last_preview_source_text.shrink_to_fit();
+                self.preview_textarea.update(cx, |ta, cx| ta.set_value("", window, cx));
+            }
         } else if self.expanded_preview_id.is_none() && next_preview_text != self.synced_preview_text {
             self.synced_preview_text = next_preview_text.clone();
             self.preview_textarea.update(cx, |ta, cx| {
@@ -211,19 +253,31 @@ impl QollectHudView {
                     cx.notify();
                 }
                 ShellEffect::ToastFeedback { message } => self.show_toast(message, window, cx),
+                ShellEffect::UndoToast { message, undo } => self.show_undo_toast(message, undo, window, cx),
             }
         }
     }
 
     pub(crate) fn show_toast(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_toast_inner(message, None, 2600, window, cx);
+    }
+
+    pub(crate) fn show_undo_toast(&mut self, message: String, undo: UndoAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_toast_inner(message, Some(undo), 4000, window, cx);
+    }
+
+    fn set_toast_inner(&mut self, message: String, undo: Option<UndoAction>, duration_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
-        self.toast_message = Some(SharedString::from(message));
+        self.toast = Some(HudToastState {
+            message: SharedString::from(message),
+            undo,
+        });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(2600)).await;
+            cx.background_executor().timer(Duration::from_millis(duration_ms)).await;
             let _ = this.update(cx, |view, cx| {
-                if view.toast_seq == seq { view.toast_message = None; cx.notify(); }
+                if view.toast_seq == seq { view.toast = None; cx.notify(); }
             });
         }).detach();
     }

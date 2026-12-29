@@ -12,8 +12,9 @@ pub use hotkey::{
     WIN32_MOD_WIN,
 };
 pub use tray_daemon::{
-    build_tray_menu_labels, build_tray_tooltip, wake_existing_instance, TrayDaemonEvent,
-    TrayDaemonHandle, TrayMenuLabels, TrayMenuSnapshot,
+    build_tray_menu_labels, build_tray_tooltip, render_tray_icon_dib, resolve_tray_visual_state,
+    wake_existing_instance, TrayDaemonEvent, TrayDaemonHandle, TrayIconTheme, TrayIconVisualState,
+    TrayMenuLabels, TrayMenuSnapshot,
 };
 pub use win32_paste::{
     compute_paste_strategy, get_last_external_active_window, is_ignored_shell_class,
@@ -30,8 +31,8 @@ pub use window_ctl::{
     is_win32_vk_pressed, launch_silent_windows_installer, register_hud_hwnd_and_install_guard,
     registered_hud_hwnd,
     resolve_default_app_data_dir, set_win32_autostart, set_win32_hwnd_always_on_top,
-    should_start_minimized_from_args, show_win32_hwnd_near_cursor, trim_win32_working_set,
-    SingleInstanceGuard,
+    should_enable_win11_acrylic, should_start_minimized_from_args, show_win32_hwnd_near_cursor,
+    trim_process_heap, trim_win32_working_set, SingleInstanceGuard, WIN11_22H2_MIN_BUILD,
 };
 
 #[cfg(test)]
@@ -99,6 +100,25 @@ mod tests {
                 }
             }
         }
+
+        fn check_loc_under_limit(dir: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).expect("read qollect-host src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    check_loc_under_limit(&path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).expect("read host rs file");
+                    let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    let loc = prod.lines().count();
+                    assert!(
+                        loc < 1_000,
+                        "Single-file LOC limit exceeded in {}: {loc} >= 1000",
+                        path.display()
+                    );
+                }
+            }
+        }
+        check_loc_under_limit(&manifest_dir.join("src"));
     }
 
     #[test]
@@ -148,6 +168,9 @@ mod tests {
             is_hud_visible: false,
             is_paused: true,
             is_mini_density: false,
+            today_count: 5,
+            has_update: true,
+            just_copied: true,
         };
         assert_eq!(
             build_tray_tooltip(&tray_snap),
@@ -326,5 +349,88 @@ mod tests {
         // At 200% scale, gap = 36px and avoid_rect is 600x168 around cursor, so the candidate
         // placed to the right or left must clear the cursor by at least 36px horizontally.
         assert!((x - cx).abs() >= 36);
+    }
+
+    #[test]
+    fn win11_acrylic_gate_requires_opt_in_and_build_22621_or_newer() {
+        use crate::window_ctl::{should_enable_win11_acrylic, WIN11_22H2_MIN_BUILD};
+
+        assert_eq!(WIN11_22H2_MIN_BUILD, 22621);
+        assert!(!should_enable_win11_acrylic(19045, true));
+        assert!(!should_enable_win11_acrylic(22000, true));
+        assert!(!should_enable_win11_acrylic(22621, false));
+        assert!(should_enable_win11_acrylic(22621, true));
+        assert!(should_enable_win11_acrylic(26100, true));
+    }
+
+    #[test]
+    fn tray_icons_and_tooltips_cover_all_four_states_and_both_taskbar_themes() {
+        use crate::tray_daemon::{
+            render_tray_icon_dib, resolve_tray_visual_state, TrayIconTheme, TrayIconVisualState,
+        };
+
+        let mut base = TrayMenuSnapshot {
+            today_count: 12,
+            hotkey_label: Some("Alt+X".to_string()),
+            ..TrayMenuSnapshot::default()
+        };
+        assert_eq!(resolve_tray_visual_state(&base), TrayIconVisualState::Idle);
+        assert_eq!(
+            build_tray_tooltip(&base),
+            "Qollect · 运行中 · 今日 12 条 · Alt+X"
+        );
+
+        base.has_update = true;
+        assert_eq!(
+            resolve_tray_visual_state(&base),
+            TrayIconVisualState::UpdateAvailable
+        );
+        assert_eq!(
+            build_tray_tooltip(&base),
+            "Qollect · 发现新版本 · Alt+X"
+        );
+
+        base.just_copied = true;
+        assert_eq!(
+            resolve_tray_visual_state(&base),
+            TrayIconVisualState::JustCopied
+        );
+        assert_eq!(
+            build_tray_tooltip(&base),
+            "Qollect · 已捕获新记录 · Alt+X"
+        );
+
+        base.is_paused = true;
+        assert_eq!(
+            resolve_tray_visual_state(&base),
+            TrayIconVisualState::Paused
+        );
+        assert_eq!(
+            build_tray_tooltip(&base),
+            "Qollect (记录已暂停) · Alt+X"
+        );
+
+        // Verify all 8 DIB icons (4 states × 2 taskbar themes) have valid headers and distinct pixels.
+        let mut rendered = Vec::new();
+        for theme in [TrayIconTheme::DarkTaskbar, TrayIconTheme::LightTaskbar] {
+            for state in TrayIconVisualState::ALL {
+                let dib = render_tray_icon_dib(state, theme, 16);
+                let bi_size = u32::from_le_bytes(dib[0..4].try_into().unwrap());
+                let bi_w = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+                let bi_h = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+                assert_eq!(bi_size, 40);
+                assert_eq!(bi_w, 16);
+                assert_eq!(bi_h, 32);
+                assert!(dib.len() == 40 + 16 * 16 * 4 + 16 * 4);
+                let xor_pixels = &dib[40..40 + 16 * 16 * 4];
+                assert!(xor_pixels.iter().any(|&b| b != 0));
+                rendered.push(dib);
+            }
+        }
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                assert_ne!(rendered[i], rendered[j], "icons {i} and {j} must differ");
+            }
+        }
     }
 }

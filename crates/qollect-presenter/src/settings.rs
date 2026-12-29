@@ -278,6 +278,20 @@ pub struct CollectorSyncSummary {
     pub pending: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupExportSummary {
+    pub exported_count: usize,
+    pub skipped_binary_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupImportSummary {
+    pub imported_count: usize,
+    pub merged_count: usize,
+    pub skipped_count: usize,
+    pub storage: StorageSummaryDto,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageSummaryDto {
     pub active_count: i64,
@@ -375,8 +389,8 @@ impl SettingsPresenter {
         })
     }
 
-    pub fn save_general_sync(&self, dto: &GeneralSettingsDto) -> Result<GeneralSettingsDto, String> {
-        let mut cfg = GeneralConfig::from(dto);
+    pub async fn save_general_async(&self, dto: GeneralSettingsDto) -> Result<GeneralSettingsDto, String> {
+        let mut cfg = GeneralConfig::from(&dto);
         cfg.validate();
         qollect_core::platform::clipboard_trait::set_ignore_sensitive_clipboard(
             cfg.ignore_sensitive_clipboard_enabled,
@@ -384,21 +398,22 @@ impl SettingsPresenter {
         let mgr = Arc::clone(self.presenter.manager());
         let presenter = Arc::clone(&self.presenter);
         let cfg_save = cfg.clone();
-        qollect_core::async_rt::block_on(async move {
+        qollect_core::async_rt::run_on_tokio(async move {
             mgr.save_general_config(&cfg_save)
                 .await
                 .map_err(|e| e.to_string())?;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
             Ok::<_, String>(())
-        })?;
+        })
+        .await??;
         Ok(GeneralSettingsDto::from(cfg))
     }
 
-    pub fn validate_and_save_cleanup_policy_sync(
+    pub async fn validate_and_save_cleanup_policy_async(
         &self,
-        base: &GeneralSettingsDto,
-        max_items_raw: &str,
-        max_days_raw: &str,
+        base: GeneralSettingsDto,
+        max_items_raw: String,
+        max_days_raw: String,
     ) -> Result<GeneralSettingsDto, String> {
         let items = max_items_raw
             .trim()
@@ -414,19 +429,19 @@ impl SettingsPresenter {
         if !(1..=3650).contains(&days) {
             return Err("最长保留天数须在 1 ~ 3650 天之间（禁止填 0 防误删）".to_string());
         }
-        let mut next = base.clone();
+        let mut next = base;
         next.cleanup_max_items = items;
         next.cleanup_max_age_days = days;
-        self.save_general_sync(&next)
+        self.save_general_async(next).await
     }
 
-    pub fn save_or_test_ai_sync(
+    pub async fn save_or_test_ai_async(
         &self,
         req: AiSaveRequest,
         test_only: bool,
     ) -> Result<(AiSettingsDto, String), String> {
         let mgr = Arc::clone(self.presenter.manager());
-        qollect_core::async_rt::block_on(async move {
+        qollect_core::async_rt::run_on_tokio(async move {
             let mut cfg = mgr.load_ai_config().await.unwrap_or_default();
             cfg.enabled = req.enabled;
             cfg.current_provider = req.provider.to_core(&req.custom_base_url);
@@ -456,16 +471,17 @@ impl SettingsPresenter {
                 ))
             }
         })
+        .await?
     }
 
-    pub fn save_or_test_ocr_sync(
+    pub async fn save_or_test_ocr_async(
         &self,
         dto: OcrSettingsDto,
         test_only: bool,
     ) -> Result<(OcrSettingsDto, String), String> {
         let cfg = OcrConfig::from(&dto);
         let mgr = Arc::clone(self.presenter.manager());
-        qollect_core::async_rt::block_on(async move {
+        qollect_core::async_rt::run_on_tokio(async move {
             if test_only {
                 let msg = ClipboardManager::test_ocr_config(&cfg)?;
                 Ok((OcrSettingsDto::from(cfg), msg))
@@ -477,15 +493,16 @@ impl SettingsPresenter {
                 ))
             }
         })
+        .await?
     }
 
-    pub fn save_or_test_collector_sync(
+    pub async fn save_or_test_collector_async(
         &self,
         req: CollectorSaveRequest,
         test_only: bool,
     ) -> Result<(CollectorSettingsDto, String), String> {
         let mgr = Arc::clone(self.presenter.manager());
-        qollect_core::async_rt::block_on(async move {
+        qollect_core::async_rt::run_on_tokio(async move {
             let mut cfg = mgr.load_collector_config().await.unwrap_or_default();
             cfg.enabled = req.enabled;
             cfg.endpoint = req.endpoint_input.trim().to_string();
@@ -518,11 +535,13 @@ impl SettingsPresenter {
                 ))
             }
         })
+        .await?
     }
 
-    pub fn sync_collector_now_sync(&self) -> Result<CollectorSyncSummary, String> {
+    pub async fn sync_collector_now_async(&self) -> Result<CollectorSyncSummary, String> {
         let mgr = Arc::clone(self.presenter.manager());
-        let res = qollect_core::async_rt::block_on(mgr.sync_collector_items())?;
+        let res = qollect_core::async_rt::run_on_tokio(async move { mgr.sync_collector_items().await })
+            .await??;
         Ok(CollectorSyncSummary {
             uploaded: res.uploaded,
             today_uploaded: res.today_uploaded,
@@ -530,13 +549,14 @@ impl SettingsPresenter {
         })
     }
 
-    pub fn compact_database_sync(&self) -> Result<StorageSummaryDto, String> {
+    pub async fn compact_database_async(&self) -> Result<StorageSummaryDto, String> {
         let mgr = Arc::clone(self.presenter.manager());
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
-        let (active_count, db_bytes) = qollect_core::async_rt::block_on(async move {
+        let (active_count, db_bytes) = qollect_core::async_rt::run_on_tokio(async move {
             mgr.compact_database().await?;
             Ok::<_, String>(mgr.get_storage_summary().await)
-        })?;
+        })
+        .await??;
         Ok(StorageSummaryDto {
             active_count,
             db_bytes,
@@ -549,15 +569,68 @@ impl SettingsPresenter {
         qollect_core::core::safe_open::open_directory_safely(dir)
     }
 
-    pub fn clear_all_data_sync(&self) -> Result<StorageSummaryDto, String> {
+    pub async fn export_json_backup_async(
+        &self,
+        dest_path: PathBuf,
+    ) -> Result<BackupExportSummary, String> {
+        let mgr = Arc::clone(self.presenter.manager());
+        let stats = qollect_core::async_rt::run_on_tokio(async move {
+            mgr.export_json_backup(&dest_path).await
+        })
+        .await??;
+        Ok(BackupExportSummary {
+            exported_count: stats.exported_count,
+            skipped_binary_count: stats.skipped_binary_count,
+        })
+    }
+
+    pub async fn import_json_backup_async(
+        &self,
+        src_path: PathBuf,
+    ) -> Result<BackupImportSummary, String> {
         let mgr = Arc::clone(self.presenter.manager());
         let presenter = Arc::clone(&self.presenter);
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
-        let (active_count, db_bytes) = qollect_core::async_rt::block_on(async move {
+        let (stats, active_count, db_bytes) = qollect_core::async_rt::run_on_tokio(async move {
+            let stats = mgr.import_json_backup(&src_path).await?;
+            let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
+            let (count, bytes) = mgr.get_storage_summary().await;
+            Ok::<_, String>((stats, count, bytes))
+        })
+        .await??;
+        Ok(BackupImportSummary {
+            imported_count: stats.imported_count,
+            merged_count: stats.merged_count,
+            skipped_count: stats.skipped_count,
+            storage: StorageSummaryDto {
+                active_count,
+                db_bytes,
+                data_dir_display,
+            },
+        })
+    }
+
+    pub async fn clear_all_data_async(&self) -> Result<StorageSummaryDto, String> {
+        let mgr = Arc::clone(self.presenter.manager());
+        let presenter = Arc::clone(&self.presenter);
+        let data_dir = mgr.data_dir().to_path_buf();
+        let data_dir_display = data_dir.to_string_lossy().to_string();
+        let (active_count, db_bytes) = qollect_core::async_rt::run_on_tokio(async move {
             mgr.clear_all_data().await?;
+            let dir_for_scrub = data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::model::update_ui_layout_prefs(&dir_for_scrub, |prefs| {
+                    prefs.recent_searches.clear();
+                    prefs.collection_recent_searches.clear();
+                    prefs.quick_note_draft.clear();
+                });
+            })
+            .await;
+            presenter.clear_ephemeral_ui_state().await;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
             Ok::<_, String>(mgr.get_storage_summary().await)
-        })?;
+        })
+        .await??;
         Ok(StorageSummaryDto {
             active_count,
             db_bytes,
@@ -565,10 +638,14 @@ impl SettingsPresenter {
         })
     }
 
-    pub fn check_for_update_sync(&self, current_version: &str) -> Result<UpdateCheckResult, String> {
-        let outcome = qollect_core::async_rt::block_on(qollect_core::updater::check_for_update(
-            current_version,
-        ))?;
+    pub async fn check_for_update_async(
+        &self,
+        current_version: String,
+    ) -> Result<UpdateCheckResult, String> {
+        let outcome = qollect_core::async_rt::run_on_tokio(async move {
+            qollect_core::updater::check_for_update(&current_version).await
+        })
+        .await??;
         Ok(match outcome {
             UpdateCheckOutcome::Available(manifest) => {
                 UpdateCheckResult::Available(UpdateManifestDto::from(manifest))
@@ -577,23 +654,27 @@ impl SettingsPresenter {
         })
     }
 
-    pub fn download_and_verify_update_sync(
+    pub async fn download_and_verify_update_async(
         &self,
-        manifest: &UpdateManifestDto,
-        on_progress: impl Fn(UpdateDownloadProgress) + Send + Sync,
+        manifest: UpdateManifestDto,
+        on_progress: impl Fn(UpdateDownloadProgress) + Send + Sync + 'static,
     ) -> Result<PathBuf, String> {
         let dest_dir = self.presenter.manager().data_dir().join("updates");
-        let core_manifest = UpdateManifest::from(manifest);
-        qollect_core::async_rt::block_on(qollect_core::updater::download_and_verify_installer(
-            &core_manifest,
-            &dest_dir,
-            |p: DownloadProgress| {
-                on_progress(UpdateDownloadProgress {
-                    downloaded_bytes: p.downloaded_bytes,
-                    total_bytes: p.total_bytes,
-                });
-            },
-        ))
+        let core_manifest = UpdateManifest::from(&manifest);
+        qollect_core::async_rt::run_on_tokio(async move {
+            qollect_core::updater::download_and_verify_installer(
+                &core_manifest,
+                &dest_dir,
+                |p: DownloadProgress| {
+                    on_progress(UpdateDownloadProgress {
+                        downloaded_bytes: p.downloaded_bytes,
+                        total_bytes: p.total_bytes,
+                    });
+                },
+            )
+            .await
+        })
+        .await?
     }
 }
 
@@ -689,19 +770,23 @@ mod tests {
     #[test]
     fn cleanup_policy_validation_enforces_bounds_and_persists_valid_values() {
         let rig = build_rig();
+        let rt = ensure_rt();
         let settings = rig.presenter.settings();
         let base = settings.load_snapshot_sync().general;
 
-        assert!(settings.validate_and_save_cleanup_policy_sync(&base, "0", "30").is_err());
-        assert!(settings.validate_and_save_cleanup_policy_sync(&base, "abc", "30").is_err());
-        assert!(settings.validate_and_save_cleanup_policy_sync(&base, "500", "0").is_err());
-        assert!(settings.validate_and_save_cleanup_policy_sync(&base, "500", "9999").is_err());
+        rt.block_on(async {
+            assert!(settings.validate_and_save_cleanup_policy_async(base.clone(), "0".into(), "30".into()).await.is_err());
+            assert!(settings.validate_and_save_cleanup_policy_async(base.clone(), "abc".into(), "30".into()).await.is_err());
+            assert!(settings.validate_and_save_cleanup_policy_async(base.clone(), "500".into(), "0".into()).await.is_err());
+            assert!(settings.validate_and_save_cleanup_policy_async(base.clone(), "500".into(), "9999".into()).await.is_err());
 
-        let saved = settings
-            .validate_and_save_cleanup_policy_sync(&base, "1200", "45")
-            .expect("valid cleanup policy");
-        assert_eq!(saved.cleanup_max_items, 1200);
-        assert_eq!(saved.cleanup_max_age_days, 45);
+            let saved = settings
+                .validate_and_save_cleanup_policy_async(base, "1200".into(), "45".into())
+                .await
+                .expect("valid cleanup policy");
+            assert_eq!(saved.cleanup_max_items, 1200);
+            assert_eq!(saved.cleanup_max_age_days, 45);
+        });
         let reloaded = settings.load_snapshot_sync().general;
         assert_eq!(reloaded.cleanup_max_items, 1200);
         assert_eq!(reloaded.cleanup_max_age_days, 45);
@@ -710,123 +795,194 @@ mod tests {
     #[test]
     fn ai_secret_mask_preservation_and_multi_provider_isolation() {
         let rig = build_rig();
+        let rt = ensure_rt();
         let settings = rig.presenter.settings();
 
-        let (sf, _) = settings
-            .save_or_test_ai_sync(
-                AiSaveRequest {
-                    enabled: true,
-                    provider: AiProviderKind::SiliconFlow,
-                    custom_base_url: String::new(),
-                    api_key_input: "sk-sf-secret".to_string(),
-                    model_input: String::new(),
-                },
-                false,
-            )
-            .unwrap();
-        assert!(sf.has_api_key);
-        assert_eq!(sf.model, AiProviderKind::SiliconFlow.default_model());
+        rt.block_on(async {
+            let (sf, _) = settings
+                .save_or_test_ai_async(
+                    AiSaveRequest {
+                        enabled: true,
+                        provider: AiProviderKind::SiliconFlow,
+                        custom_base_url: String::new(),
+                        api_key_input: "sk-sf-secret".to_string(),
+                        model_input: String::new(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(sf.has_api_key);
+            assert_eq!(sf.model, AiProviderKind::SiliconFlow.default_model());
 
-        let (oa, _) = settings
-            .save_or_test_ai_sync(
-                AiSaveRequest {
-                    enabled: true,
-                    provider: AiProviderKind::OpenAI,
-                    custom_base_url: String::new(),
-                    api_key_input: "sk-openai-secret".to_string(),
-                    model_input: "gpt-4o-mini".to_string(),
-                },
-                false,
-            )
-            .unwrap();
-        assert!(oa.has_api_key);
-        assert!(oa.profile_for(AiProviderKind::SiliconFlow).unwrap().has_api_key);
+            let (oa, _) = settings
+                .save_or_test_ai_async(
+                    AiSaveRequest {
+                        enabled: true,
+                        provider: AiProviderKind::OpenAI,
+                        custom_base_url: String::new(),
+                        api_key_input: "sk-openai-secret".to_string(),
+                        model_input: "gpt-4o-mini".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(oa.has_api_key);
+            assert!(oa.profile_for(AiProviderKind::SiliconFlow).unwrap().has_api_key);
 
-        // Blank or sentinel mask preserves existing target provider key without clobbering others.
-        let (sf_keep, _) = settings
-            .save_or_test_ai_sync(
-                AiSaveRequest {
-                    enabled: true,
-                    provider: AiProviderKind::SiliconFlow,
-                    custom_base_url: String::new(),
-                    api_key_input: SECRET_MASK_SENTINEL.to_string(),
-                    model_input: "Qwen/Qwen2.5-14B-Instruct".to_string(),
-                },
-                false,
-            )
-            .unwrap();
-        assert!(sf_keep.has_api_key);
-        assert_eq!(sf_keep.model, "Qwen/Qwen2.5-14B-Instruct");
-        let stored = qollect_core::async_rt::block_on(rig.presenter.manager().load_ai_config())
-            .unwrap();
-        assert_eq!(stored.get_current_api_key(), "sk-sf-secret");
-        assert!(
-            sf_keep
-                .profile_for(AiProviderKind::OpenAI)
-                .unwrap()
-                .has_api_key
-        );
+            // Blank or sentinel mask preserves existing target provider key without clobbering others.
+            let (sf_keep, _) = settings
+                .save_or_test_ai_async(
+                    AiSaveRequest {
+                        enabled: true,
+                        provider: AiProviderKind::SiliconFlow,
+                        custom_base_url: String::new(),
+                        api_key_input: SECRET_MASK_SENTINEL.to_string(),
+                        model_input: "Qwen/Qwen2.5-14B-Instruct".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(sf_keep.has_api_key);
+            assert_eq!(sf_keep.model, "Qwen/Qwen2.5-14B-Instruct");
+            let stored = rig.presenter.manager().load_ai_config().await.unwrap();
+            assert_eq!(stored.get_current_api_key(), "sk-sf-secret");
+            assert!(
+                sf_keep
+                    .profile_for(AiProviderKind::OpenAI)
+                    .unwrap()
+                    .has_api_key
+            );
+        });
     }
 
     #[test]
     fn collector_enforces_https_and_preserves_masked_token() {
         let rig = build_rig();
+        let rt = ensure_rt();
         let settings = rig.presenter.settings();
 
-        let err = settings
-            .save_or_test_collector_sync(
-                CollectorSaveRequest {
-                    enabled: true,
-                    endpoint_input: "http://remote.example.com/v1/clipboard-events".to_string(),
-                    token_input: "tok-123".to_string(),
-                },
-                false,
-            )
-            .unwrap_err();
-        assert!(err.contains("HTTPS"));
+        rt.block_on(async {
+            let err = settings
+                .save_or_test_collector_async(
+                    CollectorSaveRequest {
+                        enabled: true,
+                        endpoint_input: "http://remote.example.com/v1/clipboard-events".to_string(),
+                        token_input: "tok-123".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.contains("HTTPS"));
 
-        let (saved, _) = settings
-            .save_or_test_collector_sync(
-                CollectorSaveRequest {
-                    enabled: true,
-                    endpoint_input: "https://collector.example.com/ingest".to_string(),
-                    token_input: "tok-secret".to_string(),
-                },
-                false,
-            )
-            .unwrap();
-        assert!(saved.has_token);
-
-        let (kept, _) = settings
-            .save_or_test_collector_sync(
-                CollectorSaveRequest {
-                    enabled: true,
-                    endpoint_input: "https://collector.example.com/ingest/".to_string(),
-                    token_input: String::new(),
-                },
-                false,
-            )
-            .unwrap();
-        assert!(kept.has_token);
-        let stored =
-            qollect_core::async_rt::block_on(rig.presenter.manager().load_collector_config())
+            let (saved, _) = settings
+                .save_or_test_collector_async(
+                    CollectorSaveRequest {
+                        enabled: true,
+                        endpoint_input: "https://collector.example.com/ingest".to_string(),
+                        token_input: "tok-secret".to_string(),
+                    },
+                    false,
+                )
+                .await
                 .unwrap();
-        assert_eq!(stored.token, "tok-secret");
-        assert_eq!(stored.endpoint, "https://collector.example.com/ingest");
+            assert!(saved.has_token);
+
+            let (kept, _) = settings
+                .save_or_test_collector_async(
+                    CollectorSaveRequest {
+                        enabled: true,
+                        endpoint_input: "https://collector.example.com/ingest/".to_string(),
+                        token_input: String::new(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(kept.has_token);
+            let stored = rig.presenter.manager().load_collector_config().await.unwrap();
+            assert_eq!(stored.token, "tok-secret");
+            assert_eq!(stored.endpoint, "https://collector.example.com/ingest");
+        });
     }
 
     #[test]
     fn general_settings_save_updates_sensitive_flag_and_refreshes_presenter() {
         let rig = build_rig();
+        let rt = ensure_rt();
         let settings = rig.presenter.settings();
         let mut dto = settings.load_snapshot_sync().general;
         dto.language = "en-US".to_string();
         dto.ignore_sensitive_clipboard_enabled = false;
         dto.theme_mode = "invalid-mode".to_string();
 
-        let saved = settings.save_general_sync(&dto).unwrap();
+        let saved = rt.block_on(settings.save_general_async(dto)).unwrap();
         assert_eq!(saved.theme_mode, "system");
         assert!(!saved.ignore_sensitive_clipboard_enabled);
         assert_eq!(rig.presenter.snapshot().language, "en-US");
+    }
+
+    #[test]
+    fn clear_all_data_scrubs_ui_state_plaintext_and_preserves_layout_prefs() {
+        let rig = build_rig();
+        let rt = ensure_rt();
+        let settings = rig.presenter.settings();
+        crate::model::update_ui_layout_prefs(&rig.dir, |prefs| {
+            prefs.density = crate::model::WindowDensity::Mini;
+            prefs.glass_opacity = Some(0.82);
+            prefs.recent_searches = vec!["secret keyword".to_string()];
+            prefs.collection_recent_searches = vec!["fav secret".to_string()];
+            prefs.quick_note_draft = "unsaved draft".to_string();
+        });
+
+        rt.block_on(async {
+            settings.clear_all_data_async().await.expect("clear all data");
+        });
+
+        let after = crate::model::load_ui_layout_prefs(&rig.dir);
+        assert_eq!(after.density, crate::model::WindowDensity::Mini);
+        assert_eq!(after.glass_opacity, Some(0.82));
+        assert!(after.recent_searches.is_empty());
+        assert!(after.collection_recent_searches.is_empty());
+        assert!(after.quick_note_draft.is_empty());
+    }
+
+    #[test]
+    fn json_backup_export_and_import_via_settings_presenter() {
+        let rig = build_rig();
+        let rt = ensure_rt();
+        let settings = rig.presenter.settings();
+        let backup_file = rig.dir.join("export.json");
+
+        rt.block_on(async {
+            let meta = qollect_core::core::models::WindowMetadata {
+                source_app: "Editor".to_string(),
+                window_title: "note.md".to_string(),
+                source_url: Some("https://example.org/docs".to_string()),
+                is_self: false,
+            };
+            let mut item =
+                qollect_core::core::models::ClipboardItem::new_text("backup payload".into(), meta);
+            item.is_favorite = true;
+            rig.presenter.manager().insert_item(&item).await.unwrap();
+
+            let exp = settings
+                .export_json_backup_async(backup_file.clone())
+                .await
+                .unwrap();
+            assert_eq!(exp.exported_count, 1);
+
+            settings.clear_all_data_async().await.unwrap();
+            assert_eq!(rig.presenter.snapshot().cards.len(), 0);
+
+            let imp = settings.import_json_backup_async(backup_file).await.unwrap();
+            assert_eq!(imp.imported_count, 1);
+            assert_eq!(imp.storage.active_count, 1);
+            assert_eq!(rig.presenter.snapshot().cards.len(), 1);
+            assert!(rig.presenter.snapshot().cards[0].is_collection_favorite);
+        });
     }
 }

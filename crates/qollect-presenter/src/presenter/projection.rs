@@ -1,0 +1,425 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use qollect_core::core::models::ClipboardItem;
+use qollect_core::core::safe_open::FileEntryPreview;
+
+use crate::format::{
+    build_card_snippet, classify_timeline_bucket, classify_timeline_tone, extract_quick_entities,
+    format_card_time, format_exact_local_time, parse_color_swatch, parse_file_summary,
+    parse_link_summary, truncate_for_preview_render, TimelineBucket, CARD_SNIPPET_MAX_CHARS,
+};
+use crate::model::{
+    CardViewModel, PasteQueueMode, PreviewViewModel, SurfaceMode, TimelineGroupOffsets,
+    ViewSnapshot,
+};
+use crate::transforms::{
+    apply_transform, resolve_matching_transforms, TransformContext, TransformRuleId,
+};
+
+use super::{PresenterState, QollectPresenter};
+
+impl QollectPresenter {
+    pub(super) async fn publish_snapshot(&self, state: &mut PresenterState) {
+        let now_secs = (self.now_fn)();
+        let preview = self.hydrate_preview(state).await;
+        let image_dir = self.manager.image_dir();
+
+        let timeline_offsets = if state.surface_mode == SurfaceMode::History {
+            compute_timeline_offsets(&state.raw_items, now_secs)
+        } else {
+            TimelineGroupOffsets::default()
+        };
+
+        let total_selected = state.selected_ids.len();
+        let cards: Vec<CardViewModel> = state
+            .raw_items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let selection_pos = state.selected_ids.iter().position(|id| id == &item.id);
+                let queue_badge = match (state.queue_mode, selection_pos) {
+                    (PasteQueueMode::Fifo, Some(pos)) => Some(pos + 1),
+                    (PasteQueueMode::Lifo, Some(pos)) => Some(total_selected - pos),
+                    _ => None,
+                };
+
+                project_card_model(
+                    item,
+                    idx,
+                    state.focused_index == Some(idx),
+                    selection_pos.is_some(),
+                    queue_badge,
+                    now_secs,
+                    &state.language,
+                    image_dir,
+                )
+            })
+            .collect();
+
+        state.revision = state.revision.wrapping_add(1);
+        let snapshot = Arc::new(ViewSnapshot {
+            revision: state.revision,
+            language: state.language.clone(),
+            surface_mode: state.surface_mode,
+            density: state.density,
+            is_panel_visible: state.is_panel_visible,
+            active_filter: state.active_filter().clone(),
+            available_tags: state.available_tags.clone(),
+            tag_facets: state.tag_facets.clone(),
+            cards,
+            focused_index: state.focused_index,
+            selected_ids: state.selected_ids.clone(),
+            queue_mode: state.queue_mode,
+            preview,
+            timeline_offsets,
+            has_more: state.has_more,
+            scroll_to_top_seq: state.scroll_to_top_seq,
+            today_count: state.today_count,
+            latest_capture_seq: state.latest_capture_seq,
+            last_error: state.last_error.clone(),
+        });
+
+        let _ = self.snapshot_tx.send_replace(snapshot);
+    }
+}
+
+pub(super) fn resolve_action_target_id(state: &PresenterState, explicit_id: Option<String>) -> Option<String> {
+    if let Some(id) = explicit_id {
+        if !id.trim().is_empty() {
+            return Some(id);
+        }
+    }
+    state
+        .focused_index
+        .and_then(|idx| state.raw_items.get(idx))
+        .map(|item| item.id.clone())
+}
+
+pub(super) fn resolve_action_target_id_with_top_fallback(state: &PresenterState) -> Option<String> {
+    resolve_action_target_id(state, None)
+        .or_else(|| state.raw_items.first().map(|item| item.id.clone()))
+}
+
+pub(super) fn effective_item_timestamp(item: &ClipboardItem) -> i64 {
+    if item.updated_at > 0 {
+        item.updated_at
+    } else {
+        item.created_at
+    }
+}
+
+pub(super) fn compute_timeline_offsets(items: &[ClipboardItem], now_secs: i64) -> TimelineGroupOffsets {
+    let mut offsets = TimelineGroupOffsets::default();
+    for (idx, item) in items.iter().enumerate() {
+        match classify_timeline_bucket(effective_item_timestamp(item), now_secs) {
+            TimelineBucket::Today => {
+                if offsets.today.is_none() {
+                    offsets.today = Some(idx);
+                }
+            }
+            TimelineBucket::Yesterday => {
+                if offsets.yesterday.is_none() {
+                    offsets.yesterday = Some(idx);
+                }
+            }
+            TimelineBucket::Last7Days => {
+                if offsets.last_7_days.is_none() {
+                    offsets.last_7_days = Some(idx);
+                }
+            }
+            TimelineBucket::Older => {
+                if offsets.older.is_none() {
+                    offsets.older = Some(idx);
+                }
+            }
+        }
+    }
+    offsets
+}
+
+pub(super) fn normalize_card_bg_id(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sand" | "amber" => Some("sand"),
+        "mint" => Some("mint"),
+        "sky" => Some("sky"),
+        "rose" => Some("rose"),
+        "violet" => Some("violet"),
+        _ => None,
+    }
+}
+
+pub(super) fn with_card_background_in_metadata(metadata_json: Option<&str>, bg_id: &str) -> String {
+    let mut map = metadata_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    if let Some(normalized) = normalize_card_bg_id(bg_id) {
+        map.insert(
+            "card_bg".to_string(),
+            serde_json::Value::String(normalized.to_string()),
+        );
+    } else {
+        map.remove("card_bg");
+    }
+
+    serde_json::Value::Object(map).to_string()
+}
+
+fn extract_metadata_fields(
+    metadata_json: Option<&str>,
+) -> (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let Some(raw) = metadata_json else {
+        return (String::new(), String::new(), None, None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (String::new(), String::new(), None, None, None);
+    };
+    let source_app = val
+        .get("source_app")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let window_title = val
+        .get("window_title")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let source_url = val
+        .get("source_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string);
+    let ai_title = val
+        .pointer("/naming/title")
+        .or_else(|| val.get("ai_title"))
+        .or_else(|| val.pointer("/link_preview/title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let card_background = val
+        .get("card_bg")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_card_bg_id)
+        .map(ToString::to_string);
+
+    (
+        source_app,
+        window_title,
+        source_url,
+        ai_title,
+        card_background,
+    )
+}
+
+fn resolve_managed_image_path(raw_path: &str, image_dir: &Path) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        Some(trimmed.to_string())
+    } else {
+        Some(image_dir.join(candidate).to_string_lossy().to_string())
+    }
+}
+
+pub(super) fn extract_image_paths(
+    image_paths_raw: Option<&str>,
+    image_dir: &Path,
+) -> (Option<String>, Option<String>) {
+    let Some(raw_str) = image_paths_raw else {
+        return (None, None);
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_str) {
+        let original = val
+            .get("original")
+            .or_else(|| val.get("raw"))
+            .and_then(|v| v.as_str())
+            .and_then(|p| resolve_managed_image_path(p, image_dir));
+        let thumbnail = val
+            .get("thumbnail")
+            .or_else(|| val.get("thumb"))
+            .and_then(|v| v.as_str())
+            .and_then(|p| resolve_managed_image_path(p, image_dir))
+            .or_else(|| original.clone());
+        (original, thumbnail)
+    } else {
+        let resolved = resolve_managed_image_path(raw_str, image_dir);
+        (resolved.clone(), resolved)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_card_model(
+    item: &ClipboardItem,
+    _idx: usize,
+    is_focused: bool,
+    is_selected: bool,
+    queue_badge: Option<usize>,
+    now_secs: i64,
+    language: &str,
+    image_dir: &Path,
+) -> CardViewModel {
+    let raw_text = item.content.as_deref().unwrap_or_default();
+    let is_image = item.type_ == "image";
+
+    let char_count = raw_text.chars().count();
+    let line_count = if raw_text.is_empty() {
+        0
+    } else {
+        raw_text.lines().count().max(1)
+    };
+
+    let ts = effective_item_timestamp(item);
+    let (source_app, window_title, _source_url, ai_title, card_background) =
+        extract_metadata_fields(item.metadata.as_deref());
+    let (raw_image_path, thumbnail_path) =
+        extract_image_paths(item.image_paths.as_deref(), image_dir);
+
+    let color_swatch = if item.type_ == "text" {
+        parse_color_swatch(raw_text)
+    } else {
+        None
+    };
+
+    // Match legacy `CompactCard.jsx` (`fallbackToOcrText: false`):
+    // History image rows render a clean full-width image banner without OCR text clutter.
+    let snippet = if is_image {
+        String::new()
+    } else {
+        build_card_snippet(raw_text, CARD_SNIPPET_MAX_CHARS)
+    };
+    let image_ocr_preview = if is_image {
+        item.ocr_text
+            .as_deref()
+            .map(|s| build_card_snippet(s, 140))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let quick_entities = if item.type_ == "text" {
+        extract_quick_entities(raw_text)
+    } else {
+        Vec::new()
+    };
+
+    let link_summary = if item.type_ == "link" {
+        parse_link_summary(raw_text)
+    } else {
+        None
+    };
+
+    let file_summary = if item.type_ == "file" {
+        parse_file_summary(raw_text)
+    } else {
+        None
+    };
+
+    CardViewModel {
+        id: item.id.clone(),
+        item_type: item.type_.clone(),
+        snippet,
+        ai_title,
+        char_count,
+        line_count,
+        time_label: format_card_time(ts, now_secs, language),
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+        timeline_bucket: classify_timeline_bucket(ts, now_secs),
+        timeline_tone: classify_timeline_tone(ts, now_secs),
+        source_app,
+        window_title,
+        tags: item.get_tags(),
+        user_note: item.user_note.clone(),
+        code_language: item.code_language.clone(),
+        is_collection_favorite: item.is_favorite,
+        is_focused,
+        is_selected,
+        queue_badge,
+        raw_image_path,
+        thumbnail_path,
+        image_ocr_preview,
+        card_background,
+        color_swatch,
+        quick_entities,
+        link_summary,
+        file_summary,
+    }
+}
+
+pub(super) fn project_preview_model(
+    item: &ClipboardItem,
+    image_dir: &Path,
+    language: &str,
+    now_secs: i64,
+    requested_transform: Option<TransformRuleId>,
+    file_entries: Vec<FileEntryPreview>,
+) -> PreviewViewModel {
+    let raw_body = item.content.as_deref().unwrap_or_default();
+    let (body_text, is_render_truncated) = truncate_for_preview_render(raw_body);
+    let (source_app, window_title, source_url, _ai_title, _card_bg) =
+        extract_metadata_fields(item.metadata.as_deref());
+    let (raw_image_path, thumbnail_path) =
+        extract_image_paths(item.image_paths.as_deref(), image_dir);
+
+    let color_swatch = if item.type_ == "text" {
+        parse_color_swatch(raw_body)
+    } else {
+        None
+    };
+    let entity_source = if item.type_ == "image" {
+        item.ocr_text.as_deref().unwrap_or_default()
+    } else {
+        raw_body
+    };
+    let quick_entities = extract_quick_entities(entity_source);
+
+    let transform_ctx = TransformContext::new(language, item.code_language.as_deref(), now_secs);
+    let available_transforms = if item.type_ == "file" {
+        Vec::new()
+    } else {
+        resolve_matching_transforms(entity_source, &transform_ctx)
+    };
+    let active_transform_id = requested_transform
+        .filter(|req| available_transforms.iter().any(|opt| opt.id == *req));
+    let transformed_preview_text = active_transform_id.and_then(|rule_id| {
+        let full_out = apply_transform(rule_id, entity_source, &transform_ctx)?;
+        let (preview_out, _) = truncate_for_preview_render(&full_out);
+        Some(preview_out)
+    });
+
+    PreviewViewModel {
+        id: item.id.clone(),
+        item_type: item.type_.clone(),
+        body_text,
+        is_render_truncated,
+        file_entries,
+        ocr_text: item.ocr_text.clone(),
+        code_language: item.code_language.clone(),
+        user_note: item.user_note.clone(),
+        tags: item.get_tags(),
+        time_label: format_exact_local_time(effective_item_timestamp(item)),
+        source_app,
+        window_title,
+        source_url,
+        raw_image_path,
+        thumbnail_path,
+        color_swatch,
+        quick_entities,
+        available_transforms,
+        active_transform_id,
+        transformed_preview_text,
+        is_collection_favorite: item.is_favorite,
+    }
+}

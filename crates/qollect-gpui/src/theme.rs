@@ -4,22 +4,25 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use gpui_kit::component::{Icon, Theme, ThemeMode};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode};
 use gpui_kit::{App, AppContext as _, BoxShadow, Hsla, SharedString, Styled as _, Window, px, rgba};
 
 pub const MIN_GLASS_OPACITY: f32 = 0.40;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
 pub const DEFAULT_GLASS_OPACITY: f32 = 0.98;
 
-const PUHUITI_FONT_SPECS: &[(&str, &str)] = &[
-    (
-        "AlibabaPuHuiTi-3-Regular.ttf",
-        "Alibaba PuHuiTi 3.0 55 Regular (TrueType)",
-    ),
-    (
-        "AlibabaPuHuiTi-3-Medium.ttf",
-        "Alibaba PuHuiTi 3.0 65 Medium (TrueType)",
-    ),
+pub const ANIM_FAST_MS: u64 = 120;
+pub const ANIM_DRAWER_MS: u64 = 140;
+pub const ANIM_FLASH_MS: u64 = 160;
+pub const ANIM_NEW_CARD_MS: u64 = 250;
+
+const BUNDLED_FONT_SPECS: &[(&str, &str)] = &[
+    ("AlibabaPuHuiTi-3-Regular.ttf", "Alibaba PuHuiTi 3.0 55 Regular (TrueType)"),
+    ("AlibabaPuHuiTi-3-Medium.ttf", "Alibaba PuHuiTi 3.0 65 Medium (TrueType)"),
+    ("JetBrainsMono-Regular.ttf", "JetBrains Mono Regular (TrueType)"),
+    ("JetBrainsMono-Medium.ttf", "JetBrains Mono Medium (TrueType)"),
 ];
 
 fn font_candidate_dirs() -> Vec<PathBuf> {
@@ -45,7 +48,7 @@ fn font_candidate_dirs() -> Vec<PathBuf> {
 pub fn pre_register_os_fonts() {
     for dir in font_candidate_dirs() {
         let mut installed_any = false;
-        for (file_name, reg_display_name) in PUHUITI_FONT_SPECS {
+        for (file_name, reg_display_name) in BUNDLED_FONT_SPECS {
             let path = dir.join(file_name);
             if path.is_file()
                 && qollect_host::ensure_win32_user_font_installed(&path, reg_display_name)
@@ -65,21 +68,47 @@ pub fn rgba_alpha(rgb_hex: u32, alpha: f32) -> Hsla {
     rgba((rgb_hex << 8) | (a & 0xFF)).into()
 }
 
-/// Prefer OS-mapped Alibaba PuHuiTi 3.0 (0 bytes private heap copy). Only if the OS font
-/// collection does not expose it, fall back to loading Regular TTF from disk (single weight).
+/// Prefer OS-mapped fonts (0 bytes private heap copy). On platforms without OS mapping,
+/// register all bundled weights (PuHuiTi Regular/Medium + JetBrains Mono Regular/Medium).
 pub fn register_bundled_fonts(cx: &mut App) {
-    if resolve_puhuiti_family(cx).is_some() {
+    let has_puhuiti = resolve_puhuiti_family(cx).is_some();
+    let has_jbmono = cx.text_system().all_font_names().iter().any(|n| n == "JetBrains Mono");
+    if has_puhuiti && has_jbmono {
         return;
     }
     for dir in font_candidate_dirs() {
-        let regular = dir.join(PUHUITI_FONT_SPECS[0].0);
-        if let Ok(bytes) = std::fs::read(&regular) {
-            if !bytes.is_empty() {
-                let _ = cx.text_system().add_fonts(vec![Cow::Owned(bytes)]);
-                return;
+        let mut fonts = Vec::new();
+        for (idx, (file_name, _)) in BUNDLED_FONT_SPECS.iter().enumerate() {
+            if (idx < 2 && has_puhuiti) || (idx >= 2 && has_jbmono) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(dir.join(file_name)) {
+                if !bytes.is_empty() {
+                    fonts.push(Cow::Owned(bytes));
+                }
             }
         }
+        if !fonts.is_empty() {
+            let _ = cx.text_system().add_fonts(fonts);
+            return;
+        }
     }
+}
+
+fn resolve_code_font_family(cx: &App) -> Option<SharedString> {
+    let names = cx.text_system().all_font_names();
+    for preferred in [
+        "JetBrains Mono",
+        "Cascadia Mono",
+        "Cascadia Code",
+        "Noto Sans Mono",
+        "Liberation Mono",
+    ] {
+        if names.iter().any(|n| n == preferred) {
+            return Some(SharedString::from(preferred));
+        }
+    }
+    None
 }
 
 /// Resolve the active Alibaba PuHuiTi 3.0 family name if registered on this platform.
@@ -110,39 +139,124 @@ pub fn apply_theme_mode(mode: &str, window: Option<&mut Window>, cx: &mut App) {
 /// Calibrate `gpui-component` global Theme tokens to match Qollect's bright minimalist aesthetic.
 pub fn apply_macos_theme_overrides(cx: &mut App) {
     let puhuiti = resolve_puhuiti_family(cx);
-    let theme = Theme::global_mut(cx);
-    if let Some(family) = puhuiti {
-        theme.font_family = family;
-    }
-    if theme.is_dark() {
-        theme.colors.foreground = rgba_alpha(0xECECF0, 1.0);
-        theme.colors.muted_foreground = rgba_alpha(0x8A8A92, 1.0);
-        theme.colors.primary = rgba_alpha(0x0A84FF, 1.0);
-        theme.colors.primary_hover = rgba_alpha(0x409CFF, 1.0);
-        theme.colors.primary_active = rgba_alpha(0x0071E3, 1.0);
-        theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
-        theme.colors.ring = rgba_alpha(0x0A84FF, 0.38);
-        theme.colors.border = rgba_alpha(0xFFFFFF, 0.08);
-        theme.colors.input = rgba_alpha(0xFFFFFF, 0.10);
-        theme.colors.selection = rgba_alpha(0x0A84FF, 0.28);
-    } else {
-        theme.colors.foreground = rgba_alpha(0x36363C, 1.0);
-        theme.colors.muted_foreground = rgba_alpha(0x888890, 1.0);
-        theme.colors.primary = rgba_alpha(0x007AFF, 1.0);
-        theme.colors.primary_hover = rgba_alpha(0x0066D6, 1.0);
-        theme.colors.primary_active = rgba_alpha(0x0055B3, 1.0);
-        theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
-        theme.colors.ring = rgba_alpha(0x007AFF, 0.25);
-        theme.colors.border = rgba_alpha(0x000000, 0.065);
-        theme.colors.input = rgba_alpha(0x000000, 0.075);
-        theme.colors.selection = rgba_alpha(0x007AFF, 0.16);
-    }
-    // Keep gpui-component `Root`'s full-window square backdrop fully transparent so our
-    // GPU-antialiased rounded HUD/Settings container never exposes opaque corner triangles.
-    theme.tokens.background = rgba_alpha(0x000000, 0.0).into();
-    theme.radius = px(10.);
-    let is_dark = theme.is_dark();
+    let code_font = resolve_code_font_family(cx);
+    Theme::update(cx, |theme| {
+        if let Some(family) = puhuiti {
+            theme.font_family = family;
+        }
+        if let Some(mono) = code_font {
+            theme.mono_font_family = mono;
+        }
+        if theme.is_dark() {
+            theme.colors.foreground = rgba_alpha(0xECECF0, 1.0);
+            theme.colors.muted_foreground = rgba_alpha(0x8A8A92, 1.0);
+            theme.colors.primary = rgba_alpha(0x0A84FF, 1.0);
+            theme.colors.primary_hover = rgba_alpha(0x409CFF, 1.0);
+            theme.colors.primary_active = rgba_alpha(0x0071E3, 1.0);
+            theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.button_primary = rgba_alpha(0x0A84FF, 1.0);
+            theme.colors.button_primary_hover = rgba_alpha(0x409CFF, 1.0);
+            theme.colors.button_primary_active = rgba_alpha(0x0071E3, 1.0);
+            theme.colors.button_primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.progress_bar = rgba_alpha(0x0A84FF, 1.0);
+            theme.colors.secondary = rgba_alpha(0xFFFFFF, 0.07);
+            theme.colors.secondary_hover = rgba_alpha(0xFFFFFF, 0.11);
+            theme.colors.secondary_active = rgba_alpha(0xFFFFFF, 0.15);
+            theme.colors.secondary_foreground = rgba_alpha(0xECECF0, 1.0);
+            theme.colors.button = rgba_alpha(0xFFFFFF, 0.07);
+            theme.colors.button_hover = rgba_alpha(0xFFFFFF, 0.11);
+            theme.colors.button_active = rgba_alpha(0xFFFFFF, 0.15);
+            theme.colors.button_foreground = rgba_alpha(0xECECF0, 1.0);
+            theme.colors.button_secondary = rgba_alpha(0xFFFFFF, 0.07);
+            theme.colors.button_secondary_hover = rgba_alpha(0xFFFFFF, 0.11);
+            theme.colors.button_secondary_active = rgba_alpha(0xFFFFFF, 0.15);
+            theme.colors.button_secondary_foreground = rgba_alpha(0xECECF0, 1.0);
+            theme.colors.muted = rgba_alpha(0xFFFFFF, 0.07);
+            theme.colors.danger = rgba_alpha(0xFF453A, 1.0);
+            theme.colors.danger_hover = rgba_alpha(0xFF6961, 1.0);
+            theme.colors.danger_active = rgba_alpha(0xD70015, 1.0);
+            theme.colors.danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.button_danger = rgba_alpha(0xFF453A, 1.0);
+            theme.colors.button_danger_hover = rgba_alpha(0xFF6961, 1.0);
+            theme.colors.button_danger_active = rgba_alpha(0xD70015, 1.0);
+            theme.colors.button_danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.switch = rgba_alpha(0x8E8E93, 0.35);
+            theme.colors.switch_thumb = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.ring = rgba_alpha(0x0A84FF, 0.38);
+            theme.colors.border = rgba_alpha(0xFFFFFF, 0.08);
+            theme.colors.input = rgba_alpha(0xFFFFFF, 0.10);
+            theme.colors.selection = rgba_alpha(0x0A84FF, 0.28);
+        } else {
+            theme.colors.foreground = rgba_alpha(0x36363C, 1.0);
+            theme.colors.muted_foreground = rgba_alpha(0x888890, 1.0);
+            theme.colors.primary = rgba_alpha(0x007AFF, 1.0);
+            theme.colors.primary_hover = rgba_alpha(0x0066D6, 1.0);
+            theme.colors.primary_active = rgba_alpha(0x0055B3, 1.0);
+            theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.button_primary = rgba_alpha(0x007AFF, 1.0);
+            theme.colors.button_primary_hover = rgba_alpha(0x0066D6, 1.0);
+            theme.colors.button_primary_active = rgba_alpha(0x0055B3, 1.0);
+            theme.colors.button_primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.progress_bar = rgba_alpha(0x007AFF, 1.0);
+            theme.colors.secondary = rgba_alpha(0x000000, 0.042);
+            theme.colors.secondary_hover = rgba_alpha(0x000000, 0.075);
+            theme.colors.secondary_active = rgba_alpha(0x000000, 0.11);
+            theme.colors.secondary_foreground = rgba_alpha(0x36363C, 1.0);
+            theme.colors.button = rgba_alpha(0x000000, 0.042);
+            theme.colors.button_hover = rgba_alpha(0x000000, 0.075);
+            theme.colors.button_active = rgba_alpha(0x000000, 0.11);
+            theme.colors.button_foreground = rgba_alpha(0x36363C, 1.0);
+            theme.colors.button_secondary = rgba_alpha(0x000000, 0.042);
+            theme.colors.button_secondary_hover = rgba_alpha(0x000000, 0.075);
+            theme.colors.button_secondary_active = rgba_alpha(0x000000, 0.11);
+            theme.colors.button_secondary_foreground = rgba_alpha(0x36363C, 1.0);
+            theme.colors.muted = rgba_alpha(0x000000, 0.042);
+            theme.colors.danger = rgba_alpha(0xDC2626, 1.0);
+            theme.colors.danger_hover = rgba_alpha(0xB91C1C, 1.0);
+            theme.colors.danger_active = rgba_alpha(0x991B1B, 1.0);
+            theme.colors.danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.button_danger = rgba_alpha(0xDC2626, 1.0);
+            theme.colors.button_danger_hover = rgba_alpha(0xB91C1C, 1.0);
+            theme.colors.button_danger_active = rgba_alpha(0x991B1B, 1.0);
+            theme.colors.button_danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.switch = rgba_alpha(0x8E8E93, 0.35);
+            theme.colors.switch_thumb = rgba_alpha(0xFFFFFF, 1.0);
+            theme.colors.ring = rgba_alpha(0x007AFF, 0.25);
+            theme.colors.border = rgba_alpha(0x000000, 0.065);
+            theme.colors.input = rgba_alpha(0x000000, 0.075);
+            theme.colors.selection = rgba_alpha(0x007AFF, 0.16);
+        }
+        // Keep gpui-component `Root`'s full-window square backdrop fully transparent so our
+        // GPU-antialiased rounded HUD/Settings container never exposes opaque corner triangles.
+        theme.colors.background = rgba_alpha(0x000000, 0.0);
+        theme.tokens.background = rgba_alpha(0x000000, 0.0).into();
+        theme.radius = px(10.);
+        theme.shadow = false;
+    });
+    let is_dark = Theme::global(cx).is_dark();
     qollect_host::apply_win32_rounded_corners(qollect_host::registered_hud_hwnd(), is_dark);
+}
+
+/// Compact calibrated macOS pill button backed by `gpui-component`'s `Button`
+/// (hover/pressed darkening, focus ring, loading spinner, and keyboard activation).
+pub fn pill_button(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> Button {
+    let btn = Button::new(id)
+        .label(label)
+        .xsmall()
+        .rounded(ButtonRounded::Size(px(99.)))
+        .h(px(28.))
+        .px(px(12.))
+        .font_medium()
+        .cursor_pointer();
+    if primary {
+        btn.primary()
+    } else {
+        btn.secondary()
+    }
 }
 
 /// Render a crisp Lucide SVG icon bundled inside `gpui_kit::assets::AllAssets`.
@@ -311,10 +425,40 @@ impl MacHudPalette {
     }
 
     pub fn drawer_shadows(&self) -> Vec<BoxShadow> {
+        let rim = if self.is_dark { rgba_alpha(0xFFFFFF, 0.12) } else { rgba_alpha(0xFFFFFF, 0.65) };
         vec![
             BoxShadow::new(px(-8.), px(0.), self.drawer_shadow_main).blur_radius(px(22.)),
             BoxShadow::new(px(-1.), px(0.), self.drawer_shadow_edge).blur_radius(px(2.)),
+            BoxShadow::new(px(0.), px(1.), rim).inset(),
         ]
+    }
+
+    pub fn window_rim_shadows(&self) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![
+                BoxShadow::new(px(0.), px(1.), rgba_alpha(0xFFFFFF, 0.14)).inset(),
+                BoxShadow::new(px(0.), px(0.), rgba_alpha(0xFFFFFF, 0.05)).spread_radius(px(1.)).inset(),
+            ]
+        } else {
+            vec![
+                BoxShadow::new(px(0.), px(1.), rgba_alpha(0xFFFFFF, 0.72)).inset(),
+                BoxShadow::new(px(0.), px(0.), rgba_alpha(0xFFFFFF, 0.30)).spread_radius(px(1.)).inset(),
+            ]
+        }
+    }
+
+    pub fn type_badge_colors(&self, item_type: &str, code_language: Option<&str>) -> (Hsla, Hsla) {
+        let (hex, bg_a) = if code_language.is_some() {
+            (if self.is_dark { 0xBF5AF2 } else { 0x7C3AED }, if self.is_dark { 0.16 } else { 0.10 })
+        } else {
+            match item_type {
+                "link" => (if self.is_dark { 0x0A84FF } else { 0x007AFF }, if self.is_dark { 0.16 } else { 0.10 }),
+                "image" => (if self.is_dark { 0x30D158 } else { 0x16A34A }, if self.is_dark { 0.15 } else { 0.10 }),
+                "file" => (if self.is_dark { 0xFF9F0A } else { 0xD97706 }, if self.is_dark { 0.15 } else { 0.10 }),
+                _ => return (self.icon_circle_bg, self.text_tertiary),
+            }
+        };
+        (rgba_alpha(hex, bg_a), rgba_alpha(hex, 1.0))
     }
 
     pub fn collection_card_shadows(&self) -> Vec<BoxShadow> {
@@ -322,20 +466,13 @@ impl MacHudPalette {
     }
 
     pub fn card_bg_tint(&self, bg_id: Option<&str>) -> Option<Hsla> {
-        let hex = match bg_id? {
-            "sand" | "amber" => 0xF1CD72,
-            "mint" => 0x76D6A7,
-            "sky" => 0x7EB5FF,
-            "rose" => 0xF4A2CA,
-            "violet" => 0xB79FFF,
-            _ => return None,
-        };
-        let alpha = if self.is_dark { 0.16 } else { 0.22 };
-        Some(rgba_alpha(hex, alpha))
+        let key = match bg_id? { "amber" => "sand", other => other };
+        let (_, hex) = CARD_BG_PRESETS.iter().find(|(id, _)| *id == key && *id != "default")?;
+        Some(rgba_alpha(*hex, if self.is_dark { 0.16 } else { 0.22 }))
     }
 }
 
-/// 6 card background presets matching `src/utils/cardBackgrounds.js` 1:1.
+/// Unified 6-color swatch palette shared by card backgrounds and QuickNote overlays.
 pub const CARD_BG_PRESETS: &[(&str, u32)] = &[
     ("default", 0xFFFFFF),
     ("sand", 0xF1CD72),
@@ -345,76 +482,48 @@ pub const CARD_BG_PRESETS: &[(&str, u32)] = &[
     ("violet", 0xB79FFF),
 ];
 
-/// 5 QuickNoteOverlay themes matching `src/styles/quick-note-overlay.css` 1:1.
+/// 5 QuickNoteOverlay themes backed by `CARD_BG_PRESETS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QuickNoteThemeId {
-    Default,
-    Amber,
-    Mint,
-    #[default]
-    Sky,
-    Rose,
-}
+pub enum QuickNoteThemeId { Default, Amber, Mint, #[default] Sky, Rose }
 
 impl QuickNoteThemeId {
     pub const ALL: [Self; 5] = [Self::Default, Self::Amber, Self::Mint, Self::Sky, Self::Rose];
 
     pub fn id(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Amber => "amber",
-            Self::Mint => "mint",
-            Self::Sky => "sky",
-            Self::Rose => "rose",
-        }
+        match self { Self::Default => "default", Self::Amber => "amber", Self::Mint => "mint", Self::Sky => "sky", Self::Rose => "rose" }
     }
 
     pub fn card_bg_id(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            Self::Amber => Some("sand"),
-            Self::Mint => Some("mint"),
-            Self::Sky => Some("sky"),
-            Self::Rose => Some("rose"),
-        }
+        match self { Self::Default => None, Self::Amber => Some("sand"), Self::Mint => Some("mint"), Self::Sky => Some("sky"), Self::Rose => Some("rose") }
     }
 
     pub fn swatch(self, is_dark: bool) -> Hsla {
-        let hex = match self {
-            Self::Default => {
-                if is_dark {
-                    0x4B5563
-                } else {
-                    0xD7DBE3
-                }
-            }
-            Self::Amber => 0xF2BF4B,
-            Self::Mint => 0x59B87D,
-            Self::Sky => 0x67A5FF,
-            Self::Rose => 0xE786A5,
+        let hex = match self.card_bg_id() {
+            None => if is_dark { 0x4B5563 } else { 0xD7DBE3 },
+            Some(bg) => CARD_BG_PRESETS.iter().find(|(id, _)| *id == bg).map(|(_, h)| *h).unwrap_or(0x7EB5FF),
         };
         rgba_alpha(hex, 1.0)
     }
 
     pub fn resolve(self, is_dark: bool, glass_opacity: f32) -> (Hsla, Hsla, Hsla) {
-        let g = glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
-        let a = (0.50 + g * 0.50).clamp(0.70, 0.98);
-        if is_dark {
+        let a = (0.50 + glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY) * 0.50).clamp(0.70, 0.98);
+        let (bg, fg, muted) = if is_dark {
             match self {
-                Self::Default => (rgba_alpha(0x1E1E22, a), rgba_alpha(0xF5F5F7, 1.0), rgba_alpha(0xA1A1A6, 1.0)),
-                Self::Amber => (rgba_alpha(0x423414, a), rgba_alpha(0xFEF3C7, 1.0), rgba_alpha(0xFCD34D, 1.0)),
-                Self::Mint => (rgba_alpha(0x143826, a), rgba_alpha(0xD1FAE5, 1.0), rgba_alpha(0x6EE7B7, 1.0)),
-                Self::Sky => (rgba_alpha(0x162E4A, a), rgba_alpha(0xDBEAFE, 1.0), rgba_alpha(0x93C5FD, 1.0)),
-                Self::Rose => (rgba_alpha(0x461A2C, a), rgba_alpha(0xFCE7F3, 1.0), rgba_alpha(0xF9A8D4, 1.0)),
+                Self::Default => (0x1E1E22, 0xF5F5F7, 0xA1A1A6),
+                Self::Amber => (0x423414, 0xFEF3C7, 0xFCD34D),
+                Self::Mint => (0x143826, 0xD1FAE5, 0x6EE7B7),
+                Self::Sky => (0x162E4A, 0xDBEAFE, 0x93C5FD),
+                Self::Rose => (0x461A2C, 0xFCE7F3, 0xF9A8D4),
             }
         } else {
             match self {
-                Self::Default => (rgba_alpha(0xFFFFFF, a), rgba_alpha(0x222226, 1.0), rgba_alpha(0x636369, 1.0)),
-                Self::Amber => (rgba_alpha(0xFFF4D6, a), rgba_alpha(0x5F4300, 1.0), rgba_alpha(0x866319, 1.0)),
-                Self::Mint => (rgba_alpha(0xE4F8EC, a), rgba_alpha(0x1E5031, 1.0), rgba_alpha(0x427155, 1.0)),
-                Self::Sky => (rgba_alpha(0xE8F2FF, a), rgba_alpha(0x21456F, 1.0), rgba_alpha(0x486A94, 1.0)),
-                Self::Rose => (rgba_alpha(0xFCECF1, a), rgba_alpha(0x6A3145, 1.0), rgba_alpha(0x91586C, 1.0)),
+                Self::Default => (0xFFFFFF, 0x222226, 0x636369),
+                Self::Amber => (0xFFF4D6, 0x5F4300, 0x866319),
+                Self::Mint => (0xE4F8EC, 0x1E5031, 0x427155),
+                Self::Sky => (0xE8F2FF, 0x21456F, 0x486A94),
+                Self::Rose => (0xFCECF1, 0x6A3145, 0x91586C),
             }
-        }
+        };
+        (rgba_alpha(bg, a), rgba_alpha(fg, 1.0), rgba_alpha(muted, 1.0))
     }
 }

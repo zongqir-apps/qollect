@@ -5,7 +5,10 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{h_flex, input::{Input, InputEvent, InputState}, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{AnyElement, Context, Entity, MouseButton, Subscription, Window, div, px};
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, Context, Entity, MouseButton, Subscription, Window,
+    div, ease_out_quint, px,
+};
 use qollect_presenter::TagFacet;
 
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HUD_TAG_FILTER_CONTEXT, HudSaveQuickNote, HudSmartEscape};
@@ -132,7 +135,7 @@ where
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex().w_full().items_center().justify_between()
-                        .child(h_flex().items_center().gap(px(5.)).child(lucide_icon("tag", 12.5, palette.accent)).child(div().text_size(px(12.)).font_semibold().text_color(palette.text_primary).child(title)))
+                        .child(h_flex().items_center().gap(px(5.)).child(lucide_icon("tag", 12.5, palette.accent)).child(div().text_size(px(12.)).font_medium().text_color(palette.text_primary).child(title)))
                         .child(div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(99.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip("关闭 (Esc)"))
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, TagPickerEvent::Close, w, cx); }))
                             .child(lucide_icon("x", 11.5, palette.text_secondary))),
@@ -181,6 +184,11 @@ where
                             .flex().items_center().justify_center().cursor_pointer()
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_save(v, TagPickerEvent::Save, w, cx); }))
                             .child(lucide_icon("check", 13.0, palette.text_on_accent))),
+                )
+                .with_animation(
+                    "hud-tag-card-anim",
+                    Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
                 ),
         )
         .into_any_element()
@@ -205,7 +213,7 @@ where
                     .child(Input::new(search_input).id("hud-tag-filter-search").appearance(false).bordered(false).w_full()))
                 .child(div().id("btn-tag-match-mode").h(px(24.)).px(px(6.)).rounded(px(6.))
                     .bg(if tag_match_all { palette.accent_soft_bg } else { palette.chip_bg })
-                    .text_size(px(10.5)).font_semibold().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })
+                    .text_size(px(10.5)).font_medium().text_color(if tag_match_all { palette.accent } else { palette.text_secondary })
                     .flex().items_center().justify_center().cursor_pointer()
                     .on_click(cx.listener(move |v, _, w, cx| on_mode(v, TagFilterEvent::ToggleMatchMode, w, cx)))
                     .child(if tag_match_all { "AND" } else { "OR" }))

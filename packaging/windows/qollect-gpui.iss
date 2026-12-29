@@ -48,6 +48,8 @@ Name: "autostart"; Description: "Start Qollect minimized at Windows sign-in"; Gr
 Source: "{#MyExePath}"; DestDir: "{app}"; DestName: "qollect-gpui.exe"; Flags: ignoreversion
 Source: "..\..\crates\qollect-gpui\assets\fonts\AlibabaPuHuiTi-3-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
 Source: "..\..\crates\qollect-gpui\assets\fonts\AlibabaPuHuiTi-3-Medium.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "..\..\crates\qollect-gpui\assets\fonts\JetBrainsMono-Regular.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
+Source: "..\..\crates\qollect-gpui\assets\fonts\JetBrainsMono-Medium.ttf"; DestDir: "{app}\fonts"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Qollect"; Filename: "{app}\qollect-gpui.exe"

@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 static SHARED_HANDLE: OnceLock<Handle> = OnceLock::new();
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
-/// Register an authoritative Tokio runtime handle during host startup (Tauri, GPUI, or CLI daemon)
+/// Register an authoritative Tokio runtime handle during host startup (GPUI, CLI daemon, or headless test)
 /// so dedicated OS listener threads (`WM_CLIPBOARDUPDATE`, `NSPasteboard` poller) dispatch onto
 /// the shared runtime without creating duplicate thread pools.
 pub fn init_runtime_handle(handle: Handle) {
@@ -22,9 +22,11 @@ pub fn runtime_handle() -> Handle {
         return handle.clone();
     }
     let rt = FALLBACK_RUNTIME.get_or_init(|| {
+        eprintln!("[qollect-core] WARN: initializing fallback Tokio runtime (worker_threads=1)");
         Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
-            .thread_name("qollect-core-rt")
+            .thread_name("qollect-core-fallback-rt")
             .build()
             .expect("failed to build fallback qollect-core tokio runtime")
     });
@@ -40,8 +42,22 @@ where
     runtime_handle().spawn(future)
 }
 
-/// Drive a Tokio-dependent future to completion from a foreign worker pool (e.g. GPUI's
-/// `background_executor`) without waking non-Tokio local UI schedulers from Tokio worker threads.
+/// Run a Tokio future on the shared runtime and await its result without blocking foreign worker pools
+/// (such as GPUI's `background_executor` or UI thread).
+pub async fn run_on_tokio<F, T>(future: F) -> Result<T, String>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    spawn(async move {
+        let out = future.await;
+        let _ = tx.send(out);
+    });
+    rx.await.map_err(|_| "后台任务已中止".to_string())
+}
+
+/// Drive a Tokio-dependent future to completion from a foreign worker pool (e.g. startup/shutdown).
 pub fn block_on<F: Future>(future: F) -> F::Output {
     runtime_handle().block_on(future)
 }
@@ -73,5 +89,38 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("async task executed from raw OS thread");
         assert_eq!(val, "ok");
+    }
+
+    #[test]
+    fn run_on_tokio_resolves_cleanly_from_non_tokio_thread() {
+        let out = std::thread::spawn(|| {
+            let fut = run_on_tokio(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                99
+            });
+            futures_like_block_on(fut)
+        })
+        .join()
+        .expect("thread join");
+        assert_eq!(out, Ok(99));
+    }
+
+    fn futures_like_block_on<F: Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Wake, Waker};
+        struct ThreadUnpark(std::thread::Thread);
+        impl Wake for ThreadUnpark {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(std::sync::Arc::new(ThreadUnpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => std::thread::park(),
+            }
+        }
     }
 }

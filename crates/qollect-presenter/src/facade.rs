@@ -1,5 +1,5 @@
-//! Synchronous & lifecycle facade methods on `QollectPresenter` so thin UI shells
-//! never import `qollect_core`, `tokio`, or access `ClipboardManager` directly.
+//! Async-first & lifecycle facade methods on `QollectPresenter` so thin UI shells
+//! never import `qollect_core`, `tokio`, block foreign executors, or access `ClipboardManager` directly.
 
 use std::future::Future;
 use std::path::Path;
@@ -22,47 +22,74 @@ pub async fn wait_either<F1: Future, F2: Future>(f1: F1, f2: F2) {
 }
 
 impl QollectPresenter {
-    /// Execute a `PresenterAction` on the core Tokio runtime and return the updated snapshot + effects.
-    pub fn dispatch_sync(
-        &self,
+    /// Execute a `PresenterAction` on the core Tokio runtime without blocking GPUI's UI thread.
+    pub async fn dispatch_async(
+        self: &Arc<Self>,
         action: PresenterAction,
     ) -> Result<(Arc<ViewSnapshot>, Vec<ShellEffect>), String> {
-        qollect_core::async_rt::block_on(async move {
-            let effects = self.dispatch(action).await?;
-            Ok((self.snapshot(), effects))
+        let presenter = Arc::clone(self);
+        qollect_core::async_rt::run_on_tokio(async move {
+            let effects = presenter.dispatch(action).await?;
+            Ok((presenter.snapshot(), effects))
         })
+        .await?
     }
 
-    pub fn load_full_item_content_sync(&self, item_id: &str) -> Result<String, String> {
-        qollect_core::async_rt::block_on(self.load_full_item_content(item_id))
+    pub async fn load_full_item_content_async(
+        self: &Arc<Self>,
+        item_id: String,
+    ) -> Result<String, String> {
+        let presenter = Arc::clone(self);
+        qollect_core::async_rt::run_on_tokio(async move {
+            presenter.load_full_item_content(&item_id).await
+        })
+        .await?
     }
 
-    pub fn prepare_share_modal_sync(&self, item_id: &str) -> Result<PreparedShareModal, String> {
-        qollect_core::async_rt::block_on(self.prepare_share_modal(item_id))
+    pub async fn prepare_share_modal_async(
+        self: &Arc<Self>,
+        item_id: String,
+    ) -> Result<PreparedShareModal, String> {
+        let presenter = Arc::clone(self);
+        qollect_core::async_rt::run_on_tokio(
+            async move { presenter.prepare_share_modal(&item_id).await },
+        )
+        .await?
     }
 
-    pub fn copy_plain_text_sync(&self, text: &str) -> Result<(), String> {
-        let mgr = self.manager();
-        qollect_core::async_rt::block_on(async move {
-            mgr.copy_plain_text(text)
+    pub async fn copy_plain_text_async(self: &Arc<Self>, text: String) -> Result<(), String> {
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            mgr.copy_plain_text(&text)
                 .await
                 .map_err(|e| format!("复制失败: {e}"))
         })
+        .await?
     }
 
-    pub fn run_ai_assistant_sync(
-        &self,
-        source: &str,
-        preset: &str,
-        custom_prompt: Option<&str>,
+    pub async fn run_ai_assistant_async(
+        self: &Arc<Self>,
+        source: String,
+        preset: &'static str,
+        custom_prompt: Option<String>,
     ) -> Result<String, String> {
-        let mgr = self.manager();
-        qollect_core::async_rt::block_on(mgr.run_ai_assistant_action(source, preset, custom_prompt))
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            mgr.run_ai_assistant_action(&source, preset, custom_prompt.as_deref())
+                .await
+        })
+        .await?
     }
 
-    pub fn generate_ai_tags_sync(&self, item_id: &str) -> Result<Vec<String>, String> {
-        let mgr = self.manager();
-        qollect_core::async_rt::block_on(mgr.generate_ai_tags_for_item(item_id))
+    pub async fn generate_ai_tags_async(
+        self: &Arc<Self>,
+        item_id: String,
+    ) -> Result<Vec<String>, String> {
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(
+            async move { mgr.generate_ai_tags_for_item(&item_id).await },
+        )
+        .await?
     }
 
     pub fn save_image_copy_and_reveal_sync(&self, image_path: &str) -> Result<String, String> {
@@ -77,6 +104,10 @@ impl QollectPresenter {
 
     pub fn open_local_file_sync(&self, path: &str) -> Result<(), String> {
         qollect_core::core::safe_open::open_local_file_safely(path)
+    }
+
+    pub fn open_external_url_sync(&self, url: &str) -> Result<(), String> {
+        qollect_core::core::safe_open::open_http_url(url)
     }
 
     pub fn reveal_local_path_sync(&self, path: &str) -> Result<(), String> {
@@ -113,32 +144,39 @@ impl QollectPresenter {
         }
     }
 
-    /// Run staged idle memory trimming off the UI thread, aborting early whenever `is_still_idle()` turns false.
+    /// Run staged idle memory trimming using cumulative offsets off the UI thread,
+    /// aborting early whenever `is_still_idle()` turns false.
     pub fn schedule_idle_memory_trim(
         &self,
-        stages: Vec<Duration>,
+        stage_offsets: Vec<Duration>,
         is_still_idle: Arc<dyn Fn() -> bool + Send + Sync>,
-        on_after_shrink: Arc<dyn Fn() + Send + Sync>,
+        on_after_shrink: Arc<dyn Fn(usize) + Send + Sync>,
     ) {
         let mgr = Arc::clone(self.manager());
         qollect_core::async_rt::spawn(async move {
-            for delay in stages {
-                tokio::time::sleep(delay).await;
+            let mut prev = Duration::ZERO;
+            for (stage_idx, offset) in stage_offsets.into_iter().enumerate() {
+                let wait = offset.saturating_sub(prev);
+                prev = prev.max(offset);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
                 if !is_still_idle() {
                     return;
                 }
                 mgr.shrink_database_memory().await;
-                on_after_shrink();
+                on_after_shrink(stage_idx);
             }
         });
     }
 
-    /// Gracefully stop clipboard monitoring, checkpoint/close SQLite, and record shutdown lifecycle event.
+    /// Gracefully stop clipboard monitoring, checkpoint/close SQLite (bounded to 3s),
+    /// and record shutdown lifecycle event.
     pub fn shutdown_sync(&self) {
         qollect_core::platform::stop_platform_clipboard_listener();
         let mgr = Arc::clone(self.manager());
         qollect_core::async_rt::block_on(async move {
-            mgr.prepare_shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), mgr.prepare_shutdown()).await;
         });
         qollect_core::crash_log::record_lifecycle_event("SHUTDOWN", "qollect graceful exit");
     }

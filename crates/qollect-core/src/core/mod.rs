@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod clipboard_manager;
 pub mod code_language;
 pub mod content_policy;

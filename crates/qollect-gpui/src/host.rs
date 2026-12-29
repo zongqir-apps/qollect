@@ -9,12 +9,12 @@ fn monotonic_ms() -> u64 {
 }
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{App, Entity, Window, px, size};
+use gpui_kit::{App, AppContext as _, Entity, Window, px, size};
 use qollect_host::{
     TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, apply_win32_rounded_corners,
     hide_win32_hwnd, is_win32_hwnd_visible_or_unbound, record_external_active_window,
     register_hud_hwnd_and_install_guard, set_win32_hwnd_always_on_top, show_win32_hwnd_near_cursor,
-    spawn_foreground_auto_paste, trim_win32_working_set,
+    spawn_foreground_auto_paste, trim_process_heap, trim_win32_working_set,
 };
 use qollect_presenter::{PresenterAction, QollectPresenter, WindowDensity, wait_either};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -24,6 +24,7 @@ use crate::settings::SettingsRuntimeHandles;
 
 pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
 pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(180);
+pub const WORKING_SET_EMPTY_IDLE_DELAY: Duration = Duration::from_secs(3600);
 
 /// Window pixel dimensions `(width, height)` for each HUD density mode:
 /// - `Mini`: exact legacy compact dimensions (`320x450`, matching `windowLayoutStorage.js`)
@@ -172,12 +173,22 @@ impl NativeShellHost {
             + 1;
         let trim_state = Arc::clone(&self.trim_state);
         self.presenter.schedule_idle_memory_trim(
-            vec![IDLE_MEMORY_TRIM_DELAY, DEEP_IDLE_MEMORY_TRIM_DELAY],
+            vec![
+                IDLE_MEMORY_TRIM_DELAY,
+                DEEP_IDLE_MEMORY_TRIM_DELAY,
+                WORKING_SET_EMPTY_IDLE_DELAY,
+            ],
             Arc::new(move || {
                 trim_state.sleep_generation.load(Ordering::SeqCst) == target_gen
                     && !trim_state.visible.load(Ordering::SeqCst)
             }),
-            Arc::new(trim_win32_working_set),
+            Arc::new(|stage_idx| {
+                if stage_idx >= 2 {
+                    trim_win32_working_set();
+                } else {
+                    trim_process_heap();
+                }
+            }),
         );
     }
 }
@@ -379,26 +390,28 @@ pub fn attach_resident_daemon_coordinator(
     });
 
     let hud_weak = hud.downgrade();
+    let hud_window = Window::window_handle(window);
     let event_notify = tray_daemon.event_notifier();
     let presenter_for_sync = Arc::clone(hud.read(cx).presenter());
     let mut presenter_watch = presenter_for_sync.subscribe();
     let _ = presenter_watch.borrow_and_update();
-    window
-        .spawn(cx, async move |cx| {
-            let mut last_synced: Option<TrayMenuSnapshot> = None;
-            loop {
-                let events = tray_daemon.drain_events();
-                let mut quit_triggered = false;
+    // App-level coordinator loop (survives independent of HUD window lifetime).
+    cx.spawn(async move |cx| {
+        let mut last_synced: Option<TrayMenuSnapshot> = None;
+        let mut last_capture_seq: u64 = 0;
+        loop {
+            let events = tray_daemon.drain_events();
+            let mut quit_triggered = false;
 
-                let step_ok = cx.update(|window, cx| {
-                    let Some(hud_entity) = hud_weak.upgrade() else {
-                        quit_triggered = true;
-                        return;
-                    };
-
-                    for ev in events {
-                        match ev {
-                            TrayDaemonEvent::ToggleHud => {
+            cx.update(|cx| {
+                let mut hud_missing = false;
+                for ev in events {
+                    match ev {
+                        TrayDaemonEvent::ToggleHud => {
+                            let res = cx.update_window(hud_window, |_, window, cx| {
+                                let Some(hud_entity) = hud_weak.upgrade() else {
+                                    return false;
+                                };
                                 if shell_host.is_window_visible() {
                                     hide_hud_on_ui_thread(
                                         &shell_host,
@@ -411,22 +424,44 @@ pub fn attach_resident_daemon_coordinator(
                                     show_hud_on_ui_thread(
                                         &shell_host,
                                         native_host_opt.as_ref(),
+                                        settings_handles.as_ref(),
                                         &hud_entity,
                                         window,
                                         cx,
                                     );
                                 }
+                                true
+                            });
+                            if !matches!(res, Ok(true)) {
+                                hud_missing = true;
+                                break;
                             }
-                            TrayDaemonEvent::ShowHud => {
+                        }
+                        TrayDaemonEvent::ShowHud => {
+                            let res = cx.update_window(hud_window, |_, window, cx| {
+                                let Some(hud_entity) = hud_weak.upgrade() else {
+                                    return false;
+                                };
                                 show_hud_on_ui_thread(
                                     &shell_host,
                                     native_host_opt.as_ref(),
+                                    settings_handles.as_ref(),
                                     &hud_entity,
                                     window,
                                     cx,
                                 );
+                                true
+                            });
+                            if !matches!(res, Ok(true)) {
+                                hud_missing = true;
+                                break;
                             }
-                            TrayDaemonEvent::HideHud => {
+                        }
+                        TrayDaemonEvent::HideHud => {
+                            let res = cx.update_window(hud_window, |_, window, cx| {
+                                let Some(hud_entity) = hud_weak.upgrade() else {
+                                    return false;
+                                };
                                 hide_hud_on_ui_thread(
                                     &shell_host,
                                     native_host_opt.as_ref(),
@@ -434,8 +469,18 @@ pub fn attach_resident_daemon_coordinator(
                                     window,
                                     cx,
                                 );
+                                true
+                            });
+                            if !matches!(res, Ok(true)) {
+                                hud_missing = true;
+                                break;
                             }
-                            TrayDaemonEvent::ToggleDensity => {
+                        }
+                        TrayDaemonEvent::ToggleDensity => {
+                            let res = cx.update_window(hud_window, |_, window, cx| {
+                                let Some(hud_entity) = hud_weak.upgrade() else {
+                                    return false;
+                                };
                                 hud_entity.update(cx, |view, cx| {
                                     let target = match view.snapshot().density {
                                         WindowDensity::Normal => WindowDensity::Mini,
@@ -447,64 +492,99 @@ pub fn attach_resident_daemon_coordinator(
                                         cx,
                                     );
                                 });
-                            }
-                            TrayDaemonEvent::TogglePauseRecording => {
-                                presenter_for_sync.toggle_pause();
-                            }
-                            TrayDaemonEvent::OpenSettings => {
-                                if let Some(ref handles) = settings_handles {
-                                    handles.open_or_focus(cx);
-                                }
-                            }
-                            TrayDaemonEvent::QuitApp => {
-                                shell_host.request_exit();
-                                qollect_host::stop_external_window_tracker();
-                                tray_daemon.shutdown();
-                                presenter_for_sync.shutdown_sync();
-                                on_quit(window, cx);
-                                quit_triggered = true;
-                                return;
+                                true
+                            });
+                            if !matches!(res, Ok(true)) {
+                                hud_missing = true;
+                                break;
                             }
                         }
+                        TrayDaemonEvent::TogglePauseRecording => {
+                            presenter_for_sync.toggle_pause();
+                        }
+                        TrayDaemonEvent::OpenSettings => {
+                            if let Some(ref handles) = settings_handles {
+                                handles.open_or_focus(cx);
+                            }
+                        }
+                        TrayDaemonEvent::QuitApp => {
+                            shell_host.request_exit();
+                            qollect_host::stop_external_window_tracker();
+                            tray_daemon.shutdown();
+                            presenter_for_sync.shutdown_sync();
+                            let _ = cx.update_window(hud_window, |_, window, cx| {
+                                on_quit(window, cx);
+                            });
+                            quit_triggered = true;
+                            break;
+                        }
                     }
-
-                    let snap = presenter_for_sync.snapshot();
-                    let next_menu = TrayMenuSnapshot {
-                        language: snap.language.clone(),
-                        hotkey_label: tray_daemon.current_hotkey_label(),
-                        is_hud_visible: shell_host.is_window_visible(),
-                        is_paused: presenter_for_sync.is_paused(),
-                        is_mini_density: snap.density == WindowDensity::Mini,
-                    };
-                    if last_synced.as_ref() != Some(&next_menu) {
-                        tray_daemon.sync_tray_state(next_menu.clone());
-                        last_synced = Some(next_menu);
-                    }
-                });
-
-                if step_ok.is_err() || quit_triggered || tray_daemon.is_stopped() {
-                    break;
+                }
+                if hud_missing {
+                    quit_triggered = true;
+                    return;
                 }
 
-                // Event-driven wake (0Hz CPU idle in tray): sleep until a tray/hotkey event
-                // or presenter snapshot change arrives.
-                wait_either(event_notify.notified(), async {
-                    let _ = presenter_watch.changed().await;
-                    let _ = presenter_watch.borrow_and_update();
+                let snap = presenter_for_sync.snapshot();
+                if snap.latest_capture_seq != last_capture_seq {
+                    last_capture_seq = snap.latest_capture_seq;
+                    if last_capture_seq != 0 {
+                        tray_daemon.trigger_copy_pulse();
+                    }
+                }
+                let next_menu = TrayMenuSnapshot {
+                    language: snap.language.clone(),
+                    hotkey_label: tray_daemon.current_hotkey_label(),
+                    is_hud_visible: shell_host.is_window_visible(),
+                    is_paused: presenter_for_sync.is_paused(),
+                    is_mini_density: snap.density == WindowDensity::Mini,
+                    today_count: snap.today_count,
+                    has_update: settings_handles
+                        .as_ref()
+                        .is_some_and(|h| h.available_update().is_some()),
+                    just_copied: false,
+                };
+                if last_synced.as_ref() != Some(&next_menu) {
+                    tray_daemon.sync_tray_state(next_menu.clone());
+                    last_synced = Some(next_menu);
+                }
+            });
+
+            if quit_triggered || tray_daemon.is_stopped() {
+                break;
+            }
+
+            // Event-driven wake (0Hz CPU idle in tray): sleep until a tray/hotkey event
+            // or presenter snapshot change arrives. Poll on `background_executor` (never the
+            // local UI thread) so `tokio-rt-worker` wakers never trigger `TestScheduler` panics.
+            let notify = Arc::clone(&event_notify);
+            let mut watch = presenter_watch.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    wait_either(notify.notified(), async {
+                        let _ = watch.changed().await;
+                        let _ = watch.borrow_and_update();
+                    })
+                    .await;
                 })
                 .await;
-            }
-        })
-        .detach();
+            let _ = presenter_watch.borrow_and_update();
+        }
+    })
+    .detach();
 }
 
 fn show_hud_on_ui_thread(
     shell_host: &Arc<dyn HudShellHost>,
     native_host_opt: Option<&Arc<NativeShellHost>>,
+    settings_handles: Option<&SettingsRuntimeHandles>,
     hud: &Entity<QollectHudView>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Some(handles) = settings_handles {
+        handles.trigger_deferred_update_check_once(cx);
+    }
     let density = hud.read(cx).snapshot().density;
     hud.update(cx, |view, cx| {
         view.mark_shown_now();

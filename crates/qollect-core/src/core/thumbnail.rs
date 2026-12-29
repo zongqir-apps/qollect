@@ -2,9 +2,10 @@ use fast_image_resize as fir;
 use fir::IntoImageView;
 use image::DynamicImage;
 
+pub const DEFAULT_THUMBNAIL_MAX_DIM: u32 = 640;
 pub const MAX_SAFE_IMAGE_BYTES: usize = 50 * 1024 * 1024;
-pub const MAX_SAFE_IMAGE_DIM: u32 = 16_384;
-pub const MAX_SAFE_IMAGE_PIXELS: u64 = 64_000_000;
+pub const MAX_SAFE_IMAGE_DIM: u32 = 12_000;
+pub const MAX_SAFE_IMAGE_PIXELS: u64 = 36_000_000;
 
 /// Decode an in-memory image with strict compressed size, dimension, pixel count, and decoder
 /// allocation limits so decompression bombs (e.g. tiny 50000x50000 PNGs) cannot exhaust memory.
@@ -46,9 +47,9 @@ pub fn decode_image_bounded(
     limits.max_image_height = Some(max_dim);
     limits.max_alloc = Some(
         pixels
-            .saturating_mul(8)
-            .saturating_add(32 * 1024 * 1024)
-            .min(512 * 1024 * 1024),
+            .saturating_mul(5)
+            .saturating_add(16 * 1024 * 1024)
+            .min(256 * 1024 * 1024),
     );
     reader.limits(limits);
 
@@ -131,5 +132,20 @@ mod tests {
         assert!(decode_image_bounded(&png, 4, 16, 256).is_err());
         assert!(decode_image_bounded(&png, 1024 * 1024, 1, 256).is_err());
         assert!(decode_image_bounded(&png, 1024 * 1024, 16, 3).is_err());
+    }
+
+    #[test]
+    fn default_thumbnail_resizes_to_640px_and_pixel_limit_is_tightened() {
+        assert_eq!(DEFAULT_THUMBNAIL_MAX_DIM, 640);
+        assert_eq!(MAX_SAFE_IMAGE_PIXELS, 36_000_000);
+        assert_eq!(MAX_SAFE_IMAGE_DIM, 12_000);
+
+        let large = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1280,
+            640,
+            image::Rgba([40, 80, 120, 255]),
+        ));
+        let thumb = generate_thumbnail(&large, DEFAULT_THUMBNAIL_MAX_DIM);
+        assert_eq!((thumb.width(), thumb.height()), (640, 320));
     }
 }

@@ -1,0 +1,153 @@
+//! Preview drawer content body stage (image + OCR drawer, file entries, or text/code textarea).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, input::Textarea, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{Context, ObjectFit, Role, SharedString, div, img, px};
+use qollect_presenter::PreviewViewModel;
+
+use crate::hud_view::{QollectHudView, resolve_preview_display_text};
+use crate::modals::{FilePreviewAction, LightboxState, render_file_preview_stage};
+use crate::theme::{MacHudPalette, lucide_icon};
+
+impl QollectHudView {
+    pub(super) fn render_drawer_body(
+        &self,
+        preview: &PreviewViewModel,
+        palette: &MacHudPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let preview_img_path = preview.thumbnail_path.as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| preview.raw_image_path.as_deref().filter(|p| !p.trim().is_empty()));
+        if let Some(img_path) = preview_img_path {
+            let lightbox_img_path = preview.raw_image_path.as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(img_path);
+            let (fg_muted, is_visible) = (palette.text_tertiary, self.snapshot.is_panel_visible);
+            let ocr_clean = preview.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+            let (lb_id, lb_path) = (preview.id.clone(), lightbox_img_path.to_string());
+            let (ocr_item_id, ocr_busy) = (preview.id.clone(), self.in_flight_ocr_ids.contains(&preview.id));
+            return v_flex()
+                .id("hud-preview-image-stage").test_support().flex_1().w_full().px(px(14.)).py(px(4.)).gap_2().overflow_hidden()
+                .child(
+                    div().id("hud-preview-image-box").test_support().flex_1().w_full().min_h(px(150.))
+                        .rounded(px(8.)).bg(palette.input_bg).overflow_hidden().cursor_pointer()
+                        .on_click(cx.listener(move |t, _, _, cx| {
+                            t.lightbox = Some(LightboxState::new(lb_id.clone(), lb_path.clone()));
+                            cx.notify();
+                        }))
+                        .when(is_visible, |box_el| {
+                            box_el.child(
+                                img(PathBuf::from(img_path)).image_cache(&self.image_cache)
+                                    .id("hud-preview-image").size_full().rounded(px(8.)).object_fit(ObjectFit::Contain)
+                                    .with_loading(move || {
+                                        div().size_full().flex().items_center().justify_center()
+                                            .text_size(px(12.)).text_color(fg_muted).child("正在加载预览图...").into_any_element()
+                                    })
+                                    .with_fallback(move || {
+                                        div().id("hud-preview-image-fallback").size_full().flex().items_center().justify_center()
+                                            .text_size(px(12.)).text_color(fg_muted).child("预览图文件不存在或已被清理").into_any_element()
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex().w_full().items_center().justify_end().gap(px(5.))
+                        .when(ocr_busy, |r| {
+                            r.child(
+                                h_flex().items_center().gap(px(4.))
+                                    .child(Spinner::new().with_size(Size::XSmall).color(palette.accent))
+                                    .child(div().text_size(px(11.)).text_color(palette.accent).child("正在识别文字...")),
+                            )
+                        })
+                        .child(self.render_icon_btn_tip(
+                            "btn-preview-run-ocr",
+                            if ocr_busy { "loader-circle" } else { "scan-text" },
+                            if ocr_busy { "正在 OCR 识别..." } else { "OCR 提取图片文字" },
+                            ocr_busy || ocr_clean.is_some(),
+                            if ocr_busy || ocr_clean.is_some() { palette.accent } else { palette.icon_muted },
+                            palette,
+                            cx.listener(move |t, _, w, cx| t.trigger_ocr_for_item_id(ocr_item_id.clone(), w, cx)),
+                        ))
+                        .when_some(ocr_clean.clone(), |row, ocr_copy| {
+                            row.child(self.render_icon_btn_tip(
+                                "btn-preview-copy-ocr", "copy", "复制 OCR 文字", false, palette.accent, palette,
+                                cx.listener(move |t, _, w, cx| {
+                                    let (presenter, txt) = (Arc::clone(&t.presenter), ocr_copy.clone());
+                                    cx.spawn_in(w, async move |this, cx| {
+                                        let _ = cx
+                                            .background_executor()
+                                            .spawn(async move { presenter.copy_plain_text_async(txt).await })
+                                            .await;
+                                        let _ = this.update_in(cx, |v, w, cx| v.show_toast("已复制 OCR 文本".to_string(), w, cx));
+                                    }).detach();
+                                }),
+                            ))
+                        }),
+                )
+                .when_some(ocr_clean, |col, ocr| {
+                    col.child(
+                        v_flex().id("hud-preview-ocr-drawer").role(Role::Region).test_support()
+                            .aria_label(SharedString::from(ocr.clone()))
+                            .w_full().max_h(px(140.)).p(px(8.)).gap(px(4.)).rounded(px(8.)).bg(palette.input_bg).overflow_y_scroll()
+                            .child(div().text_size(px(10.5)).text_color(palette.accent).child("OCR"))
+                            .child(div().text_size(px(12.)).text_color(palette.text_primary).child(ocr)),
+                    )
+                })
+                .into_any_element();
+        }
+        if preview.item_type == "file" {
+            return render_file_preview_stage(&preview.file_entries, palette, cx, |view, act, window, cx| match act {
+                FilePreviewAction::Open(p) => {
+                    let presenter = Arc::clone(&view.presenter);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let res = cx.background_executor().spawn(async move { presenter.open_local_file_sync(&p) }).await;
+                        if let Err(e) = res { let _ = this.update_in(cx, |v, w, cx| v.show_toast(e, w, cx)); }
+                    }).detach();
+                }
+                FilePreviewAction::Reveal(p) => {
+                    let presenter = Arc::clone(&view.presenter);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let res = cx.background_executor().spawn(async move { presenter.reveal_local_path_sync(&p) }).await;
+                        if let Err(e) = res { let _ = this.update_in(cx, |v, w, cx| v.show_toast(e, w, cx)); }
+                    }).detach();
+                }
+                FilePreviewAction::CopyPath(p) => {
+                    let presenter = Arc::clone(&view.presenter);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move { presenter.copy_plain_text_async(p).await })
+                            .await;
+                        let _ = this.update_in(cx, |v, w, cx| v.show_toast("已复制文件路径".to_string(), w, cx));
+                    }).detach();
+                }
+            });
+        }
+        let display_text = resolve_preview_display_text(preview);
+        let is_truncated = preview.is_render_truncated && self.expanded_preview_id.as_deref() != Some(preview.id.as_str());
+        let (is_code, expand_id) = (preview.code_language.is_some(), preview.id.clone());
+        v_flex().id("hud-preview-body").test_support().aria_label(SharedString::from(display_text))
+            .flex_1().w_full().px(px(12.)).py(px(4.)).gap(px(4.)).overflow_hidden()
+            .child(
+                div().flex_1().w_full().overflow_hidden().when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
+                    .child(Textarea::new(&self.preview_textarea).readonly(true).appearance(false).bordered(false).h_full()),
+            )
+            .when(is_truncated, |col| {
+                col.child(
+                    h_flex().id("btn-preview-expand-full").w_full().py(px(3.)).gap(px(4.)).rounded(px(6.))
+                        .bg(palette.accent_soft_bg).items_center().justify_center()
+                        .text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
+                        .on_click(cx.listener(move |t, _, w, cx| t.expand_truncated_preview(expand_id.clone(), w, cx)))
+                        .child(lucide_icon("chevrons-down", 12.0, palette.accent))
+                        .child("展开"),
+                )
+            })
+            .into_any_element()
+    }
+}

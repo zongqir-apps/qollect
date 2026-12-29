@@ -11,13 +11,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{App, Context, Hsla, MouseButton, ObjectFit, WindowControlArea, div, img, px, rgba};
+use gpui_kit::{Animation, AnimationExt as _, App, Context, Hsla, MouseButton, ObjectFit, WindowControlArea, div, ease_out_quint, img, px, rgba};
 use qollect_presenter::{
     CardViewModel, ColorSwatch, PresenterAction, TransformContext, TransformRuleId,
     resolve_matching_transforms,
 };
 
-use crate::hud_view::{QollectHudView, QuickNoteModal, QuickNoteOverlayEditor};
+use crate::hud_view::{ItemNoteInlineEditor, QollectHudView, QuickNoteModal};
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
 use crate::theme::{
     CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId, card_bg_swatch_check_color, lucide_icon,
@@ -25,11 +25,11 @@ use crate::theme::{
 };
 
 impl QollectHudView {
-    /// Unified soft centered floating modal for Note (`F2`) editing.
-    pub(crate) fn render_overlay_bar(
+    /// Compact 1-row inline note editor rendered directly inside the preview drawer slot
+    /// (zero dark backdrop scrim so the card content remains visible while editing).
+    pub(crate) fn render_inline_note_editor(
         &self,
-        overlay: &QuickNoteOverlayEditor,
-        corner_r: f32,
+        overlay: &ItemNoteInlineEditor,
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -37,19 +37,19 @@ impl QollectHudView {
         let input_for_save = overlay.input.clone();
         let item_id_for_key = overlay.item_id.clone();
         let input_for_key = overlay.input.clone();
-        div()
+        h_flex()
             .id("hud-quick-overlay")
             .key_context(HUD_QUICK_NOTE_CONTEXT)
-            .occlude()
-            .absolute()
-            .inset_0()
-            .size_full()
-            .rounded(px(corner_r))
-            .bg(rgba_alpha(0x000000, if palette.is_dark { 0.36 } else { 0.16 }))
-            .flex()
+            .mx(px(14.))
+            .mb(px(4.))
+            .px(px(8.))
+            .py(px(4.))
+            .gap(px(6.))
             .items_center()
-            .justify_center()
-            .px(px(16.))
+            .rounded(px(8.))
+            .bg(palette.input_bg)
+            .border_1()
+            .border_color(palette.accent)
             .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| {
                 cx.stop_propagation();
                 t.close_overlay(w, cx);
@@ -59,92 +59,96 @@ impl QollectHudView {
                 let val = input_for_key.read(cx).value().to_string();
                 t.commit_note_overlay(item_id_for_key.clone(), val, w, cx);
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|t, _, w, cx| {
-                cx.stop_propagation();
-                t.close_overlay(w, cx);
-            }))
+            .child(lucide_icon("sticky-note", 11.5, palette.accent))
+            .child(
+                div().flex_1().min_w_0().h(px(22.)).flex().items_center().child(
+                    Input::new(&overlay.input)
+                        .id("hud-overlay-input")
+                        .aria_label("备注")
+                        .appearance(false)
+                        .bordered(false)
+                        .w_full(),
+                ),
+            )
+            .child(
+                div()
+                    .id("btn-overlay-save")
+                    .test_support()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .bg(palette.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .tooltip(text_tooltip("保存备注 (Enter / Ctrl+Enter)"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |t, _, w, cx| {
+                        cx.stop_propagation();
+                        let val = input_for_save.read(cx).value().to_string();
+                        t.commit_note_overlay(item_id_for_save.clone(), val, w, cx);
+                    }))
+                    .child(lucide_icon("check", 12.0, palette.text_on_accent)),
+            )
+            .child(
+                div()
+                    .id("btn-overlay-cancel")
+                    .test_support()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .bg(palette.chip_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .tooltip(text_tooltip("取消 (Esc)"))
+                    .hover(|s| s.bg(palette.hover_pill_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|t, _, w, cx| {
+                        cx.stop_propagation();
+                        t.close_overlay(w, cx);
+                    }))
+                    .child(lucide_icon("x", 11.5, palette.text_secondary)),
+            )
+            .with_animation(
+                "hud-inline-note-anim",
+                Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_DRAWER_MS)).with_easing(ease_out_quint()),
+                |el, d| el.opacity(0.35 + 0.65 * d),
+            )
+    }
+
+    /// Fallback bottom-docked floating bar for `F2` item note editing when the preview drawer
+    /// is closed (zero full-screen dark scrim so the card list stays readable).
+    pub(crate) fn render_docked_note_bar(
+        &self,
+        overlay: &ItemNoteInlineEditor,
+        corner_r: f32,
+        palette: &MacHudPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("hud-docked-note-bar")
+            .occlude()
+            .absolute()
+            .bottom(px(8.))
+            .left(px(0.))
+            .right(px(0.))
+            .rounded_b(px(corner_r))
+            .px(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
-                v_flex()
+                div()
                     .w_full()
-                    .max_w(px(320.))
-                    .p(px(14.))
-                    .gap(px(10.))
-                    .rounded(px(12.))
+                    .py(px(6.))
+                    .rounded(px(10.))
                     .bg(palette.drawer_bg)
                     .border_1()
                     .border_color(palette.input_border)
                     .shadow(palette.drawer_shadows())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(13.)).font_semibold().text_color(palette.text_primary).child("备注"))
-                            .child(
-                                div()
-                                    .id("btn-overlay-cancel")
-                                    .test_support()
-                                    .w(px(24.))
-                                    .h(px(24.))
-                                    .rounded(px(99.))
-                                    .bg(palette.chip_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tooltip(text_tooltip("关闭 (Esc)"))
-                                    .hover(|s| s.bg(palette.hover_pill_bg))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(|t, _, w, cx| {
-                                        cx.stop_propagation();
-                                        t.close_overlay(w, cx);
-                                    }))
-                                    .child(lucide_icon("x", 12.0, palette.text_secondary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(32.))
-                            .px(px(9.))
-                            .rounded(px(8.))
-                            .bg(palette.input_bg)
-                            .border_1()
-                            .border_color(palette.input_border)
-                            .flex()
-                            .items_center()
-                            .child(Input::new(&overlay.input).id("hud-overlay-input").aria_label("备注").appearance(false).bordered(false).w_full()),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_end()
-                            .pt(px(2.))
-                            .child(
-                                div()
-                                    .id("btn-overlay-save")
-                                    .test_support()
-                                    .h(px(26.))
-                                    .px(px(14.))
-                                    .rounded(px(99.))
-                                    .bg(palette.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tooltip(text_tooltip("保存备注 (Enter / Ctrl+Enter)"))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |t, _, w, cx| {
-                                        cx.stop_propagation();
-                                        let val = input_for_save.read(cx).value().to_string();
-                                        t.commit_note_overlay(item_id_for_save.clone(), val, w, cx);
-                                    }))
-                                    .child(lucide_icon("check", 13.0, palette.text_on_accent)),
-                            ),
-                    ),
+                    .child(self.render_inline_note_editor(overlay, palette, cx)),
             )
     }
 
@@ -318,7 +322,7 @@ impl QollectHudView {
                     .px(px(14.))
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(12.)).font_semibold().text_color(card_muted).child(header_title))
+                    .child(div().text_size(px(12.)).font_medium().text_color(card_muted).child(header_title))
                     .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(
                         h_flex()
@@ -379,7 +383,7 @@ impl QollectHudView {
                             .items_center()
                             .justify_center()
                             .text_size(px(12.))
-                            .font_semibold()
+                            .font_medium()
                             .text_color(palette.text_on_accent)
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -442,6 +446,11 @@ impl QollectHudView {
                         })),
                 )
             })
+            .with_animation(
+                "hud-quick-note-anim",
+                Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                |el, d| el.opacity(0.35 + 0.65 * d),
+            )
     }
 }
 
@@ -492,7 +501,7 @@ pub(crate) fn render_rich_card_body(
             .items_center()
             .gap(px(5.))
             .overflow_hidden()
-            .child(div().flex_shrink_0().max_w(px(160.)).truncate().text_size(px(body_px)).font_semibold().text_color(palette.text_primary).child(primary))
+            .child(div().flex_shrink_0().max_w(px(160.)).truncate().text_size(px(body_px)).font_medium().text_color(palette.text_primary).child(primary))
             .when(!sub.is_empty(), |r| r.child(div().flex_1().min_w_0().truncate().text_size(px((body_px - 1.0).max(10.5))).text_color(palette.text_tertiary).child(sub)))
             .into_any_element();
     }
@@ -528,7 +537,7 @@ pub(crate) fn render_rich_card_body(
                 .min_w_0()
                 .truncate()
                 .text_size(px(body_px))
-                .when(is_code, |d| d.font_family("Consolas"))
+                .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
                 .text_color(if fallback.is_empty() { palette.text_tertiary } else { palette.text_primary })
                 .child(if fallback.is_empty() { "（空白记录）".to_string() } else { fallback.to_string() }),
         )
@@ -544,9 +553,9 @@ pub(crate) fn swatch_to_hsla(s: &ColorSwatch) -> Hsla {
 
 pub(crate) fn render_swatch_chip(swatch: &ColorSwatch, cx: &App) -> impl IntoElement {
     div()
-        .w(px(15.))
-        .h(px(15.))
-        .rounded(px(4.))
+        .w(px(13.))
+        .h(px(13.))
+        .rounded(px(99.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(swatch_to_hsla(swatch))
@@ -563,6 +572,7 @@ pub(crate) fn render_shortcut_help_overlay(
         ("Enter / 双击", "自动粘贴到上一窗口"),
         ("Shift+Enter", "纯文本粘贴（去格式）"),
         ("Ctrl+C", "仅复制（不隐藏窗口）"),
+        ("中键卡片 / 托盘", "纯文本粘贴 / 暂停或恢复记录"),
         ("单击卡片", "打开 / 切换预览抽屉"),
         ("Tab", "切换「历史 / 收藏」"),
         ("/ · Ctrl+F", "聚焦搜索框（支持 #标签）"),
@@ -620,7 +630,7 @@ pub(crate) fn render_shortcut_help_overlay(
                                 .gap(px(6.))
                                 .items_center()
                                 .child(lucide_icon("keyboard", 13.5, palette.accent))
-                                .child(div().text_size(px(12.5)).font_semibold().text_color(palette.text_primary).child("快捷键速查")),
+                                .child(div().text_size(px(12.5)).font_medium().text_color(palette.text_primary).child("快捷键速查")),
                         )
                         .child(
                             div()
@@ -657,6 +667,11 @@ pub(crate) fn render_shortcut_help_overlay(
                                 .border_color(palette.input_border)
                                 .text_color(palette.text_primary),
                         )
-                })),
+                }))
+                .with_animation(
+                    "hud-shortcut-help-anim",
+                    Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
+                ),
         )
 }

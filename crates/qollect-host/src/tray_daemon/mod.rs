@@ -1,0 +1,437 @@
+pub mod icons;
+#[cfg(target_os = "windows")]
+mod win32;
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "windows")]
+use parking_lot::Condvar;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+
+use crate::hotkey::ParsedGlobalHotkey;
+pub use icons::{render_tray_icon_dib, TrayIconTheme};
+
+/// 4-state visual representation for the system tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconVisualState {
+    Idle = 0,
+    JustCopied = 1,
+    Paused = 2,
+    UpdateAvailable = 3,
+}
+
+impl TrayIconVisualState {
+    pub const ALL: [Self; 4] = [
+        Self::Idle,
+        Self::JustCopied,
+        Self::Paused,
+        Self::UpdateAvailable,
+    ];
+}
+
+/// System-level events emitted by the global hotkey listener & system tray daemon,
+/// consumed on GPUI's foreground UI thread so Win32 window mutations never cross thread boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayDaemonEvent {
+    ToggleHud,
+    ShowHud,
+    HideHud,
+    ToggleDensity,
+    TogglePauseRecording,
+    OpenSettings,
+    QuitApp,
+}
+
+/// Current application state projected into the system tray tooltip, icon, and context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuSnapshot {
+    pub language: String,
+    pub hotkey_label: Option<String>,
+    pub is_hud_visible: bool,
+    pub is_paused: bool,
+    pub is_mini_density: bool,
+    pub today_count: usize,
+    pub has_update: bool,
+    pub just_copied: bool,
+}
+
+impl Default for TrayMenuSnapshot {
+    fn default() -> Self {
+        Self {
+            language: "zh-CN".to_string(),
+            hotkey_label: Some("Alt+X".to_string()),
+            is_hud_visible: false,
+            is_paused: false,
+            is_mini_density: false,
+            today_count: 0,
+            has_update: false,
+            just_copied: false,
+        }
+    }
+}
+
+/// Resolve the active tray visual state with deterministic precedence:
+/// `Paused > JustCopied > UpdateAvailable > Idle`.
+pub fn resolve_tray_visual_state(state: &TrayMenuSnapshot) -> TrayIconVisualState {
+    if state.is_paused {
+        TrayIconVisualState::Paused
+    } else if state.just_copied {
+        TrayIconVisualState::JustCopied
+    } else if state.has_update {
+        TrayIconVisualState::UpdateAvailable
+    } else {
+        TrayIconVisualState::Idle
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuLabels {
+    pub toggle_hud: String,
+    pub toggle_density: String,
+    pub toggle_pause: String,
+    pub open_settings: String,
+    pub quit_app: String,
+}
+
+pub fn build_tray_tooltip(state: &TrayMenuSnapshot) -> String {
+    let is_zh = state.language.to_ascii_lowercase().starts_with("zh");
+    let mut tip = match (resolve_tray_visual_state(state), is_zh) {
+        (TrayIconVisualState::Paused, true) => "Qollect (记录已暂停)".to_string(),
+        (TrayIconVisualState::Paused, false) => "Qollect (Recording Paused)".to_string(),
+        (TrayIconVisualState::JustCopied, true) => "Qollect · 已捕获新记录".to_string(),
+        (TrayIconVisualState::JustCopied, false) => "Qollect · Captured".to_string(),
+        (TrayIconVisualState::UpdateAvailable, true) => "Qollect · 发现新版本".to_string(),
+        (TrayIconVisualState::UpdateAvailable, false) => "Qollect · Update Available".to_string(),
+        (TrayIconVisualState::Idle, true) => {
+            format!("Qollect · 运行中 · 今日 {} 条", state.today_count)
+        }
+        (TrayIconVisualState::Idle, false) => {
+            format!("Qollect · Running · {} today", state.today_count)
+        }
+    };
+
+    if let Some(ref hk) = state.hotkey_label {
+        if !hk.is_empty() {
+            tip.push_str(&format!(" · {hk}"));
+        }
+    }
+    tip
+}
+
+pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
+    let is_zh = state.language.to_ascii_lowercase().starts_with("zh");
+
+    let base_toggle = match (is_zh, state.is_hud_visible) {
+        (true, true) => "隐藏主面板",
+        (true, false) => "显示主面板",
+        (false, true) => "Hide Panel",
+        (false, false) => "Show Panel",
+    };
+    let toggle_hud = match &state.hotkey_label {
+        Some(hk) if !hk.is_empty() => format!("{base_toggle}\t{hk}"),
+        _ => base_toggle.to_string(),
+    };
+
+    let toggle_density = match (is_zh, state.is_mini_density) {
+        (true, true) => "切换双栏预览视图".to_string(),
+        (true, false) => "切换极简悬浮视图".to_string(),
+        (false, true) => "Switch to Split Preview".to_string(),
+        (false, false) => "Switch to Mini HUD".to_string(),
+    };
+
+    let toggle_pause = match (is_zh, state.is_paused) {
+        (true, true) => "继续剪贴板记录".to_string(),
+        (true, false) => "暂停剪贴板记录".to_string(),
+        (false, true) => "Resume Recording".to_string(),
+        (false, false) => "Pause Recording".to_string(),
+    };
+
+    let open_settings = if is_zh {
+        "设置...".to_string()
+    } else {
+        "Settings...".to_string()
+    };
+
+    let quit_app = if is_zh {
+        "退出 Qollect".to_string()
+    } else {
+        "Quit Qollect".to_string()
+    };
+
+    TrayMenuLabels {
+        toggle_hud,
+        toggle_density,
+        toggle_pause,
+        open_settings,
+        quit_app,
+    }
+}
+
+pub(crate) struct SharedDaemonState {
+    pub(crate) events: Mutex<VecDeque<TrayDaemonEvent>>,
+    pub(crate) event_notify: Arc<Notify>,
+    pub(crate) menu_snapshot: Mutex<TrayMenuSnapshot>,
+    pub(crate) desired_hotkey: Mutex<Option<ParsedGlobalHotkey>>,
+    pub(crate) hotkey_registered: AtomicBool,
+    pub(crate) stopped: AtomicBool,
+    #[cfg(target_os = "windows")]
+    pub(crate) rebind_reply: (Mutex<Option<Result<(), String>>>, Condvar),
+    #[cfg(target_os = "windows")]
+    pub(crate) shutdown_done: (Mutex<bool>, Condvar),
+    #[cfg(target_os = "windows")]
+    pub(crate) instance_hash: u64,
+    #[cfg(target_os = "windows")]
+    pub(crate) instance_window_title: Option<String>,
+    #[cfg(target_os = "windows")]
+    pub(crate) helper_hwnd: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedDaemonState {
+    pub(crate) fn enqueue_event(&self, event: TrayDaemonEvent) {
+        if !self.stopped.load(Ordering::SeqCst) {
+            self.events.lock().push_back(event);
+            self.event_notify.notify_one();
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn instance_window_title_for_key(instance_key: &str) -> String {
+    let hash = crate::window_ctl::normalized_instance_hash(instance_key);
+    format!("QollectTrayDaemon_{hash:016x}")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn tray_primary_hud_event(is_hud_visible: bool) -> TrayDaemonEvent {
+    if is_hud_visible {
+        TrayDaemonEvent::HideHud
+    } else {
+        TrayDaemonEvent::ShowHud
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn wake_existing_instance(instance_key: &str) -> bool {
+    win32::wake_existing_window(&instance_window_title_for_key(instance_key))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn wake_existing_instance(_instance_key: &str) -> bool {
+    false
+}
+
+/// Thread-safe handle to the background Win32 `RegisterHotKey` + `Shell_NotifyIconW` daemon
+/// (and deterministic in-memory harness on non-Windows / headless GPUI tests).
+#[derive(Clone)]
+pub struct TrayDaemonHandle {
+    inner: Arc<SharedDaemonState>,
+}
+
+impl TrayDaemonHandle {
+    pub fn spawn(
+        initial_hotkey: Option<ParsedGlobalHotkey>,
+        initial_snapshot: TrayMenuSnapshot,
+    ) -> Self {
+        Self::spawn_with_instance_key(initial_hotkey, initial_snapshot, None)
+    }
+
+    pub fn spawn_with_instance_key(
+        initial_hotkey: Option<ParsedGlobalHotkey>,
+        initial_snapshot: TrayMenuSnapshot,
+        instance_key: Option<&str>,
+    ) -> Self {
+        let _ = instance_key;
+        let inner = Arc::new(SharedDaemonState {
+            events: Mutex::new(VecDeque::with_capacity(16)),
+            event_notify: Arc::new(Notify::new()),
+            menu_snapshot: Mutex::new(initial_snapshot),
+            desired_hotkey: Mutex::new(initial_hotkey),
+            hotkey_registered: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            #[cfg(target_os = "windows")]
+            rebind_reply: (Mutex::new(None), Condvar::new()),
+            #[cfg(target_os = "windows")]
+            shutdown_done: (Mutex::new(false), Condvar::new()),
+            #[cfg(target_os = "windows")]
+            instance_hash: instance_key
+                .map(crate::window_ctl::normalized_instance_hash)
+                .unwrap_or(0x514C_0001_2026_1229),
+            #[cfg(target_os = "windows")]
+            instance_window_title: instance_key.map(instance_window_title_for_key),
+            #[cfg(target_os = "windows")]
+            helper_hwnd: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        #[cfg(target_os = "windows")]
+        win32::spawn_win32_daemon_thread(Arc::clone(&inner));
+
+        #[cfg(not(target_os = "windows"))]
+        if inner.desired_hotkey.lock().is_some() {
+            inner.hotkey_registered.store(true, Ordering::SeqCst);
+        }
+
+        Self { inner }
+    }
+
+    /// Create an isolated in-memory daemon handle for deterministic `#[gpui_kit::test]` tests.
+    pub fn headless_for_test(
+        initial_hotkey: Option<ParsedGlobalHotkey>,
+        initial_snapshot: TrayMenuSnapshot,
+    ) -> Self {
+        let has_hk = initial_hotkey.is_some();
+        Self {
+            inner: Arc::new(SharedDaemonState {
+                events: Mutex::new(VecDeque::with_capacity(16)),
+                event_notify: Arc::new(Notify::new()),
+                menu_snapshot: Mutex::new(initial_snapshot),
+                desired_hotkey: Mutex::new(initial_hotkey),
+                hotkey_registered: AtomicBool::new(has_hk),
+                stopped: AtomicBool::new(false),
+                #[cfg(target_os = "windows")]
+                rebind_reply: (Mutex::new(None), Condvar::new()),
+                #[cfg(target_os = "windows")]
+                shutdown_done: (Mutex::new(true), Condvar::new()),
+                #[cfg(target_os = "windows")]
+                instance_hash: 0x514C_0001_2026_1229,
+                #[cfg(target_os = "windows")]
+                instance_window_title: None,
+                #[cfg(target_os = "windows")]
+                helper_hwnd: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    pub fn push_event(&self, event: TrayDaemonEvent) {
+        self.inner.enqueue_event(event);
+    }
+
+    pub fn event_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.event_notify)
+    }
+
+    pub fn wake_coordinator(&self) {
+        self.inner.event_notify.notify_one();
+    }
+
+    pub fn request_graceful_quit(&self) {
+        self.inner.enqueue_event(TrayDaemonEvent::QuitApp);
+    }
+
+    pub fn drain_events(&self) -> Vec<TrayDaemonEvent> {
+        let mut q = self.inner.events.lock();
+        q.drain(..).collect()
+    }
+
+    pub fn current_menu_snapshot(&self) -> TrayMenuSnapshot {
+        self.inner.menu_snapshot.lock().clone()
+    }
+
+    pub fn current_hotkey(&self) -> Option<ParsedGlobalHotkey> {
+        self.inner.desired_hotkey.lock().clone()
+    }
+
+    pub fn current_hotkey_label(&self) -> Option<String> {
+        self.inner
+            .desired_hotkey
+            .lock()
+            .as_ref()
+            .map(|hk| hk.display_label.clone())
+    }
+
+    pub fn is_hotkey_registered(&self) -> bool {
+        self.inner.hotkey_registered.load(Ordering::SeqCst)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn sync_tray_state(&self, mut snapshot: TrayMenuSnapshot) {
+        {
+            let mut cur = self.inner.menu_snapshot.lock();
+            // Preserve live transient copy pulse state owned by the Win32 timer thread.
+            snapshot.just_copied = cur.just_copied;
+            *cur = snapshot;
+        }
+        #[cfg(target_os = "windows")]
+        win32::post_helper_command(&self.inner, win32::WM_APP_SYNC_TRAY);
+    }
+
+    /// Briefly pulse the tray icon accent blue (500ms) after capturing a new clipboard item.
+    pub fn trigger_copy_pulse(&self) {
+        #[cfg(target_os = "windows")]
+        win32::post_helper_command(&self.inner, win32::WM_APP_COPY_PULSE);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self;
+        }
+    }
+
+    pub fn rebind_hotkey(&self, next_hotkey: Option<ParsedGlobalHotkey>) {
+        let _ = self.rebind_hotkey_sync(next_hotkey);
+    }
+
+    pub fn rebind_hotkey_sync(
+        &self,
+        next_hotkey: Option<ParsedGlobalHotkey>,
+    ) -> Result<(), String> {
+        let has_hk = next_hotkey.is_some();
+        #[cfg(target_os = "windows")]
+        {
+            if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {
+                let mut reply = self.inner.rebind_reply.0.lock();
+                *reply = None;
+                *self.inner.desired_hotkey.lock() = next_hotkey;
+                win32::post_helper_command(&self.inner, win32::WM_APP_REBIND_HOTKEY);
+                let deadline = Instant::now() + Duration::from_millis(600);
+                while reply.is_none() {
+                    if self
+                        .inner
+                        .rebind_reply
+                        .1
+                        .wait_until(&mut reply, deadline)
+                        .timed_out()
+                    {
+                        break;
+                    }
+                }
+                let result = reply.take().unwrap_or_else(|| {
+                    Err("快捷键应用超时，请关闭托盘菜单后重试".to_string())
+                });
+                self.inner.event_notify.notify_one();
+                return result;
+            }
+        }
+        *self.inner.desired_hotkey.lock() = next_hotkey;
+        self.inner.hotkey_registered.store(has_hk, Ordering::SeqCst);
+        self.inner.event_notify.notify_one();
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        if self.inner.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.inner.hotkey_registered.store(false, Ordering::SeqCst);
+        self.inner.event_notify.notify_waiters();
+        #[cfg(target_os = "windows")]
+        {
+            if self.inner.helper_hwnd.load(Ordering::SeqCst) != 0 {
+                win32::post_helper_command(&self.inner, win32::WM_APP_SHUTDOWN);
+                let mut done = self.inner.shutdown_done.0.lock();
+                if !*done {
+                    let _ = self
+                        .inner
+                        .shutdown_done
+                        .1
+                        .wait_for(&mut done, Duration::from_millis(500));
+                }
+            }
+        }
+    }
+}

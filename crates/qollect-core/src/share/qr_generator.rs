@@ -12,28 +12,11 @@ fn build_qr_code(content: &str) -> Result<QrCode, ShareError> {
 /// Generate a crisp PNG-encoded QR code as raw bytes for native GPUI rendering.
 pub fn generate_qr_png_bytes(content: &str) -> Result<Vec<u8>, ShareError> {
     let code = build_qr_code(content)?;
-
-    let module_count = code.width() as u32;
-    let scale = 8u32;
-    let quiet = 4u32;
-    let size = (module_count + quiet * 2) * scale;
-
-    let mut img = GrayImage::from_pixel(size, size, Luma([255u8]));
-
-    for y in 0..module_count {
-        for x in 0..module_count {
-            use qrcode::Color;
-            if code[(x as usize, y as usize)] == Color::Dark {
-                let px = (x + quiet) * scale;
-                let py = (y + quiet) * scale;
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        img.put_pixel(px + dx, py + dy, Luma([0u8]));
-                    }
-                }
-            }
-        }
-    }
+    let img: GrayImage = code
+        .render::<Luma<u8>>()
+        .quiet_zone(true)
+        .module_dimensions(8, 8)
+        .build();
 
     let mut png_bytes: Vec<u8> = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);

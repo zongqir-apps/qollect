@@ -5,14 +5,15 @@
 use std::sync::Arc;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Image, ImageFormat, MouseButton, ObjectFit, SharedString, Window, div,
-    img, px,
+    Animation, AnimationExt as _, AnyElement, Context, Image, ImageFormat, MouseButton, ObjectFit,
+    SharedString, Window, div, ease_out_quint, img, px,
 };
 
-use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha};
+use crate::theme::{MacHudPalette, lucide_icon, pill_button, rgba_alpha};
 
 #[derive(Clone)]
 pub enum ShareModalPhase {
@@ -74,7 +75,7 @@ where
             .py(px(28.))
             .items_center()
             .gap(px(10.))
-            .child(lucide_icon("loader-circle", 22.0, palette.accent))
+            .child(Spinner::new().with_size(Size::Medium).color(palette.accent))
             .child(
                 div()
                     .text_size(px(12.5))
@@ -135,25 +136,12 @@ where
                         .justify_end()
                         .gap(px(8.))
                         .child(
-                            div()
-                                .id("btn-share-copy-text")
-                                .h(px(28.))
+                            pill_button("btn-share-copy-text", "复制文本", true)
                                 .px(px(14.))
-                                .rounded(px(99.))
-                                .bg(palette.accent)
-                                .text_color(palette.text_on_accent)
-                                .text_size(px(12.))
-                                .font_semibold()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     cx.stop_propagation();
                                     on_copy(v, ShareModalEvent::CopyPayload, w, cx);
-                                }))
-                                .child("复制文本"),
+                                })),
                         ),
                 )
                 .into_any_element()
@@ -221,7 +209,7 @@ where
                                 .child(
                                     div()
                                         .text_size(px(13.))
-                                        .font_semibold()
+                                        .font_medium()
                                         .text_color(palette.text_primary)
                                         .child("离线二维码分享"),
                                 ),
@@ -246,7 +234,12 @@ where
                                 .child(lucide_icon("x", 12.5, palette.text_secondary)),
                         ),
                 )
-                .child(body),
+                .child(body)
+                .with_animation(
+                    ("hud-share-card-anim", modal.seq),
+                    Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
+                ),
         )
         .into_any_element()
 }

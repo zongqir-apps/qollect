@@ -1,4 +1,5 @@
 pub mod ai_modal;
+pub mod context_menu;
 pub mod file_preview;
 pub mod lightbox_modal;
 pub mod multi_select_bar;

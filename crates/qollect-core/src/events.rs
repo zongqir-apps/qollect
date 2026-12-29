@@ -1,7 +1,7 @@
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Framework-agnostic core domain events emitted to whichever UI shell (GPUI, Tauri, or headless test)
+/// Framework-agnostic core domain events emitted to whichever UI shell (GPUI, CLI daemon, or headless test)
 /// is currently attached.
 #[derive(Debug, Clone)]
 pub enum CoreEvent {

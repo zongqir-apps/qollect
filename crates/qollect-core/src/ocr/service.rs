@@ -11,10 +11,11 @@ pub struct OcrService {
 
 impl OcrService {
     pub fn new(config: OcrConfig) -> Result<Self, OcrError> {
-        Ok(Self {
-            config,
-            provider: Arc::new(NativeOcr::new()),
-        })
+        Ok(Self::with_provider(config, Arc::new(NativeOcr::new())))
+    }
+
+    pub fn with_provider(config: OcrConfig, provider: Arc<dyn OcrProvider>) -> Self {
+        Self { config, provider }
     }
 
     pub async fn recognize(&self, image_path: &str) -> Result<OcrResult, OcrError> {

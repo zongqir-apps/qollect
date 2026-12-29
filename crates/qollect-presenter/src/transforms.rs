@@ -276,21 +276,12 @@ pub fn safe_base64_decode(text: &str) -> Option<String> {
     Some(decoded)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn parse_percent_byte(bytes: &[u8], idx: usize) -> Option<u8> {
     if bytes.get(idx) != Some(&b'%') {
         return None;
     }
-    let hi = hex_nibble(*bytes.get(idx + 1)?)?;
-    let lo = hex_nibble(*bytes.get(idx + 2)?)?;
+    let hi = crate::format::hex_nibble(*bytes.get(idx + 1)?)?;
+    let lo = crate::format::hex_nibble(*bytes.get(idx + 2)?)?;
     Some((hi << 4) | lo)
 }
 

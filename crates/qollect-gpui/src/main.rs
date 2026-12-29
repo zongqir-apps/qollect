@@ -71,6 +71,9 @@ fn main() {
             is_hud_visible: initial_visible,
             is_paused: presenter.is_paused(),
             is_mini_density: initial_snap.density == WindowDensity::Mini,
+            today_count: initial_snap.today_count,
+            has_update: false,
+            just_copied: false,
         },
         Some(&instance_key),
     );
@@ -78,6 +81,7 @@ fn main() {
     let native_host = NativeShellHost::new(Arc::clone(&presenter), initial_visible);
     let settings_handles =
         SettingsRuntimeHandles::new(Arc::clone(&presenter), Some(tray_daemon.clone()));
+    settings_handles.enable_auto_update_check();
 
     // Register PuHuiTi 3 into Windows' per-user OS font table BEFORE DirectWrite initializes
     // so DirectWrite maps the font file zero-copy from disk instead of heap-copying 14 MB.
@@ -128,6 +132,9 @@ fn main() {
 
             gpui_kit::open_window(options, cx, move |window, cx| {
                 settings_for_win.bind_hud_window(window.window_handle());
+                if initial_visible {
+                    settings_for_win.trigger_deferred_update_check_once(cx);
+                }
                 let hud = cx.new(|cx| {
                     let mut view = QollectHudView::new(
                         presenter_for_win,
@@ -136,7 +143,6 @@ fn main() {
                         cx,
                     );
                     view.set_settings_handles(settings_for_win.clone());
-                    view.schedule_startup_update_check(window, cx);
                     view
                 });
                 attach_resident_daemon_coordinator(

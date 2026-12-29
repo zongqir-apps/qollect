@@ -16,6 +16,8 @@ pub fn populate_local_code_language(item: &mut ClipboardItem) {
 }
 
 /// Fast local heuristic code language detection without external models or blocking I/O.
+/// Intentionally scoped to 4 high-precision formats (`json`, `sql`, `bash`, `html`) to avoid
+/// false positives on prose and notes.
 pub fn detect_local_code_language(content: &str) -> Option<String> {
     let trimmed = content.trim();
     if trimmed.len() < LOCAL_CODE_DETECT_MIN_CHARS || trimmed.len() > LOCAL_CODE_DETECT_MAX_CHARS {
@@ -35,32 +37,38 @@ pub fn detect_local_code_language(content: &str) -> Option<String> {
         return None;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let upper = trimmed.to_ascii_uppercase();
-
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+        && serde_json::from_str::<serde_json::Value>(trimmed)
+            .is_ok_and(|v| v.is_object() || v.is_array())
     {
         return Some("json".to_string());
     }
 
-    if looks_like_yaml(trimmed) {
-        return Some("yaml".to_string());
-    }
+    let lower = trimmed.to_ascii_lowercase();
+    let upper = trimmed.to_ascii_uppercase();
 
     if (upper.contains("SELECT ") && upper.contains(" FROM "))
         || upper.contains("INSERT INTO ")
-        || upper.contains("UPDATE ")
+        || (upper.contains("UPDATE ") && upper.contains(" SET "))
         || upper.contains("DELETE FROM ")
         || upper.contains("CREATE TABLE ")
         || upper.contains("ALTER TABLE ")
+        || (upper.contains("WITH ") && upper.contains(" AS ("))
     {
         return Some("sql".to_string());
     }
 
     if lower.contains("#!/bin/bash")
+        || lower.contains("#!/bin/sh")
         || lower.contains("#!/usr/bin/env bash")
-        || (lower.contains("echo ") && (lower.contains("$(") || lower.contains("fi\n")))
+        || lower.contains("#!/usr/bin/env sh")
+        || lower.contains("#!/usr/bin/env zsh")
+        || ((lower.contains("echo ") || lower.contains("export ") || lower.contains("curl "))
+            && (lower.contains("$(")
+                || lower.contains(" | ")
+                || lower.contains("fi\n")
+                || lower.ends_with("\nfi")
+                || lower.contains("done")))
     {
         return Some("bash".to_string());
     }
@@ -73,91 +81,7 @@ pub fn detect_local_code_language(content: &str) -> Option<String> {
         return Some("html".to_string());
     }
 
-    if lower.contains("fn ")
-        && (lower.contains("let ")
-            || lower.contains("impl ")
-            || lower.contains("pub ")
-            || lower.contains("::"))
-    {
-        return Some("rust".to_string());
-    }
-
-    if lower.contains("package main") && lower.contains("func ") {
-        return Some("go".to_string());
-    }
-
-    if lower.contains("def ")
-        || (lower.contains("import ") && lower.contains(":\n") && lower.contains("\n    "))
-    {
-        return Some("python".to_string());
-    }
-
-    if lower.contains("interface ")
-        || lower.contains("type ")
-        || lower.contains(": string")
-        || lower.contains(": number")
-        || lower.contains(": boolean")
-    {
-        return Some("typescript".to_string());
-    }
-
-    if lower.contains("#include") || lower.contains("std::") || lower.contains("cout <<") {
-        return Some("cpp".to_string());
-    }
-
-    if lower.contains("public class ")
-        || lower.contains("private static ")
-        || lower.contains("system.out.println(")
-    {
-        return Some("java".to_string());
-    }
-
-    if lower.contains("function ")
-        || lower.contains("=>")
-        || ((lower.contains("const ") || lower.contains("let ") || lower.contains("var "))
-            && (lower.contains('=') || lower.contains(';')))
-    {
-        return Some("javascript".to_string());
-    }
-
     None
-}
-
-pub fn looks_like_yaml(text: &str) -> bool {
-    if (text.starts_with('{') && text.ends_with('}'))
-        || (text.starts_with('[') && text.ends_with(']'))
-    {
-        return false;
-    }
-
-    if text.contains("</") || text.contains("<!DOCTYPE") || text.contains("<html") {
-        return false;
-    }
-
-    let lines: Vec<&str> = text
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() < 2 {
-        return false;
-    }
-
-    let mut yaml_structural_lines = 0;
-    for line in &lines {
-        if *line == "---"
-            || line.starts_with('#')
-            || line.starts_with("- ")
-            || (line.contains(':')
-                && !line.starts_with("http://")
-                && !line.starts_with("https://"))
-        {
-            yaml_structural_lines += 1;
-        }
-    }
-
-    let ratio = yaml_structural_lines as f32 / lines.len() as f32;
-    ratio >= 0.7 && lines.iter().any(|l| l.contains(':') || l.starts_with("- "))
 }
 
 #[cfg(test)]
@@ -165,7 +89,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_common_programming_languages_and_ignores_plain_prose() {
+    fn detects_four_high_precision_formats_and_ignores_prose_and_other_languages() {
         assert_eq!(
             detect_local_code_language(r#"{"name":"qollect","version":1}"#).as_deref(),
             Some("json")
@@ -176,13 +100,32 @@ mod tests {
             Some("sql")
         );
         assert_eq!(
-            detect_local_code_language("pub fn greet() {\n    let x = 1;\n    println!(\"{}\", x);\n}")
-                .as_deref(),
-            Some("rust")
+            detect_local_code_language("UPDATE users SET name = 'bob' WHERE id = 1;").as_deref(),
+            Some("sql")
         );
         assert_eq!(
-            detect_local_code_language("const sum = (a, b) => a + b;").as_deref(),
-            Some("javascript")
+            detect_local_code_language("#!/usr/bin/env bash\necho $(date)").as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            detect_local_code_language("<div class=\"card\"><span>ok</span></div>").as_deref(),
+            Some("html")
+        );
+        assert_eq!(
+            detect_local_code_language("Please UPDATE your profile settings soon."),
+            None
+        );
+        assert_eq!(
+            detect_local_code_language("pub fn greet() {\n    let x = 1;\n    println!(\"{}\", x);\n}"),
+            None
+        );
+        assert_eq!(
+            detect_local_code_language("const sum = (a, b) => a + b;"),
+            None
+        );
+        assert_eq!(
+            detect_local_code_language("title: notes\nowner: alice\nstatus: draft"),
+            None
         );
         assert_eq!(
             detect_local_code_language("今天天气不错，下午三点开会讨论需求。"),

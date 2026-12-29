@@ -2,16 +2,21 @@
 //! Zero HTTP logic in UI: delegates cleanly to `ClipboardManager::run_ai_assistant_action`.
 
 use gpui_kit::base::{StyledExt as _, input::TextareaState};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    h_flex,
+    Sizable as _, Size, h_flex,
     input::{Input, InputEvent, InputState, Textarea},
     v_flex,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, MouseButton, Subscription, Window, div, px};
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, Context, Entity, MouseButton, Subscription, Window,
+    div, ease_out_quint, px,
+};
 
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
-use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha};
+use crate::theme::{MacHudPalette, lucide_icon, pill_button, rgba_alpha};
 
 pub const AI_PRESETS: &[(&str, &str)] = &[
     ("extract", "提炼本质"),
@@ -161,7 +166,7 @@ where
                                 .items_center()
                                 .gap(px(7.))
                                 .child(lucide_icon("bot", 15.0, palette.accent))
-                                .child(div().text_size(px(13.)).font_semibold().text_color(palette.text_primary).child("AI 随手助手")),
+                                .child(div().text_size(px(13.)).font_medium().text_color(palette.text_primary).child("AI 随手助手")),
                         )
                         .child(
                             div()
@@ -210,16 +215,20 @@ where
                                 .child(Input::new(&modal.prompt_input).id("ai-custom-prompt").appearance(false).bordered(false).w_full()),
                         )
                         .child(
-                            div()
-                                .id("btn-ai-run-custom").h(px(30.)).px(px(12.)).rounded(px(7.))
-                                .bg(palette.accent).text_color(palette.text_on_accent).text_size(px(11.5)).font_semibold()
-                                .flex().items_center().justify_center().cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            Button::new("btn-ai-run-custom")
+                                .label(if modal.is_loading { "生成中" } else { "运行" })
+                                .primary()
+                                .xsmall()
+                                .loading(modal.is_loading)
+                                .rounded(ButtonRounded::Size(px(7.)))
+                                .h(px(30.))
+                                .px(px(12.))
+                                .font_medium()
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     cx.stop_propagation();
                                     on_custom(v, AiModalEvent::RunCustom, w, cx);
-                                }))
-                                .child(if modal.is_loading { "生成中" } else { "运行" }),
+                                })),
                         ),
                 )
                 .child(
@@ -230,13 +239,13 @@ where
                         .overflow_hidden()
                         .child(if modal.is_loading {
                             h_flex().w_full().py(px(30.)).justify_center().items_center().gap(px(6.))
-                                .child(lucide_icon("loader-circle", 15.0, palette.accent))
+                                .child(Spinner::new().with_size(Size::Small).color(palette.accent))
                                 .child(div().text_size(px(12.)).text_color(palette.text_secondary).child("AI 思考中..."))
                                 .into_any_element()
                         } else if let Some(ref err) = modal.error {
                             v_flex().w_full().gap(px(8.))
                                 .child(div().text_size(px(11.5)).text_color(palette.danger_fg).child(err.clone()))
-                                .child(h_flex().child(foot_btn("btn-ai-retry", "重试", false, palette, cx, move |v, w, cx| on_retry(v, AiModalEvent::Retry, w, cx))))
+                                .child(h_flex().child(foot_btn("btn-ai-retry", "重试", false, cx, move |v, w, cx| on_retry(v, AiModalEvent::Retry, w, cx))))
                                 .into_any_element()
                         } else if modal.output.is_some() {
                             Textarea::new(&modal.output_textarea).appearance(false).bordered(false).h_full().into_any_element()
@@ -247,11 +256,16 @@ where
                 .when(modal.output.is_some(), |col| {
                     col.child(
                         h_flex().w_full().justify_end().gap(px(6.))
-                            .child(foot_btn("btn-ai-replace", "替换原文", false, palette, cx, move |v, w, cx| on_replace(v, AiModalEvent::ReplaceOriginal, w, cx)))
-                            .child(foot_btn("btn-ai-save-fav", "存为收藏", false, palette, cx, move |v, w, cx| on_save(v, AiModalEvent::SaveAsFavorite, w, cx)))
-                            .child(foot_btn("btn-ai-copy", "复制结果", true, palette, cx, move |v, w, cx| on_copy(v, AiModalEvent::CopyOutput, w, cx))),
+                            .child(foot_btn("btn-ai-replace", "替换原文", false, cx, move |v, w, cx| on_replace(v, AiModalEvent::ReplaceOriginal, w, cx)))
+                            .child(foot_btn("btn-ai-save-fav", "存为收藏", false, cx, move |v, w, cx| on_save(v, AiModalEvent::SaveAsFavorite, w, cx)))
+                            .child(foot_btn("btn-ai-copy", "复制结果", true, cx, move |v, w, cx| on_copy(v, AiModalEvent::CopyOutput, w, cx))),
                     )
-                }),
+                })
+                .with_animation(
+                    "hud-ai-card-anim",
+                    Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
+                ),
         )
         .into_any_element()
 }
@@ -260,22 +274,17 @@ fn foot_btn<V: 'static, F>(
     id: &'static str,
     label: &'static str,
     primary: bool,
-    palette: &MacHudPalette,
     cx: &mut Context<V>,
     on_click: F,
 ) -> impl IntoElement
 where
     F: Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 {
-    div()
-        .id(id).h(px(26.)).px(px(11.)).rounded(px(99.)).cursor_pointer()
-        .bg(if primary { palette.accent } else { palette.chip_bg })
-        .text_color(if primary { palette.text_on_accent } else { palette.text_primary })
-        .text_size(px(11.5)).font_semibold().flex().items_center().justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    pill_button(id, label, primary)
+        .h(px(26.))
+        .px(px(11.))
         .on_click(cx.listener(move |v, _, w, cx| {
             cx.stop_propagation();
             on_click(v, w, cx);
         }))
-        .child(label)
 }

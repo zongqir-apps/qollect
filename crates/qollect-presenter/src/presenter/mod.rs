@@ -1,0 +1,732 @@
+mod dispatch_filter;
+mod dispatch_items;
+mod dispatch_paste;
+mod projection;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+
+use parking_lot::RwLock;
+use qollect_core::core::clipboard_manager::ClipboardManager;
+use qollect_core::core::models::{ClipboardItem, TagFacet};
+use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
+use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
+use qollect_core::share::prepare_offline_qr;
+use tokio::sync::{watch, Mutex};
+
+use crate::actions::{PresenterAction, ShellEffect};
+use crate::model::{
+    PasteQueueMode, PreviewViewModel, StreamFilterState, SurfaceMode, ViewSnapshot, WindowDensity,
+    DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT, update_ui_layout_prefs,
+};
+use self::projection::project_preview_model;
+use crate::transforms::TransformRuleId;
+
+pub const SEARCH_DEBOUNCE_DELAY_MS: u64 = 120;
+pub const HIDDEN_RETAINED_ITEMS: usize = 16;
+
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Offline QR code payload prepared for the native GPUI Share Modal.
+#[derive(Debug, Clone)]
+pub struct PreparedShareModal {
+    pub qr_png_bytes: Vec<u8>,
+    pub text: String,
+}
+
+
+pub(super) struct PresenterState {
+    pub(super) revision: u64,
+    pub(super) language: String,
+    pub(super) auto_paste_enabled: bool,
+    pub(super) surface_mode: SurfaceMode,
+    pub(super) density: WindowDensity,
+    pub(super) is_panel_visible: bool,
+    pub(super) history_filter: StreamFilterState,
+    pub(super) collection_filter: StreamFilterState,
+    pub(super) raw_items: Vec<ClipboardItem>,
+    pub(super) available_tags: Vec<String>,
+    pub(super) tag_facets: Vec<TagFacet>,
+    pub(super) focused_index: Option<usize>,
+    pub(super) selected_ids: Vec<String>,
+    pub(super) queue_mode: PasteQueueMode,
+    pub(super) has_more: bool,
+    pub(super) scroll_to_top_seq: u64,
+    pub(super) today_count: usize,
+    pub(super) latest_capture_seq: u64,
+    pub(super) search_seq: u64,
+    pub(super) last_error: Option<String>,
+    pub(super) cached_full_focused: Option<ClipboardItem>,
+    pub(super) cached_file_entries: Option<(String, Vec<FileEntryPreview>)>,
+    pub(super) active_preview_transform: Option<(String, TransformRuleId)>,
+    pub(super) session_unfavorited_ids: Vec<(String, usize)>,
+}
+
+impl Default for PresenterState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            language: qollect_core::locale::get_system_language(),
+            auto_paste_enabled: true,
+            surface_mode: SurfaceMode::History,
+            density: WindowDensity::Normal,
+            is_panel_visible: false,
+            history_filter: StreamFilterState::default(),
+            collection_filter: StreamFilterState::default(),
+            raw_items: Vec::new(),
+            available_tags: Vec::new(),
+            tag_facets: Vec::new(),
+            focused_index: None,
+            selected_ids: Vec::new(),
+            queue_mode: PasteQueueMode::Off,
+            has_more: false,
+            scroll_to_top_seq: 0,
+            today_count: 0,
+            latest_capture_seq: 0,
+            search_seq: 0,
+            last_error: None,
+            cached_full_focused: None,
+            cached_file_entries: None,
+            active_preview_transform: None,
+            session_unfavorited_ids: Vec::new(),
+        }
+    }
+}
+
+
+pub(super) fn extract_mergeable_text(item: &ClipboardItem) -> Option<String> {
+    if item.type_ == "image" {
+        item.ocr_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        item.content
+            .as_deref()
+            .or(item.ocr_text.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+}
+
+pub(super) fn persist_recent_searches_async(
+    data_dir: std::path::PathBuf,
+    history_recent: Vec<String>,
+    collection_recent: Vec<String>,
+) {
+    tokio::task::spawn_blocking(move || {
+        update_ui_layout_prefs(&data_dir, |prefs| {
+            prefs.recent_searches = history_recent;
+            prefs.collection_recent_searches = collection_recent;
+        });
+    });
+}
+
+pub(super) fn reset_on_panel_hidden(state: &mut PresenterState) {
+    state.is_panel_visible = false;
+    state.cached_full_focused = None;
+    state.cached_file_entries = None;
+    state.active_preview_transform = None;
+    state.session_unfavorited_ids.clear();
+    if state.history_filter.page_limit > DEFAULT_PAGE_SIZE {
+        state.history_filter.page_limit = DEFAULT_PAGE_SIZE;
+    }
+    if state.collection_filter.page_limit > DEFAULT_PAGE_SIZE {
+        state.collection_filter.page_limit = DEFAULT_PAGE_SIZE;
+    }
+    if state.raw_items.len() > HIDDEN_RETAINED_ITEMS {
+        state.raw_items.truncate(HIDDEN_RETAINED_ITEMS);
+        state.raw_items.shrink_to_fit();
+    }
+    state.focused_index = if state.raw_items.is_empty() {
+        None
+    } else if state.focused_index.is_some_and(|idx| idx < state.raw_items.len()) {
+        state.focused_index
+    } else {
+        Some(0)
+    };
+}
+
+impl PresenterState {
+    pub(super) fn active_filter(&self) -> &StreamFilterState {
+        match self.surface_mode {
+            SurfaceMode::History => &self.history_filter,
+            SurfaceMode::Collection => &self.collection_filter,
+        }
+    }
+
+    pub(super) fn active_filter_mut(&mut self) -> &mut StreamFilterState {
+        match self.surface_mode {
+            SurfaceMode::History => &mut self.history_filter,
+            SurfaceMode::Collection => &mut self.collection_filter,
+        }
+    }
+}
+
+/// Late-bound `CoreEventSink` bridge so `ClipboardManager` (constructed first) can push
+/// `CoreEvent::ClipboardChanged` notifications directly into `QollectPresenter` (constructed second).
+
+pub struct PresenterEventBridge {
+    presenter: RwLock<Option<Weak<QollectPresenter>>>,
+    refresh_scheduled: Arc<AtomicBool>,
+}
+
+impl Default for PresenterEventBridge {
+    fn default() -> Self {
+        Self {
+            presenter: RwLock::new(None),
+            refresh_scheduled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl PresenterEventBridge {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn bind(&self, presenter: &Arc<QollectPresenter>) {
+        *self.presenter.write() = Some(Arc::downgrade(presenter));
+    }
+
+    pub fn as_event_sink(self: &Arc<Self>) -> SharedEventSink {
+        Arc::clone(self) as SharedEventSink
+    }
+}
+
+impl CoreEventSink for PresenterEventBridge {
+    fn emit(&self, event: CoreEvent) {
+        if !matches!(event, CoreEvent::ClipboardChanged) {
+            return;
+        }
+        let Some(weak) = self.presenter.read().clone() else {
+            return;
+        };
+        let Some(presenter) = weak.upgrade() else {
+            return;
+        };
+        if self
+            .refresh_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let refresh_scheduled = Arc::clone(&self.refresh_scheduled);
+            // Spawn via qollect_core::async_rt::spawn so Win32/macOS raw OS clipboard threads work safely.
+            qollect_core::async_rt::spawn(async move {
+                // Clear flag right before running dispatch so bursty events coalesce into one query,
+                // while any event arriving mid-query schedules at most one trailing refresh.
+                refresh_scheduled.store(false, Ordering::Release);
+                let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
+            });
+        }
+    }
+}
+
+/// Pure-Rust headless UI state machine for Qollect.
+/// Owns navigation, search debounce sequencing, decoupled `History` vs `Collection` filter streams,
+/// multi-select FIFO/LIFO paste queues, and atomic `Arc<ViewSnapshot>` projection.
+
+pub struct QollectPresenter {
+    pub(super) manager: Arc<ClipboardManager>,
+    pub(super) state: Mutex<PresenterState>,
+    pub(super) snapshot_tx: watch::Sender<Arc<ViewSnapshot>>,
+    _snapshot_rx: watch::Receiver<Arc<ViewSnapshot>>,
+    pub(super) now_fn: ClockFn,
+}
+
+
+impl QollectPresenter {
+    pub fn new(manager: Arc<ClipboardManager>) -> Arc<Self> {
+        Self::with_clock(manager, Arc::new(|| chrono::Utc::now().timestamp()))
+    }
+
+    pub fn with_clock(manager: Arc<ClipboardManager>, now_fn: ClockFn) -> Arc<Self> {
+        let initial_state = PresenterState::default();
+        let initial_snapshot = Arc::new(ViewSnapshot {
+            language: initial_state.language.clone(),
+            ..ViewSnapshot::default()
+        });
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+
+        Arc::new(Self {
+            manager,
+            state: Mutex::new(initial_state),
+            snapshot_tx,
+            _snapshot_rx: snapshot_rx,
+            now_fn,
+        })
+    }
+
+    /// Lock-free synchronous snapshot read for 120fps GPU render callbacks.
+    pub fn snapshot(&self) -> Arc<ViewSnapshot> {
+        self.snapshot_tx.borrow().clone()
+    }
+
+    /// Subscribe to reactive `Arc<ViewSnapshot>` updates.
+    pub fn subscribe(&self) -> watch::Receiver<Arc<ViewSnapshot>> {
+        self.snapshot_tx.subscribe()
+    }
+
+    pub(crate) fn manager(&self) -> &Arc<ClipboardManager> {
+        &self.manager
+    }
+
+    /// Hydrate the complete, untruncated original text content of an item directly from SQLite.
+    /// Prevents `EditContent` from ever overwriting full text with a truncated preview/snippet.
+    pub async fn load_full_item_content(&self, item_id: &str) -> Result<String, String> {
+        let item = self
+            .manager
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| format!("读取原文失败: {e}"))?
+            .ok_or_else(|| "找不到该条目，可能已被删除".to_string())?;
+        Ok(item.content.unwrap_or_default())
+    }
+
+    /// Prepare a purely offline QR PNG for short text, link, or code items (`<= 450B`).
+    pub async fn prepare_share_modal(&self, item_id: &str) -> Result<PreparedShareModal, String> {
+        let full = self
+            .manager
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "条目不存在或已被删除".to_string())?;
+        let (qr_png_bytes, text) =
+            prepare_offline_qr(&full.type_, full.content.as_deref()).map_err(|e| e.to_string())?;
+        Ok(PreparedShareModal { qr_png_bytes, text })
+    }
+
+    /// Clear ephemeral plaintext search history, selections, and transient caches (for Clear All Data).
+    pub(crate) async fn clear_ephemeral_ui_state(&self) {
+        let mut state = self.state.lock().await;
+        state.history_filter.recent_searches.clear();
+        state.collection_filter.recent_searches.clear();
+        state.selected_ids.clear();
+        state.cached_full_focused = None;
+        state.cached_file_entries = None;
+    }
+
+    /// Dispatch a user or system intent, mutate presenter/core state atomically, broadcast a new
+    /// `Arc<ViewSnapshot>` if state changed, and return declarative `ShellEffect`s for the thin UI shell.
+    pub async fn dispatch(&self, action: PresenterAction) -> Result<Vec<ShellEffect>, String> {
+        // Keep slow/blocking I/O outside `self.state` mutex so search, focus movement, and hiding stay instant.
+        match action {
+            PresenterAction::RecognizeItemOcr { item_id } => {
+                let text = self.manager.recognize_image_and_update(&item_id).await?;
+                let chars = text.chars().count();
+                let mut state = self.state.lock().await;
+                state.last_error = None;
+                state.cached_full_focused = None;
+                self.reload_stream_into_state(&mut state, true).await?;
+                let effects = vec![ShellEffect::ToastFeedback {
+                    message: format!("已识别 {chars} 字并写入搜索索引"),
+                }];
+                self.publish_snapshot(&mut state).await;
+                return Ok(effects);
+            }
+            PresenterAction::ShareItem { item_id } => {
+                let prepared = self.prepare_share_modal(&item_id).await?;
+                let _ = self.manager.copy_plain_text(&prepared.text).await;
+                return Ok(vec![ShellEffect::ToastFeedback {
+                    message: "已生成离线二维码并复制文本".to_string(),
+                }]);
+            }
+            PresenterAction::RevealItemInFolder { item_id } => {
+                let full = self
+                    .manager
+                    .get_item_by_id(&item_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Clipboard item not found: {item_id}"))?;
+                let image_dir = self.manager.image_dir().to_path_buf();
+                let target_path = match full.type_.as_str() {
+                    "image" => {
+                        let (orig, thumb) =
+                            projection::extract_image_paths(full.image_paths.as_deref(), &image_dir);
+                        orig.or(thumb)
+                            .ok_or_else(|| "找不到图片文件路径".to_string())?
+                    }
+                    "file" => full
+                        .content
+                        .as_deref()
+                        .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
+                        .map(ToString::to_string)
+                        .ok_or_else(|| "文件路径为空".to_string())?,
+                    _ => return Err("仅支持在文件夹中显示图片或文件".to_string()),
+                };
+                let is_image = full.type_ == "image";
+                let reveal_result = tokio::task::spawn_blocking(move || {
+                    let canonical =
+                        qollect_core::core::safe_open::canonicalize_non_unc_path(&target_path)?;
+                    if is_image
+                        && !qollect_core::core::safe_open::is_path_within_dir(
+                            &canonical, &image_dir,
+                        )
+                    {
+                        return Err("图片路径超出受管目录范围".to_string());
+                    }
+                    qollect_core::core::safe_open::reveal_path_in_explorer(&canonical)
+                })
+                .await
+                .map_err(|e| format!("打开目录任务失败: {e}"))?;
+                let mut effects = Vec::new();
+                if let Err(err) = reveal_result {
+                    effects.push(ShellEffect::ToastFeedback { message: err });
+                }
+                return Ok(effects);
+            }
+            PresenterAction::OpenItemTarget { item_id } => {
+                let full = self
+                    .manager
+                    .get_item_by_id(&item_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Clipboard item not found: {item_id}"))?;
+                let open_res = match full.type_.as_str() {
+                    "link" => {
+                        let raw = full.content.unwrap_or_default();
+                        let trimmed = raw.trim();
+                        let url = if trimmed.contains("://") {
+                            trimmed.to_string()
+                        } else {
+                            format!("https://{trimmed}")
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            qollect_core::core::safe_open::open_http_url(&url)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    "file" => {
+                        let first = full
+                            .content
+                            .as_deref()
+                            .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
+                            .unwrap_or_default()
+                            .to_string();
+                        tokio::task::spawn_blocking(move || {
+                            qollect_core::core::safe_open::open_local_file_safely(&first)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    _ => Ok(()),
+                };
+                let mut effects = Vec::new();
+                if let Err(err) = open_res {
+                    effects.push(ShellEffect::ToastFeedback { message: err });
+                }
+                return Ok(effects);
+            }
+            _ => {}
+        }
+
+        let mut state = self.state.lock().await;
+        let mut effects = Vec::new();
+        state.last_error = None;
+
+        match action {
+            action @ (PresenterAction::Initialize
+            | PresenterAction::RefreshFromCore
+            | PresenterAction::SetPanelVisible(_)
+            | PresenterAction::SetWindowDensity(_)
+            | PresenterAction::ToggleSurfaceMode
+            | PresenterAction::SetSurfaceMode(_)
+            | PresenterAction::MoveFocusDown
+            | PresenterAction::MoveFocusUp
+            | PresenterAction::FocusIndex(_)
+            | PresenterAction::JumpToTimelineBucket(_)
+            | PresenterAction::FocusSearchInput
+            | PresenterAction::UpdateSearchInput(_)
+            | PresenterAction::CommitDebouncedSearch { .. }
+            | PresenterAction::SearchImmediate(_)
+            | PresenterAction::RemoveRecentSearch(_)
+            | PresenterAction::ClearRecentSearches
+            | PresenterAction::SetTypeFilter(_)
+            | PresenterAction::ToggleTagFilter(_)
+            | PresenterAction::ToggleTagMatchMode
+            | PresenterAction::ClearTagFilters
+            | PresenterAction::ApplyInlineTagSuggestion { .. }
+            | PresenterAction::ClearActiveFilters
+            | PresenterAction::LoadMore) => {
+                self.dispatch_filter_action(&mut state, &mut effects, action)
+                    .await?;
+            }
+            action @ (PresenterAction::ToggleSelectItem(_)
+            | PresenterAction::SelectAllVisible
+            | PresenterAction::SelectRangeTo { .. }
+            | PresenterAction::ClearSelection
+            | PresenterAction::HandleEscape
+            | PresenterAction::CyclePasteQueueMode
+            | PresenterAction::SetPasteQueueMode(_)
+            | PresenterAction::ConfirmPaste { .. }
+            | PresenterAction::QuickPasteById { .. }
+            | PresenterAction::ConfirmMergeSelectedPaste { .. }
+            | PresenterAction::CopyMergedSelected { .. }
+            | PresenterAction::CopyFocusedOrSelected
+            | PresenterAction::CopyItemOnly { .. }
+            | PresenterAction::PasteQuickEntity { .. }
+            | PresenterAction::TogglePreviewTransform { .. }
+            | PresenterAction::PreviewAndCopyTransform { .. }
+            | PresenterAction::ApplyTransformAndPaste { .. }) => {
+                self.dispatch_paste_action(&mut state, &mut effects, action)
+                    .await?;
+            }
+            action => {
+                self.dispatch_item_action(&mut state, &mut effects, action)
+                    .await?;
+            }
+        }
+
+        Ok(effects)
+    }
+
+    pub(super) async fn switch_surface_mode(
+        &self,
+        state: &mut PresenterState,
+        target: SurfaceMode,
+    ) -> Result<(), String> {
+        state.surface_mode = target;
+        state.selected_ids.clear();
+        state.session_unfavorited_ids.clear();
+        state.focused_index = None;
+        state.cached_full_focused = None;
+        self.reload_stream_into_state(state, false).await
+    }
+
+    pub(super) async fn reload_stream_into_state(
+        &self,
+        state: &mut PresenterState,
+        preserve_focus_id: bool,
+    ) -> Result<(), String> {
+        let prev_focused_id = if preserve_focus_id {
+            state
+                .focused_index
+                .and_then(|idx| state.raw_items.get(idx))
+                .map(|item| item.id.clone())
+        } else {
+            None
+        };
+
+        let surface = state.surface_mode;
+        let filter = state.active_filter().clone();
+        let limit = filter.page_limit.clamp(1, MAX_PAGE_LIMIT);
+
+        let tag_facets = self
+            .manager
+            .get_tag_facets(120, surface == SurfaceMode::Collection)
+            .await
+            .unwrap_or_default();
+        let available_tags: Vec<String> = tag_facets.iter().map(|f| f.tag.clone()).collect();
+
+        let text_query = filter.effective_text_query_with_known_tags(&available_tags);
+        let mut fetched = match surface {
+            SurfaceMode::History => {
+                if filter.has_committed_user_filters() {
+                    let core_filters = filter.to_core_search_filters_with_known_tags(
+                        SurfaceMode::History,
+                        &available_tags,
+                    );
+                    self.manager
+                        .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    self.manager
+                        .get_recent_light((limit + 1) as i32)
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            }
+            SurfaceMode::Collection => {
+                if filter.has_committed_user_filters() {
+                    let core_filters = filter.to_core_search_filters_with_known_tags(
+                        SurfaceMode::Collection,
+                        &available_tags,
+                    );
+                    self.manager
+                        .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    self.manager
+                        .get_collection_favorite_items()
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            }
+        };
+
+        // Keep session-unfavorited cards in place during the current Collection view session
+        // so accidental star clicks can be undone with a single click.
+        if surface == SurfaceMode::Collection
+            && !filter.has_committed_user_filters()
+            && !state.session_unfavorited_ids.is_empty()
+        {
+            let mut ordered = state.session_unfavorited_ids.clone();
+            ordered.sort_by_key(|(_, orig_idx)| *orig_idx);
+            let mut still_valid = Vec::new();
+            for (unfav_id, orig_idx) in ordered {
+                if fetched.iter().any(|it| it.id == unfav_id) {
+                    continue;
+                }
+                if let Ok(Some(item)) = self.manager.get_item_by_id(&unfav_id).await {
+                    let pos = orig_idx.min(fetched.len());
+                    fetched.insert(pos, item);
+                    still_valid.push((unfav_id, orig_idx));
+                }
+            }
+            state.session_unfavorited_ids = still_valid;
+        }
+
+        let has_more = fetched.len() > limit;
+        if fetched.len() > limit {
+            fetched.truncate(limit);
+        }
+
+        // Prune selected IDs that are no longer visible in the active stream.
+        state
+            .selected_ids
+            .retain(|sel_id| fetched.iter().any(|item| &item.id == sel_id));
+
+        state.focused_index = if fetched.is_empty() {
+            None
+        } else if let Some(prev_id) = prev_focused_id {
+            fetched
+                .iter()
+                .position(|item| item.id == prev_id)
+                .or_else(|| Some(0))
+        } else {
+            Some(0)
+        };
+
+        state.raw_items = fetched;
+        state.available_tags = available_tags;
+        state.tag_facets = tag_facets;
+        state.has_more = has_more;
+        state.today_count = self.manager.count_today_items().await;
+        Ok(())
+    }
+
+    pub(super) async fn resolve_full_item_by_id(
+        &self,
+        state: &PresenterState,
+        item_id: &str,
+    ) -> Result<ClipboardItem, String> {
+        if let Some(ref cached) = state.cached_full_focused {
+            if cached.id == item_id && !cached.content_truncated && !cached.ocr_truncated {
+                return Ok(cached.clone());
+            }
+        }
+        if let Some(existing) = state.raw_items.iter().find(|i| i.id == item_id) {
+            if !existing.content_truncated && !existing.ocr_truncated {
+                return Ok(existing.clone());
+            }
+        }
+        self.manager
+            .get_item_by_id(item_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Clipboard item not found: {item_id}"))
+    }
+
+    pub(super) async fn write_item_to_clipboard(
+        &self,
+        item: &ClipboardItem,
+        plain_text_only: bool,
+        skip_touch: bool,
+    ) -> Result<(), String> {
+        if plain_text_only && item.type_ != "image" && item.type_ != "file" {
+            let text = item
+                .content
+                .as_deref()
+                .or(item.ocr_text.as_deref())
+                .unwrap_or_default();
+            self.manager
+                .copy_plain_text(text)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !skip_touch {
+                let _ = self.manager.touch(&item.id).await;
+            }
+            Ok(())
+        } else {
+            self.manager
+                .copy_to_clipboard_ext(item, skip_touch)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub(super) async fn hydrate_preview(
+        &self,
+        state: &mut PresenterState,
+    ) -> Option<PreviewViewModel> {
+        if !state.is_panel_visible {
+            return None;
+        }
+        let idx = state.focused_index?;
+        let light_item = state.raw_items.get(idx)?.clone();
+
+        let full_item = if light_item.content_truncated || light_item.ocr_truncated {
+            let reuse_cache = state
+                .cached_full_focused
+                .as_ref()
+                .map(|c| c.id == light_item.id && c.updated_at == light_item.updated_at)
+                .unwrap_or(false);
+            if reuse_cache {
+                state
+                    .cached_full_focused
+                    .clone()
+                    .unwrap_or_else(|| light_item.clone())
+            } else if let Ok(Some(loaded)) = self.manager.get_item_by_id(&light_item.id).await {
+                state.cached_full_focused = Some(loaded.clone());
+                loaded
+            } else {
+                light_item
+            }
+        } else {
+            light_item
+        };
+
+        let file_entries = if full_item.type_ == "file" {
+            let cache_hit = state
+                .cached_file_entries
+                .as_ref()
+                .is_some_and(|(id, _)| id == &full_item.id);
+            if cache_hit {
+                state
+                    .cached_file_entries
+                    .as_ref()
+                    .map(|(_, entries)| entries.clone())
+                    .unwrap_or_default()
+            } else {
+                let raw_paths = full_item.content.clone().unwrap_or_default();
+                let entries = tokio::task::spawn_blocking(move || inspect_file_entries(&raw_paths))
+                    .await
+                    .unwrap_or_default();
+                state.cached_file_entries = Some((full_item.id.clone(), entries.clone()));
+                entries
+            }
+        } else {
+            Vec::new()
+        };
+
+        let active_transform_for_item = state
+            .active_preview_transform
+            .as_ref()
+            .and_then(|(id, rule)| (id == &full_item.id).then_some(*rule));
+        let now_secs = (self.now_fn)();
+
+        Some(project_preview_model(
+            &full_item,
+            self.manager.image_dir(),
+            &state.language,
+            now_secs,
+            active_transform_for_item,
+            file_entries,
+        ))
+    }
+
+}

@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, RetainAllImageCache, ScrollDelta, ScrollEvent, Window, div, img, px,
+    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Entity, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RetainAllImageCache, ScrollDelta,
+    ScrollEvent, Window, div, ease_out_quint, img, px,
 };
 
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSmartEscape};
@@ -81,7 +83,7 @@ where
     let phov = rgba_alpha(0x3A3A3C, 0.92);
 
     let bar_btn = |id: &'static str, icon: &'static str, label: Option<&'static str>, ev: LightboxEvent, cb: F, cx: &mut Context<V>| -> AnyElement {
-        h_flex().id(id).h(px(28.)).px(px(if label.is_some() { 10. } else { 8. })).gap(px(5.)).items_center().justify_center()
+        h_flex().id(id).test_support().h(px(28.)).px(px(if label.is_some() { 10. } else { 8. })).gap(px(5.)).items_center().justify_center()
             .rounded(px(99.)).bg(pbg).border_1().border_color(rgba_alpha(0xFFFFFF, 0.16)).cursor_pointer().hover(move |s| s.bg(phov))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, ev, w, cx); }))
@@ -96,7 +98,7 @@ where
     );
 
     div()
-        .id("hud-lightbox-backdrop").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full().rounded(px(corner_r)).bg(rgba_alpha(0x000000, 0.84)).flex().flex_col()
+        .id("hud-lightbox-backdrop").test_support().key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full().rounded(px(corner_r)).bg(rgba_alpha(0x000000, 0.84)).flex().flex_col()
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, LightboxEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, LightboxEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -150,13 +152,18 @@ where
                     .child(bar_btn("btn-lb-zoom-out", "zoom-out", None, LightboxEvent::ZoomOut, on_event.clone(), cx))
                     .child(
                         div().id("btn-lb-zoom-reset").h(px(28.)).px(px(10.)).rounded(px(99.)).bg(pbg).border_1().border_color(rgba_alpha(0xFFFFFF, 0.16))
-                            .flex().items_center().justify_center().cursor_pointer().text_size(px(11.5)).font_semibold().text_color(fg).hover(move |s| s.bg(phov))
+                            .flex().items_center().justify_center().cursor_pointer().text_size(px(11.5)).font_medium().text_color(fg).hover(move |s| s.bg(phov))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_reset(v, LightboxEvent::ZoomReset, w, cx); }))
                             .child(format!("{}%", (lb.zoom * 100.0).round() as i32)),
                     )
                     .child(bar_btn("btn-lb-zoom-in", "zoom-in", None, LightboxEvent::ZoomIn, on_event, cx)),
             ),
+        )
+        .with_animation(
+            "hud-lightbox-anim",
+            Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+            |el, d| el.opacity(0.35 + 0.65 * d),
         )
         .into_any_element()
 }

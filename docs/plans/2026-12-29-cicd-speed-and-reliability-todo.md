@@ -1,0 +1,75 @@
+# Qollect CI/CD 极致编译提速与零成本可靠性 Todo（独立规划）
+
+> **隔离约束**：本文件为**独立新增**的 CI/CD 与工程门禁待办，与 `2026-12-29-ui-polish-todo-and-acrylic-research.md`、`2026-12-29-interaction-design-and-tray-polish-todo.md` 解耦。实施时只改 `.github/workflows/`、`.cargo/`、`Cargo.toml`（profile/dev-deps）与配置，不碰业务运行时代码。
+
+## 一、现役基线（2026-12-29 实查，勿重复造轮子）
+
+- `.cargo/config.toml`：已为 `x86_64-pc-windows-msvc` 配置 `linker = "rust-lld.exe"`。
+- `Cargo.toml`：已设置 `[profile.dev] debug = "line-tables-only"`、`[profile.dev.package."*"] debug = false`、`[profile.release] strip = "symbols"`。
+- `.github/workflows/ci.yml` & `release-gpui.yml`：已接入 `swatinem/rust-cache@v2`、Windows Defender 白名单、`release-gpui.yml` 已配置 `save-if: dev-fav` 复用缓存。
+- **核心短板**：`ci.yml` 所有检查（`check --all-targets`、`test --lib`、`clippy`）全挤在慢且贵的 `windows-latest` 上；未设置 `CARGO_INCREMENTAL=0`；仍用单进程 `cargo test`；缺少依赖/安全/属性测试零成本门禁。
+
+---
+
+## 二、CI/CD 与编译提速（按 ROI 排序）
+
+```mermaid
+flowchart LR
+    P["Push / PR"] --> L["Linux 极速门禁 (ubuntu-latest + mold 3.1 + nextest + clippy)"]
+    P --> W["Windows 轻量门禁 (check + qollect-host Win32 FFI)"]
+    P --> N["可选实验 job (nightly 并行前端 cargo check)"]
+    L --> R["Release 发版 (stable + rust-lld.exe + thin LTO)"]
+    W --> R
+```
+
+- [ ] **C0-1 `ci.yml` 显式加 `CARGO_INCREMENTAL=0`**（5 秒改动）
+  - **原因**：CI 环境下开启增量编译会撑大 `swatinem/rust-cache` 体积并拖慢缓存恢复与保存，关闭后整体更快更稳。
+
+- [ ] **C0-2 将主单测与 `clippy` 迁至 `ubuntu-latest`（Rust 1.90+ 默认 LLD）**（最高 ROI）
+  - **现状**：`ci.yml` 的 `gpui-windows-gate` 全跑在 `windows-latest`。
+  - **方案**：拆分两个并行 job——Linux 跑 `cargo test --workspace --lib` + `cargo clippy --workspace --lib -- -D clippy::correctness`；Windows 仅跑 `cargo check --workspace --all-targets` + `cargo test -p qollect-host --lib`（Win32 FFI 真验证）。
+
+- [ ] **C0-3 引入 `cargo-nextest` 替代 `cargo test`**
+  - **收益**：每个测试在独立进程并发执行，提速同时能顺手暴露 `APP_NAME_CACHE`、`HOTKEY_SUPPRESSION` 等全局 static 跨测试串扰。
+  - **注意**：`ci.yml` 使用预编译安装 action（如 `taiki-e/install-action@nextest`），避免在 CI 里源码现编。
+
+- [ ] **C1-1 Linux 开发机与 Linux CI 启用 `mold 3.1.0`**
+  - **依据**：`mold 3.1.0`（2026 年 Rust 重写）在 Linux 链接阶段中位数显著快于 LLD（`wild 0.11.0` 亦为高速备选）。
+  - **边界**：仅用于 Linux；Windows 正式发版继续留用 `rust-lld.exe`（`mold` Windows 支持仍处 beta，且编译/打包而非链接占发版大头，硬换收益仅约 2–5 秒）。
+
+- [ ] **C1-2 评估 `release` profile 开启 `lto = "thin"`**
+  - **现状**：`Cargo.toml` 当前为 `lto = false`、`codegen-units = 16`。
+  - **方案**：在 `release-gpui.yml` 实测对比 `lto = "thin"`（或进一步测试 `lto = "fat"` + `codegen-units = 1`）的编译增量、安装包体积与运行性能，再决定是否固化。
+
+- [ ] **C2-1 可选：并行实验 `nightly` 并行前端快速 `check` job**
+  - **背景**：Rust 编译器团队已于 2026-11-16 在 nightly 默认启用并行前端（官方测试单 crate `cargo check` 最多提速约 30–44%）。
+  - **策略**：可在 `ci.yml` 增加非阻塞（`continue-on-error: true`）或独立快速反馈 job 尝鲜；正式 `release-gpui.yml` 保持 `stable`，待 2027 年稳定化后再切换。
+
+- [ ] **C2-2 可选：多 Worktree / 并行 AI 环境接入 `sccache`（可接 Cloudflare R2）**
+  - **场景**：多分支或并行 AI 开发时，`rust-cache` 按分支隔离会重复编 `gpui-kit`、`sqlx`、`reqwest` 等重依赖。接入 `sccache`（本地盘或现有 R2）可跨分支共享编译产物。
+  - **约束**：启用 `sccache` 时必须配合 `CARGO_INCREMENTAL=0`。
+
+---
+
+## 三、零运行时成本可靠性与质量工具（全在 `dev` / CI）
+
+- [ ] **Q0-1 接入 `cargo-deny`（供应链与重复依赖门禁）**
+  - **收益**：0 运行内存、0 安装包增量；自动拦截重复大依赖（如同时拉入两份 `windows` / `image` / `rustls`）、CVE 漏洞与许可证冲突。
+
+- [ ] **Q1-1 为纯算法模块引入 `proptest` 属性测试**
+  - **目标模块**：`qollect-core` 的 `tokenizer.rs`、`safe_open.rs`、`qollect-presenter` 的 `transforms.rs` 与 `format.rs`。
+  - **重点**：随机输入 CJK / Emoji / 畸形字节与边界长度，断言零 panic 与 UTF-8 边界安全。
+
+- [ ] **Q1-2 为 `projection.rs` 引入 `insta` 快照测试**
+  - **收益**：锁定 `ViewSnapshot` / `CardViewModel` 投影结构，防止 UI 重构时悄悄丢字段或格式回归。
+
+- [ ] **Q2-1 按需使用 `cargo-llvm-cov` / `samply`**
+  - **用途**：定位核心模块覆盖盲区与 Windows 实机唤醒/滚动真实 CPU 热点。
+
+---
+
+## 四、本地 Linux（NAS）防爆盘约定
+
+- **严禁将 `CARGO_TARGET_DIR` 指向 `/tmp`**：本机根分区 `/` 仅 117 GB，2026-12-29 曾因废弃 `/tmp/qollect-cargo-target`（38 GB）飙至 98%。
+- **统一落在 `/vol1` 大盘**：本地编译/测试统一保持 `CARGO_TARGET_DIR=/vol1/1000/.cache/qollector-target`（`/vol1` 总量 7.3 TB，余量充足）。
+- **明确避免的坑**：不为追新往 `qollect-core` 生产依赖里引入重型运行库（如 ONNX、OpenTelemetry 全家桶、`jieba-rs`），守住 Qollect 的低常驻内存基线。

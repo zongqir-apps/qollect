@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "qollect-gpui"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 qollect-presenter = { path = "../qollect-presenter" }
