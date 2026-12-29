@@ -107,6 +107,39 @@ mod boundary_tests {
                 }
             }
         }
+
+        fn check_loc_under_limit(dir: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).expect("read qollect-core src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    check_loc_under_limit(&path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    if path.file_name().and_then(|s| s.to_str()) == Some("tests.rs") {
+                        let sibling_mod = path.with_file_name("mod.rs");
+                        if sibling_mod.is_file() {
+                            let mod_raw = std::fs::read_to_string(&sibling_mod)
+                                .expect("read sibling mod.rs");
+                            let mod_prod = mod_raw.split("#[cfg(test)]").next().unwrap_or(&mod_raw);
+                            assert!(
+                                !mod_prod.contains("mod tests"),
+                                "Architectural violation: {} must only declare `mod tests` behind #[cfg(test)]",
+                                sibling_mod.display()
+                            );
+                        }
+                        continue;
+                    }
+                    let content = std::fs::read_to_string(&path).expect("read core rs file");
+                    let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    let loc = prod.lines().count();
+                    assert!(
+                        loc < 1_000,
+                        "Single-file LOC limit exceeded in {}: {loc} >= 1000",
+                        path.display()
+                    );
+                }
+            }
+        }
+        check_loc_under_limit(&manifest_dir.join("src"));
     }
 
     /// Anti-removal guardrail: intranet SMTP email relay is a mandatory core user feature

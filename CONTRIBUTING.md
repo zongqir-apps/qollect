@@ -12,6 +12,38 @@ Changes should stay focused, preserve low idle memory usage, avoid unnecessary b
 - **Linux** is supported for local development and CI verification (no Wayland native desktop claim).
 - **macOS** is not an active desktop target.
 
+## Product Boundaries & Non-Goals (Read Before Opening a PR)
+
+Qollect intentionally stays small and focused. Pull requests that introduce the following will be declined to protect wakeup speed, idle memory, and codebase simplicity:
+
+| Non-Goal | Rationale |
+| :--- | :--- |
+| Floating desktop balls (360-style widgets) | Adds permanent visual clutter and background overlay state |
+| Multiple always-on pinned sticky windows | Competes with the single transient HUD model |
+| Plugin marketplace or script extension runtime | Raises idle memory, attack surface, and long-term API debt |
+| UI Automation browser address scraping | Too slow and fragile; only lightweight `CF_HTML SourceURL:` is kept |
+| Private Windows registry hacks (e.g. `NotifyIconSettings`) | Brittle across Windows builds |
+| Migrating off GPUI or replacing the renderer | Violates the single native architecture bet |
+| Removing the intranet SMTP email relay | `qollect-core::email` and `lettre` are a mandatory supported workflow |
+
+Also avoid adding default "destroy and recreate HUD on idle" branches or permanent hidden feature flags.
+
+## Issue-First Policy for Large Changes
+
+- **Direct PR welcome**: Bug fixes with regression tests, documentation updates, small polish, and test coverage improvements.
+- **Open an Issue first**: New user-facing features, new Rust dependencies, UI surface/navigation changes, multi-crate refactors, or anything touching `qollect-host` Win32 hooks. Use the [Feature Request template](.github/ISSUE_TEMPLATE/feature_request.yml) so scope, memory impact, and Non-Goals are aligned before you write code.
+
+## Automated Architecture & Budget Firewalls
+
+These limits are mechanically enforced by `cargo test` in CI:
+
+- **4-crate unidirectional dependency graph**: `qollect-core` (zero GUI) <- `qollect-presenter` (zero GUI, zero direct `sqlx`/`reqwest`) <- `qollect-gpui` (no direct `qollect-core`, `tokio`, `sqlx`, `reqwest`, or `windows` FFI); `qollect-host` cannot depend on `core` or `presenter`.
+- **Zero `unsafe` in UI shell**: `qollect-gpui` carries `#![forbid(unsafe_code)]`; OS FFI lives strictly in `qollect-host`.
+- **Single-file LOC limit**: Every non-test production Rust file across all 4 crates (`qollect-core`, `qollect-presenter`, `qollect-host`, `qollect-gpui`) must remain `< 1,000` lines (`<= 800` recommended). Split tests into sibling `tests.rs` or `crates/qollect-gpui/src/tests/`.
+- **UI shell & view budgets**: `qollect-gpui` HUD core (`src/*.rs` + `src/hud_view/*.rs`) must stay `< 4,250` non-test LOC; each on-demand view subdir (`settings`, `modals`, `preview`) must stay `< 1,800` non-test LOC.
+- **Design & i18n ratchets**: Use `theme.rs` tokens (no raw `rounded(px(<digit>))`, no `rgba_alpha(` outside `theme.rs`, no neon `border_color(accent)`), and keep zero hardcoded production CJK outside `crates/qollect-presenter/src/i18n/`.
+- **Mandatory core capability guard**: `enforces_mandatory_email_relay_feature_present` ensures the intranet SMTP relay (`qollect-core::email` + `lettre`) stays intact.
+
 ## Architecture Overview
 
 Qollect enforces a strict unidirectional 4-crate dependency graph plus a standalone Go service:

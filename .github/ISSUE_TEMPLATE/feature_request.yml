@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Qollect prioritizes **instant hotkey -> millisecond search -> paste & go -> low-memory resident**.
-        Non-goals include floating desktop balls, multiple pinned sticky windows, and plugin/script runtimes.
+        Before proposing a feature, please review the [Non-Goals & Issue-First policy in CONTRIBUTING.md](https://github.com/zongqir-apps/qollector/blob/main/CONTRIBUTING.md#product-boundaries--non-goals-read-before-opening-a-pr).
 
   - type: textarea
     id: problem
@@ -32,3 +32,13 @@ body:
       description: Does this affect wakeup latency, resident memory, or UI clutter? Should it be opt-in and disabled by default?
     validations:
       required: false
+
+  - type: checkboxes
+    id: non_goals_check
+    attributes:
+      label: Scope check
+      options:
+        - label: I checked the Non-Goals in CONTRIBUTING.md (no floating balls, sticky multi-windows, plugin/script runtimes, or UI Automation scraping).
+          required: true
+        - label: I understand large features and new dependencies should be aligned here before opening a PR.
+          required: true

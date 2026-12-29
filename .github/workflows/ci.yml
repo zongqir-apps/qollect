@@ -6,8 +6,8 @@ env:
 on:
   push:
     branches:
-      - dev-fav
       - main
+      - dev-fav
     paths-ignore:
       - 'docs/**'
       - '**/*.md'

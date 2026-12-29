@@ -187,16 +187,38 @@ pub fn log_runtime(level: &str, scope: &str, message: &str) {
     append_bounded_line(&runtime_log_path(), &line);
 }
 
+pub fn format_lifecycle_event(event: &str, details: &str, ts: &str, pid: u32) -> String {
+    let clean = sanitize_log_message(details, 400);
+    format!(
+        "=== EVENT {event} at {ts} ===\nVersion: Qollect v{} ({}/{})\nPID: {pid}\nDetails: {clean}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub fn format_panic_entry(
+    raw_message: &str,
+    location: &str,
+    backtrace: &str,
+    ts: &str,
+    pid: u32,
+) -> String {
+    let message = sanitize_log_message(raw_message, 1000);
+    format!(
+        "=== CRASH at {ts} ===\nVersion: Qollect v{} ({}/{})\nPID: {pid}\nMessage: {message}\nLocation: {location}\nBacktrace:\n{backtrace}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
 pub fn record_lifecycle_event(event: &str, details: &str) {
     if cfg!(test) {
         return;
     }
-    let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
-    let clean = sanitize_log_message(details, 400);
-    let entry = format!(
-        "=== EVENT {event} at {ts} ===\nPID: {}\nDetails: {clean}\n\n",
-        std::process::id()
-    );
+    let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let entry = format_lifecycle_event(event, details, &ts, std::process::id());
     append_bounded_line(&crash_log_path(), &entry);
 }
 
@@ -270,7 +292,10 @@ mod windows_seh {
                 let ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
                 let _ = writeln!(
                     file,
-                    "=== SEH CRASH at {ts} ===\nPID: {}\nExceptionCode: 0x{code:08X}\nExceptionFlags: 0x{flags:08X}\nExceptionAddress: 0x{addr:016X}\n",
+                    "=== SEH CRASH at {ts} ===\nVersion: Qollect v{} ({}/{})\nPID: {}\nExceptionCode: 0x{code:08X}\nExceptionFlags: 0x{flags:08X}\nExceptionAddress: 0x{addr:016X}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
                     std::process::id(),
                 );
                 let _ = file.flush();
@@ -310,14 +335,16 @@ pub fn install_panic_hook() {
         } else {
             "unknown panic".to_string()
         };
-        let message = sanitize_log_message(&raw_message, 1000);
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown location".to_string());
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let entry = format!(
-            "=== CRASH at {ts} ===\nPID: {}\nMessage: {message}\nLocation: {location}\nBacktrace:\n{backtrace}\n\n",
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let entry = format_panic_entry(
+            &raw_message,
+            &location,
+            &backtrace,
+            &ts.to_string(),
             std::process::id(),
         );
         append_bounded_line(&crash_log_path(), &entry);
@@ -349,5 +376,40 @@ mod tests {
         let kept = trim_utf8_tail_at_line(sample, 20);
         assert!(kept.len() <= 20);
         assert!(sample.ends_with(kept));
+    }
+
+    #[test]
+    fn crash_and_lifecycle_entries_include_version_os_and_redact_secrets() {
+        let expected_ver = format!(
+            "Version: Qollect v{} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let ev = format_lifecycle_event(
+            "FATAL_STARTUP",
+            "db open failed api_key=secret123",
+            "2026-12-29 14:00:00 UTC",
+            42,
+        );
+        assert!(ev.contains("=== EVENT FATAL_STARTUP at 2026-12-29 14:00:00 UTC ==="));
+        assert!(ev.contains(&expected_ver));
+        assert!(ev.contains("PID: 42"));
+        assert!(ev.contains("api_key=[REDACTED]"));
+        assert!(!ev.contains("secret123"));
+
+        let crash = format_panic_entry(
+            "boom Bearer jwt_secret_token",
+            "crates/qollect-gpui/src/main.rs:10:5",
+            "0: test_frame",
+            "2026-12-29 14:01:00 UTC",
+            99,
+        );
+        assert!(crash.contains("=== CRASH at 2026-12-29 14:01:00 UTC ==="));
+        assert!(crash.contains(&expected_ver));
+        assert!(crash.contains("PID: 99"));
+        assert!(crash.contains("Bearer [REDACTED]"));
+        assert!(!crash.contains("jwt_secret_token"));
+        assert!(crash.contains("Location: crates/qollect-gpui/src/main.rs:10:5"));
     }
 }

@@ -39,22 +39,6 @@ pub struct AppRuntime {
 impl AppRuntime {
     /// Boot `qollect-core` + `qollect-presenter` on a dedicated multi-thread Tokio runtime.
     pub fn start(app_dir: PathBuf, initial_visible: bool) -> PresenterResult<Self> {
-        qollect_core::crash_log::install_panic_hook();
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("qollect-core-rt")
-            .build()
-            .map_err(|e| {
-                PresenterError::validation_detail(
-                    ErrorMessageKey::StartupInitFailed,
-                    format!("Tokio runtime: {e}"),
-                )
-            })?;
-
-        qollect_core::async_rt::init_runtime_handle(runtime.handle().clone());
-
         std::fs::create_dir_all(&app_dir).map_err(|e| {
             PresenterError::validation_detail(
                 ErrorMessageKey::StartupInitFailed,
@@ -64,9 +48,35 @@ impl AppRuntime {
 
         qollect_core::config::secure_store::init_secure_store(&app_dir);
         qollect_core::crash_log::refresh_log_paths();
+        qollect_core::crash_log::install_panic_hook();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("qollect-core-rt")
+            .build()
+            .map_err(|e| {
+                let err = PresenterError::validation_detail(
+                    ErrorMessageKey::StartupInitFailed,
+                    format!("Tokio runtime: {e}"),
+                );
+                qollect_core::crash_log::record_lifecycle_event("FATAL_STARTUP", &err.to_string());
+                err
+            })?;
+
+        qollect_core::async_rt::init_runtime_handle(runtime.handle().clone());
 
         let (presenter, startup_config) =
-            runtime.block_on(init_core_and_presenter(&app_dir, initial_visible))?;
+            match runtime.block_on(init_core_and_presenter(&app_dir, initial_visible)) {
+                Ok(res) => res,
+                Err(err) => {
+                    qollect_core::crash_log::record_lifecycle_event(
+                        "FATAL_STARTUP",
+                        &err.to_string(),
+                    );
+                    return Err(err);
+                }
+            };
 
         Ok(Self {
             _runtime: runtime,

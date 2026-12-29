@@ -46,23 +46,34 @@ Rather than competing on cross-platform checkboxes or plugin ecosystems, Qollect
   - **Self-hosted E2EE Share Relay**: Optional Cloudflare Worker + KV relay under [`share-worker/`](share-worker/README.md) for >450B text, images, and files (empty & disabled by default, local AES-256-GCM, 10-minute TTL, optional Bearer token auth).
   - **Self-hosted Collector**: Optional Go archive service under [`collector/`](collector/README.md) with HTTPS enforcement and token auth.
 
+## Privacy & Zero-Telemetry Architecture
+
+- **100% local storage**: Clipboard history, tags, notes, and thumbnails stay inside a local SQLite/FTS5 database. There are no accounts, no analytics, and no forced telemetry.
+- **Sensitive clipboard guard (on by default)**: Respects Windows clipboard exclusion flags (`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`) used by password managers.
+- **Zero idle outbound traffic**: Every optional integration (OCR AI Vision, AI Assistant, intranet SMTP, E2EE Share Relay, Go `collector/`) is disabled by default and never connects unless you configure it.
+- **Source builds have zero personal-domain calls**: Community and source builds query GitHub Releases directly (`github.com/zongqir-apps/qollector/releases/latest`). The `dl.zongqir.com` mirror is only enabled at compile time in official CI releases via `QOLLECT_UPDATE_MANIFEST_URL`, with automatic fallback to GitHub Releases.
+- **Local-only diagnostics**: Crashes and fatal startup errors write to `crash.log` / `runtime.log` in your data folder (bounded size, credentials/tokens redacted, never auto-uploaded).
+
 ## Download & Installation
 
-Download the latest Windows x64 installer (`Qollect-Setup-<version>-x64.exe`) from:
+Download the latest Windows x64 builds from [GitHub Releases](https://github.com/zongqir-apps/qollector/releases):
 
-- **Primary (GitHub Releases)**: <https://github.com/zongqir-apps/qollector/releases>
-- **Mirror manifest**: <https://dl.zongqir.com/releases/latest/gpui-latest.json>
+- **Installer (zero-UAC)**: `Qollect-Setup-<version>-x64.exe` (installs under `%LOCALAPPDATA%\Qollect-GPUI`).
+- **Portable ZIP**: `Qollect-Portable-<version>-x64.zip` (extract with `fonts\` beside `qollect-gpui.exe`; set `QOLLECT_DATA_DIR` for self-contained data storage; introduced in releases after `gpui-v1.4.7`).
+- **Mirror manifest (official builds)**: <https://dl.zongqir.com/releases/latest/gpui-latest.json>
+- **Scoop / Winget maintainer templates**: see [`packaging/windows/README.md`](packaging/windows/README.md).
 
 ### Built-in Updater Integrity
 
-Qollect checks `dl.zongqir.com` first and **automatically falls back to GitHub Releases** (`/releases/latest` redirect + `SHA256SUMS.txt`, avoiding GitHub REST API rate limits) when the mirror is unreachable. Every update enforces HTTPS, a strict host allowlist across redirects, and mandatory streaming SHA-256 verification before launch.
+Official CI builds check `dl.zongqir.com` first (via compile-time `QOLLECT_UPDATE_MANIFEST_URL`) and **automatically fall back to GitHub Releases** (`/releases/latest` redirect + `SHA256SUMS.txt`, avoiding GitHub REST API rate limits) when the mirror is unreachable. Source builds without `QOLLECT_UPDATE_MANIFEST_URL` check GitHub Releases directly. Every update enforces HTTPS, a strict host allowlist across redirects, and mandatory streaming SHA-256 verification before launch.
 
 ### Windows SmartScreen & Checksum Verification
 
-Because Qollect is an independent open-source project without a commercial code-signing certificate, Windows SmartScreen may show an "Unknown publisher" warning on first run. Verify the installer against `SHA256SUMS.txt` from the matching GitHub Release before running it:
+Because Qollect is an independent open-source project without a commercial code-signing certificate, Windows SmartScreen may show an "Unknown publisher" warning on first run. Verify the installer or portable ZIP against `SHA256SUMS.txt` from the matching GitHub Release before running it:
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\Qollect-Setup-<version>-x64.exe
+Get-FileHash -Algorithm SHA256 .\Qollect-Portable-<version>-x64.zip
 ```
 
 See [SECURITY.md](SECURITY.md) for privacy details and private vulnerability reporting.

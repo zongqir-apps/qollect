@@ -1,0 +1,500 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::Root;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, TestAppContext, px, size};
+use qollect_host::TrayMenuSnapshot;
+use qollect_presenter::{SurfaceMode, WindowDensity};
+
+use crate::host::HudShellHost;
+use crate::hud_view::QollectHudView;
+use crate::keymap::register_hud_keybindings;
+
+use super::{build_populated_rig_with_visibility, ensure_tokio_reactor, mount_hud_window};
+
+#[gpui_kit::test]
+async fn calibrates_theme_tokens_and_renders_migrated_settings_controls_in_light_and_dark_modes(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+    use qollect_presenter::UpdateManifestDto;
+
+    use crate::settings::{SettingsRuntimeHandles, SettingsTab, SettingsWindowView};
+    use crate::theme;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::apply_theme_mode("light", None, cx);
+        assert_eq!(cx.theme().tokens.primary.color, theme::rgba_alpha(0x007AFF, 1.0));
+        assert_eq!(
+            cx.theme().tokens.button_primary.color,
+            theme::rgba_alpha(0x007AFF, 1.0)
+        );
+        assert_eq!(
+            cx.theme().tokens.progress_bar.color,
+            theme::rgba_alpha(0x007AFF, 1.0)
+        );
+        assert_eq!(
+            cx.theme().tokens.switch.color,
+            theme::rgba_alpha(0x8E8E93, 0.35)
+        );
+        assert_eq!(
+            cx.theme().tokens.switch_thumb.color,
+            theme::rgba_alpha(0xFFFFFF, 1.0)
+        );
+        assert_eq!(cx.theme().tokens.background.color.a, 0.0);
+
+        theme::apply_theme_mode("dark", None, cx);
+        assert_eq!(cx.theme().tokens.primary.color, theme::rgba_alpha(0x0A84FF, 1.0));
+        assert_eq!(
+            cx.theme().tokens.button_primary.color,
+            theme::rgba_alpha(0x0A84FF, 1.0)
+        );
+        assert_eq!(cx.theme().tokens.background.color.a, 0.0);
+    });
+
+    let rig = build_populated_rig_with_visibility(true);
+    let handles = SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
+    handles.set_available_update(Some(UpdateManifestDto {
+        version: "9.9.9".to_string(),
+        tag: "gpui-v9.9.9".to_string(),
+        notes: "Test release".to_string(),
+        url: "https://dl.zongqir.com/releases/latest/Qollect-Setup-9.9.9-x64.exe".to_string(),
+        sha256: "0".repeat(64),
+        size_bytes: Some(1024),
+    }));
+
+    cx.executor().allow_parking();
+    let mut settings_entity = None;
+    let window = cx.open_window(size(px(720.), px(560.)), |window, cx| {
+        let my_handle = window.window_handle();
+        let view = cx.new(|cx| SettingsWindowView::new(handles, my_handle, window, cx));
+        settings_entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings = settings_entity.expect("mounted SettingsWindowView");
+
+    for tab in [
+        SettingsTab::General,
+        SettingsTab::Shortcuts,
+        SettingsTab::Integrations,
+        SettingsTab::Data,
+        SettingsTab::About,
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            settings.update(cx, |v, cx| {
+                v.active_tab = tab;
+                if tab == SettingsTab::Integrations {
+                    v.ocr.engine = qollect_presenter::OcrEngineKind::AiVision;
+                }
+                if tab == SettingsTab::About {
+                    v.update_progress = Some((50, Some(100)));
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        if tab == SettingsTab::Integrations {
+            cx.update_window(window.into(), |_, window, _| {
+                assert!(window.try_find("st-em-save-wrap").is_none(), "disabled SMTP card should collapse");
+                assert!(window.try_find("st-sr-save-wrap").is_none(), "disabled Share Relay card should collapse");
+            })
+            .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                settings.update(cx, |v, cx| {
+                    v.email.enabled = true;
+                    v.ocr.enabled = true;
+                    v.share_relay.enabled = true;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.update_window(window.into(), |_, window, _| {
+                let vp_w = f32::from(window.viewport_size().width);
+                for id in ["st-em-port-wrap", "st-em-save-wrap", "st-ocr-save-wrap", "st-sr-save-wrap"] {
+                    let el = window.try_find(id).unwrap_or_else(|| panic!("missing {id}"));
+                    let b = el.bounds();
+                    let right = f32::from(b.origin.x) + f32::from(b.size.width);
+                    assert!(
+                        right <= vp_w + 0.5,
+                        "Settings control '{id}' clipped horizontally: right={right} > vp_w={vp_w}"
+                    );
+                }
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn email_relay_modal_opens_from_preview_and_saves_smtp_config(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, _hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("btn-preview-email").is_some()
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-preview-email", cx);
+    })
+    .unwrap();
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-email-modal").is_some()
+            && window.try_find("btn-email-save-cfg").is_some()
+    })
+    .await;
+
+    // Close & reopen cleanly
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-email-close", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-email-modal").is_none()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn switches_locale_live_across_hud_preview_modals_and_mini(cx: &mut TestAppContext) {
+    let rt = ensure_tokio_reactor();
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("btn-preview-email").is_some()
+    })
+    .await;
+
+    let settings = rig.presenter.settings();
+    let mut dto = settings.load_snapshot_sync().general;
+    if dto.language != "zh-CN" {
+        dto.language = "zh-CN".to_string();
+        let saved_zh = rt.block_on(settings.save_general_async(dto.clone()));
+        assert!(saved_zh.is_ok(), "save zh-CN general settings failed: {saved_zh:?}");
+    }
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().language == "zh-CN"
+    })
+    .await;
+
+    dto.language = "en-US".to_string();
+    let saved = rt.block_on(settings.save_general_async(dto));
+    assert!(saved.is_ok(), "save en-US general settings failed: {saved:?}");
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().language == "en-US"
+    })
+    .await;
+
+    let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    let en_locale = qollect_presenter::Locale::EnUs;
+    let en_ph = qollect_presenter::i18n::hud::search_placeholder(
+        en_locale,
+        SurfaceMode::History,
+    );
+    assert!(!has_cjk(en_ph), "English search placeholder leaked CJK: {en_ph}");
+
+    // Open email modal under en-US and verify live modal render + close.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-preview-email", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-email-modal").is_some()
+            && window.try_find("btn-email-save-cfg").is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-email-close", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-email-modal").is_none()
+    })
+    .await;
+
+    // Toggle Mini density under en-US and verify zero errors.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-density-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().density == WindowDensity::Mini
+    })
+    .await;
+
+    // Verify host tray tooltip & menu labels in en-US contain zero CJK.
+    let tray_state = TrayMenuSnapshot {
+        language: "en-US".to_string(),
+        hotkey_label: Some("Alt+X".to_string()),
+        is_hud_visible: true,
+        is_paused: false,
+        today_count: 5,
+        has_update: false,
+        just_copied: false,
+    };
+    let tip = crate::build_tray_tooltip(&tray_state);
+    let menu = crate::build_tray_menu_labels(&tray_state);
+    for s in [
+        tip.as_str(),
+        menu.toggle_hud.as_str(),
+        menu.toggle_pause.as_str(),
+        menu.open_settings.as_str(),
+        menu.quit_app.as_str(),
+    ] {
+        assert!(!has_cjk(s), "en-US tray string leaked CJK: {s}");
+    }
+}
+
+fn wcag_contrast(fg: gpui_kit::Hsla, bg: gpui_kit::Hsla) -> f32 {
+    let rel_lum = |c: gpui_kit::Hsla| {
+        let rgb = c.to_rgb();
+        let lin = |ch: f32| {
+            if ch <= 0.03928 { ch / 12.92 } else { ((ch + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b)
+    };
+    let (l1, l2) = (rel_lum(fg), rel_lum(bg));
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
+#[test]
+fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
+    let light = crate::theme::MacHudPalette::resolve(false, 0.98);
+    let light_min = crate::theme::MacHudPalette::resolve(false, 0.40);
+    let dark = crate::theme::MacHudPalette::resolve(true, 0.98);
+    assert!(light.window_bg.a >= 0.985, "default light window_bg alpha must resist bleed-through: {}", light.window_bg.a);
+    assert!(light_min.window_bg.a >= 0.85, "min light window_bg alpha must stay >= 0.85: {}", light_min.window_bg.a);
+    assert!(crate::theme::TEXT_MICRO >= 11.0, "TEXT_MICRO must stay >= 11.0px");
+    assert_ne!(light.window_bg, light.drawer_bg, "light window_bg must differ from drawer_bg");
+    assert_ne!(light.window_bg, light.input_bg, "light window_bg must differ from input_bg");
+    assert_ne!(
+        light.window_bg, light.collection_card_bg,
+        "light window_bg must differ from collection_card_bg"
+    );
+    assert!(
+        light.text_primary.l < light.text_secondary.l
+            && light.text_secondary.l < light.text_tertiary.l
+            && light.text_tertiary.l < light.window_bg.l,
+        "light ink hierarchy must stay monotonic"
+    );
+    for (name, ink) in [
+        ("primary", light.text_primary),
+        ("secondary", light.text_secondary),
+        ("tertiary", light.text_tertiary),
+    ] {
+        let ratio = wcag_contrast(ink, light.window_bg);
+        assert!(ratio >= 4.5, "light text_{name} contrast {ratio:.2} < 4.5 on window_bg");
+    }
+    let hue_diff = |a: f32, b: f32| {
+        let d = (a - b).abs();
+        d.min(1.0 - d)
+    };
+    assert!(
+        hue_diff(light.row_selected_bg.h, light.accent.h) < 0.05,
+        "light row_selected_bg hue {} should match accent hue {}",
+        light.row_selected_bg.h,
+        light.accent.h
+    );
+    assert!(
+        hue_diff(dark.row_selected_bg.h, dark.accent.h) < 0.05,
+        "dark row_selected_bg hue {} should match accent hue {}",
+        dark.row_selected_bg.h,
+        dark.accent.h
+    );
+    assert_eq!(light.search_well_bg(false), light.chip_bg, "light idle search well must match sibling filter chips");
+    assert_eq!(light.search_well_bg(true), light.input_bg, "light active search well must lift to input_bg");
+    assert_eq!(light.search_well_border(false).a, 0.0, "light idle search well border must be transparent");
+    assert_eq!(light.search_well_border(true), light.accent_focus_border(), "light active search well must show soft accent border");
+    assert_ne!(light.field_surface_bg(), light.drawer_bg, "light modal/drawer input field must differ from white drawer_bg");
+    assert_ne!(light.surface_inset_bg(), light.drawer_bg, "light read-only inset panel must differ from white drawer_bg");
+    assert!(
+        light.accent_soft_hover_bg().a > light.accent_soft_bg.a && light.accent_soft_hover_bg().a < 0.35,
+        "light accent_soft_hover_bg alpha {} must gently exceed accent_soft_bg {} and stay < 0.35",
+        light.accent_soft_hover_bg().a,
+        light.accent_soft_bg.a
+    );
+    assert!(
+        light.drawer_strip_scrim().a >= 0.15,
+        "light drawer_strip_scrim alpha {} must be >= 0.15 to calm underlying list text",
+        light.drawer_strip_scrim().a
+    );
+}
+
+#[test]
+fn dark_theme_luminance_and_mineral_palette_invariants() {
+    use crate::theme::{CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId};
+
+    let dark = MacHudPalette::resolve(true, 0.98);
+    assert!(
+        dark.text_primary.l > dark.text_secondary.l
+            && dark.text_secondary.l > dark.text_tertiary.l
+            && dark.text_tertiary.l > dark.drawer_bg.l,
+        "dark ink hierarchy must stay monotonic"
+    );
+    for (name, ink) in [
+        ("primary", dark.text_primary),
+        ("secondary", dark.text_secondary),
+        ("tertiary", dark.text_tertiary),
+    ] {
+        let ratio = wcag_contrast(ink, dark.drawer_bg);
+        assert!(ratio >= 4.5, "dark text_{name} contrast {ratio:.2} < 4.5 on drawer_bg");
+    }
+    assert!(
+        dark.window_bg.l < dark.input_bg.l && dark.input_bg.l < dark.drawer_bg.l,
+        "dark elevation must rise strictly: L0={} < L1={} < L2={}",
+        dark.window_bg.l,
+        dark.input_bg.l,
+        dark.drawer_bg.l
+    );
+    assert!(
+        dark.window_bg.l < dark.collection_card_bg.l
+            && dark.collection_card_bg.l < dark.drawer_bg.l,
+        "dark card must sit strictly between L0 and L2: L0={} < card={} < L2={}",
+        dark.window_bg.l,
+        dark.collection_card_bg.l,
+        dark.drawer_bg.l
+    );
+    assert!(
+        dark.accent_focus_border().a < 0.55,
+        "dark focus border must stay soft, not full-bright neon: alpha={}",
+        dark.accent_focus_border().a
+    );
+    assert_eq!(dark.search_well_bg(false), dark.input_bg, "dark idle search well must stay on L1 input_bg");
+    assert_eq!(dark.field_surface_bg(), dark.input_bg, "dark input field must stay on L1 input_bg");
+    assert_eq!(dark.surface_inset_bg(), dark.input_bg, "dark read-only inset panel must stay on L1 input_bg");
+    assert!(
+        dark.accent_soft_hover_bg().a > dark.accent_soft_bg.a && dark.accent_soft_hover_bg().a < 0.35,
+        "dark accent_soft_hover_bg alpha {} must gently exceed accent_soft_bg {} and stay < 0.35",
+        dark.accent_soft_hover_bg().a,
+        dark.accent_soft_bg.a
+    );
+    assert!(
+        dark.drawer_strip_scrim().a >= 0.34,
+        "dark drawer_strip_scrim alpha {} must be >= 0.34 to calm underlying list text",
+        dark.drawer_strip_scrim().a
+    );
+
+    assert_eq!(QuickNoteThemeId::default(), QuickNoteThemeId::Default);
+    assert_eq!(QuickNoteThemeId::ALL.len(), CARD_BG_PRESETS.len());
+
+    let light = MacHudPalette::resolve(false, 0.40);
+    assert!(
+        light.quick_note_shell_bg().a >= 0.98 && dark.quick_note_shell_bg().a >= 0.98,
+        "quick note shell must remain opaque even at low glass opacity"
+    );
+    let neutral_editor = dark.quick_note_editor_bg(None);
+    let tinted_editor = dark.quick_note_editor_bg(Some("sky"));
+    assert!(neutral_editor.a >= 0.99 && tinted_editor.a >= 0.99);
+    assert_ne!(neutral_editor, tinted_editor, "mineral tint must subtly shift L1 editor bg");
+    assert!(
+        (tinted_editor.l - neutral_editor.l).abs() < 0.12,
+        "mineral tint must stay restrained (neutral text remains readable)"
+    );
+}
+
+#[gpui_kit::test]
+async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mini(
+    cx: &mut TestAppContext,
+) {
+    use crate::context_menu::CardContextMenuState;
+    use crate::modals::{ShareModalPhase, ShareModalState};
+    use gpui_kit::point;
+
+    let rig = build_populated_rig_with_visibility(true);
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_hud_keybindings(cx);
+    });
+    let mut hud_entity = None;
+    let window = cx.open_window(size(px(320.), px(450.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let shell: Arc<dyn HudShellHost> = Arc::clone(&rig.shell_host) as Arc<dyn HudShellHost>;
+            QollectHudView::new(Arc::clone(&rig.presenter), shell, window, cx)
+        });
+        hud_entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let hud = hud_entity.expect("mounted Mini HUD");
+
+    // 1. Copy source app is visible on history card WITHOUT hovering.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("hud-card-source-app", 0usize)).is_some(),
+            "expected hud-card-source-app on card 0 without hovering"
+        );
+    })
+    .unwrap();
+
+    // 2. Right-click context menu on an image card exposes QR share (`ctx-share`).
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            let mut img_card = v.snapshot().cards[0].clone();
+            img_card.item_type = "image".to_string();
+            v.context_menu = Some(CardContextMenuState::from_card(
+                0,
+                &img_card,
+                false,
+                vec![],
+                point(px(20.), px(40.)),
+            ));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ctx-share").is_some(),
+            "expected ctx-share menu row on image card"
+        );
+        hud.update(cx, |v, cx| {
+            v.context_menu = None;
+            cx.notify();
+        });
+    })
+    .unwrap();
+
+    // 3. Share modal NeedsCloudConfirm card & upload button fit horizontally inside Mini (320px).
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            let mut modal = ShareModalState::loading(1, "item-1".into(), "long text".into());
+            modal.phase = ShareModalPhase::NeedsCloudConfirm {
+                content_type: "text".into(),
+                filename: None,
+                payload_bytes: 939,
+                relay_endpoint: "https://qollect-share.zongqir.com".into(),
+            };
+            v.share_modal = Some(modal);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let vp_w = f32::from(window.viewport_size().width);
+        for id in ["hud-share-modal-card", "btn-share-confirm-upload-wrap"] {
+            let el = window.try_find(id).unwrap_or_else(|| panic!("missing {id}"));
+            let b = el.bounds();
+            let right = f32::from(b.origin.x) + f32::from(b.size.width);
+            assert!(
+                right <= vp_w + 0.5,
+                "Mini share modal control '{id}' clipped: right={right} > vp_w={vp_w}"
+            );
+        }
+    })
+    .unwrap();
+}

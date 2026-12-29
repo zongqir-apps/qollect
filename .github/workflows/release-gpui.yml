@@ -24,6 +24,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       installer_name: ${{ steps.meta.outputs.installer_name }}
+      portable_name: ${{ steps.meta.outputs.portable_name }}
 
     steps:
       - name: Checkout repository
@@ -54,10 +55,12 @@ jobs:
             $tag = "gpui-v$ver"
           }
           $installer = "Qollect-Setup-$ver-x64.exe"
+          $portable = "Qollect-Portable-$ver-x64.zip"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "installer_name=$installer"
-          Write-Host "Building Qollect GPUI $ver (tag=$tag, installer=$installer)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "portable_name=$portable"
+          Write-Host "Building Qollect GPUI $ver (tag=$tag, installer=$installer, portable=$portable)"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -67,7 +70,7 @@ jobs:
         with:
           workspaces: ". -> target"
           shared-key: "qollect-gpui-windows-release"
-          save-if: ${{ github.ref == 'refs/heads/dev-fav' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Windows host FFI unit tests (release profile)
         run: cargo test --manifest-path Cargo.toml --release -p qollect-host --lib
@@ -75,6 +78,7 @@ jobs:
       - name: Build release qollect-gpui.exe
         env:
           QOLLECT_BUILD_VERSION: ${{ steps.meta.outputs.version }}
+          QOLLECT_UPDATE_MANIFEST_URL: https://dl.zongqir.com/releases/latest/gpui-latest.json
         run: cargo build --manifest-path Cargo.toml --release -p qollect-gpui --bin qollect-gpui
 
       - name: Compile Inno Setup 6 Windows Installer
@@ -99,16 +103,36 @@ jobs:
           if (-not (Test-Path $setupPath)) {
             throw "Expected installer not found: $setupPath"
           }
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $setupPath).Hash.ToLowerInvariant()
-          "$hash  ${{ steps.meta.outputs.installer_name }}" | Out-File -Encoding ascii -FilePath (Join-Path $outDir "SHA256SUMS.txt")
+
+          $portableStage = Join-Path (Get-Location).Path "dist-portable"
+          if (Test-Path $portableStage) { Remove-Item -Recurse -Force $portableStage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $portableStage "fonts") | Out-Null
+          Copy-Item -Path $exePath -Destination (Join-Path $portableStage "qollect-gpui.exe") -Force
+          Copy-Item -Path "crates\qollect-gpui\assets\fonts\AlibabaPuHuiTi-3-Regular.ttf" -Destination (Join-Path $portableStage "fonts") -Force
+          Copy-Item -Path "crates\qollect-gpui\assets\fonts\AlibabaPuHuiTi-3-Medium.ttf" -Destination (Join-Path $portableStage "fonts") -Force
+          Copy-Item -Path "crates\qollect-gpui\assets\fonts\JetBrainsMono-Regular.ttf" -Destination (Join-Path $portableStage "fonts") -Force
+          Copy-Item -Path "crates\qollect-gpui\assets\fonts\JetBrainsMono-Medium.ttf" -Destination (Join-Path $portableStage "fonts") -Force
+          Copy-Item -Path "packaging\windows\README-PORTABLE.txt" -Destination (Join-Path $portableStage "README-PORTABLE.txt") -Force
+
+          $portablePath = Join-Path $outDir "${{ steps.meta.outputs.portable_name }}"
+          Compress-Archive -Path "$portableStage\*" -DestinationPath $portablePath -CompressionLevel Optimal -Force
+          if (-not (Test-Path $portablePath)) {
+            throw "Expected portable archive not found: $portablePath"
+          }
+
+          $setupHash = (Get-FileHash -Algorithm SHA256 -Path $setupPath).Hash.ToLowerInvariant()
+          $portableHash = (Get-FileHash -Algorithm SHA256 -Path $portablePath).Hash.ToLowerInvariant()
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $sumsContent = "$setupHash  ${{ steps.meta.outputs.installer_name }}`n$portableHash  ${{ steps.meta.outputs.portable_name }}`n"
+          [System.IO.File]::WriteAllText((Join-Path $outDir "SHA256SUMS.txt"), $sumsContent, $utf8NoBom)
+
           $manifest = @{
             version = "${{ steps.meta.outputs.version }}"
             tag = "${{ steps.meta.outputs.tag }}"
             url = "https://dl.zongqir.com/releases/${{ steps.meta.outputs.tag }}/${{ steps.meta.outputs.installer_name }}"
-            sha256 = $hash
+            sha256 = $setupHash
             notes = "Qollect Native GPUI v${{ steps.meta.outputs.version }}"
           } | ConvertTo-Json -Depth 2
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path $outDir "gpui-latest.json"), $manifest, $utf8NoBom)
           Get-ChildItem $outDir | Format-Table Name, Length
 
@@ -128,19 +152,21 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${{ steps.meta.outputs.version }}"
           INSTALLER="dist-installer/${{ steps.meta.outputs.installer_name }}"
+          PORTABLE="dist-installer/${{ steps.meta.outputs.portable_name }}"
           SHAFILE="dist-installer/SHA256SUMS.txt"
 
           NOTES=$(printf '%s\n' \
             "## Qollect Native GPUI v${VER}" \
             "" \
             "- Pure-Rust 4-crate GPUI native architecture (~86 MB private RAM, zero WebView2)" \
-            "- Zero-UAC Windows installer (%LOCALAPPDATA%\\Qollect-GPUI) with bundled Alibaba PuHuiTi 3 fonts" \
-            "- Non-closing in-place smart transforms, icon-first HUD, 4D tag system (Tag Picker, AND/OR facet filter, #tag query), AI Assistant & E2EE QR Share")
+            "- Zero-UAC Windows installer (%LOCALAPPDATA%\\Qollect-GPUI) and portable ZIP (${{ steps.meta.outputs.portable_name }}) with bundled Alibaba PuHuiTi 3 fonts" \
+            "- Non-closing in-place smart transforms, icon-first HUD, 4D tag system (Tag Picker, AND/OR facet filter, #tag query), AI Assistant & E2EE QR Share" \
+            "- Verify downloads against \`SHA256SUMS.txt\` (both installer and portable ZIP hashes included)")
 
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$INSTALLER" "$SHAFILE" --repo "${{ github.repository }}" --clobber
+            gh release upload "$TAG" "$INSTALLER" "$PORTABLE" "$SHAFILE" --repo "${{ github.repository }}" --clobber
           else
-            gh release create "$TAG" "$INSTALLER" "$SHAFILE" \
+            gh release create "$TAG" "$INSTALLER" "$PORTABLE" "$SHAFILE" \
               --repo "${{ github.repository }}" \
               --title "Qollect Native GPUI v${VER}" \
               --notes "$NOTES"
@@ -170,10 +196,15 @@ jobs:
           set -euo pipefail
           TAG="${{ needs.build-gpui-installer.outputs.tag }}"
           INSTALLER="${{ needs.build-gpui-installer.outputs.installer_name }}"
+          PORTABLE="${{ needs.build-gpui-installer.outputs.portable_name }}"
           BUCKET="qollect"
 
           wrangler r2 object put "${BUCKET}/releases/${TAG}/${INSTALLER}" \
             --file "r2-gpui/${INSTALLER}" \
+            --remote
+          wrangler r2 object put "${BUCKET}/releases/${TAG}/${PORTABLE}" \
+            --file "r2-gpui/${PORTABLE}" \
+            --content-type "application/zip" \
             --remote
           wrangler r2 object put "${BUCKET}/releases/${TAG}/SHA256SUMS.txt" \
             --file "r2-gpui/SHA256SUMS.txt" \
@@ -190,5 +221,6 @@ jobs:
             --remote
 
           echo "R2 GPUI direct link: https://dl.zongqir.com/releases/${TAG}/${INSTALLER}"
+          echo "R2 GPUI portable link: https://dl.zongqir.com/releases/${TAG}/${PORTABLE}"
           echo "R2 GPUI latest link: https://dl.zongqir.com/releases/latest/Qollect-GPUI-x64-setup.exe"
           echo "R2 GPUI manifest link: https://dl.zongqir.com/releases/latest/gpui-latest.json"

@@ -200,6 +200,41 @@ fn enforces_presenter_dependency_firewall() {
             }
         }
     }
+
+    let src_dir = manifest_dir.join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .expect("strip prefix")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "tests.rs" || rel.ends_with("/tests.rs") {
+            if rel.ends_with("/tests.rs") {
+                let sibling_mod = path.with_file_name("mod.rs");
+                if sibling_mod.is_file() {
+                    let mod_raw = std::fs::read_to_string(&sibling_mod)
+                        .expect("read sibling mod.rs");
+                    let mod_prod = mod_raw.split("#[cfg(test)]").next().unwrap_or(&mod_raw);
+                    assert!(
+                        !mod_prod.contains("mod tests"),
+                        "Architectural violation: {} must only declare `mod tests` behind #[cfg(test)]",
+                        sibling_mod.display()
+                    );
+                }
+            }
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read presenter rs file");
+        let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+        let loc = prod.lines().count();
+        assert!(
+            loc < 1_000,
+            "Single-file LOC limit exceeded in {}: {loc} >= 1000",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -1815,7 +1850,7 @@ fn enforces_presenter_i18n_and_cjk_ratchet_firewall() {
             .expect("strip prefix")
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.starts_with("i18n/") || rel == "tests.rs" {
+        if rel.starts_with("i18n/") || rel == "tests.rs" || rel.ends_with("/tests.rs") {
             continue;
         }
         if has_prod_cjk_line(&path) {

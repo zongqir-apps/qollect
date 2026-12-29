@@ -240,10 +240,29 @@ pub fn github_installer_fallback_url(manifest: &UpdateManifest) -> Option<String
     validate_update_url(&candidate).ok().map(|u| u.to_string())
 }
 
-/// Fetch and validate the remote `gpui-latest.json` manifest, falling back to GitHub Releases
-/// redirect + `SHA256SUMS.txt` if the primary mirror is unreachable or invalid.
+/// Optional primary mirror manifest URL injected at compile time for official CI releases
+/// (`QOLLECT_UPDATE_MANIFEST_URL`). Source/community builds leave this unset and query
+/// GitHub Releases directly with zero requests to any personal mirror domain.
+pub fn configured_mirror_manifest_url() -> Option<&'static str> {
+    resolve_mirror_manifest_url(option_env!("QOLLECT_UPDATE_MANIFEST_URL"))
+}
+
+pub fn resolve_mirror_manifest_url(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Check for updates using the compile-time configured mirror manifest first (when set by
+/// official CI builds) with automatic fallback to GitHub Releases redirect + `SHA256SUMS.txt`.
+/// Source/community builds without `QOLLECT_UPDATE_MANIFEST_URL` query GitHub Releases directly.
 pub async fn check_for_update(current_version: &str) -> Result<UpdateCheckOutcome, String> {
-    match check_for_update_from_url(current_version, DEFAULT_UPDATE_MANIFEST_URL).await {
+    let Some(mirror_url) = configured_mirror_manifest_url() else {
+        return check_for_update_from_github_releases(
+            current_version,
+            DEFAULT_GITHUB_LATEST_RELEASE_URL,
+        )
+        .await;
+    };
+    match check_for_update_from_url(current_version, mirror_url).await {
         Ok(outcome) => Ok(outcome),
         Err(primary_err) => {
             match check_for_update_from_github_releases(
@@ -630,5 +649,38 @@ mod tests {
             ..primary
         };
         assert!(github_installer_fallback_url(&bad_tag).is_none());
+    }
+
+    #[test]
+    fn resolve_mirror_manifest_url_defaults_to_none_for_source_builds_and_trims_configured_url() {
+        assert_eq!(resolve_mirror_manifest_url(None), None);
+        assert_eq!(resolve_mirror_manifest_url(Some("")), None);
+        assert_eq!(resolve_mirror_manifest_url(Some("   \t\n  ")), None);
+        assert_eq!(
+            resolve_mirror_manifest_url(Some(
+                " https://dl.zongqir.com/releases/latest/gpui-latest.json "
+            )),
+            Some("https://dl.zongqir.com/releases/latest/gpui-latest.json")
+        );
+        if option_env!("QOLLECT_UPDATE_MANIFEST_URL")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            assert_eq!(configured_mirror_manifest_url(), None);
+        }
+    }
+
+    #[test]
+    fn parses_sha256sums_with_both_installer_and_portable_zip_entries() {
+        let exe_hash = "6f24cddb63b1ffd28071cc10c0e8c6ad298d8f11d0acb66aa9fba0f8ae5715f4";
+        let zip_hash = "1b4f0e9851971998e732078544c96b36c3d01cedf7caa332359d6f1d83567014";
+        let body = format!(
+            "{exe_hash}  Qollect-Setup-1.4.7-x64.exe\n{zip_hash}  Qollect-Portable-1.4.7-x64.zip\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for_installer(&body, "Qollect-Setup-1.4.7-x64.exe").unwrap(),
+            exe_hash
+        );
     }
 }

@@ -46,23 +46,34 @@ Qollect 有意将 **Windows 10/11 作为唯一的一等桌面交付平台**，�
   - **自托管加密分享中继**：位于 [`share-worker/`](share-worker/README.md) 的可选 Cloudflare Worker + KV 模板，用于 >450 字节长文本、图片与文件跨端分享（默认留空关闭，本地 AES-256-GCM 加密，10 分钟自动销毁，支持可选 Bearer Token 鉴权）。
   - **自托管 Collector**：位于 [`collector/`](collector/README.md) 的独立 Go 归档服务，强制 HTTPS 与令牌鉴权。
 
+## 隐私与纯本地架构承诺
+
+- **100% 本地存储**：剪贴板历史、标签、备注与缩略图均保存在本机 SQLite/FTS5 数据库中；无账号体系、无统计埋点、无强制遥测。
+- **敏感内容默认避让**：默认尊重密码管理器写入的 Windows 敏感标记（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`），避免误录密码。
+- **默认零后台外联**：OCR AI 视觉识别、AI 助手、内网 SMTP、加密分享中继与 Go `collector/` 均为默认关闭状态，未手动配置绝不主动发起连接。
+- **源码编译不访问个人域名**：社区与自编译版本默认直连 GitHub Releases 检查更新（`github.com/zongqir-apps/qollector/releases/latest`）；`dl.zongqir.com` 镜像仅在官方 CI 发布时通过编译期环境变量 `QOLLECT_UPDATE_MANIFEST_URL` 注入，且支持自动回退到 GitHub Releases。
+- **诊断日志仅落本机**：崩溃与启动致命错误写入数据目录下的 `crash.log` 与 `runtime.log`（限制体积并自动脱敏密钥/令牌，绝不自动上传）。
+
 ## 下载与安装
 
-获取最新 Windows x64 安装包（`Qollect-Setup-<version>-x64.exe`）：
+从 [GitHub Releases](https://github.com/zongqir-apps/qollector/releases) 获取最新 Windows x64 构建：
 
-- **主发布源**（GitHub Releases）：<https://github.com/zongqir-apps/qollector/releases>
-- **镜像更新清单**：<https://dl.zongqir.com/releases/latest/gpui-latest.json>
+- **免 UAC 安装包**：`Qollect-Setup-<version>-x64.exe`（安装至 `%LOCALAPPDATA%\Qollect-GPUI`）。
+- **免安装便携包**：`Qollect-Portable-<version>-x64.zip`（完整解压并保持 `fonts\` 与 `qollect-gpui.exe` 同级；可通过 `QOLLECT_DATA_DIR` 指定便携数据目录；`gpui-v1.4.7` 之后的下一个发布标签开始随包提供）。
+- **官方镜像更新清单**：<https://dl.zongqir.com/releases/latest/gpui-latest.json>
+- **Scoop / Winget 打包模板**：见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ### 内置更新校验与回退
 
-内置更新器优先请求 `dl.zongqir.com`；当镜像不可达时，**自动回退到 GitHub Releases**（通过 `/releases/latest` 重定向与 `SHA256SUMS.txt` 解析，避开 GitHub REST API 匿名限流）。全链路强制 HTTPS、重定向域名白名单及安装前流式 SHA-256 校验。
+官方 CI 安装包通过编译期 `QOLLECT_UPDATE_MANIFEST_URL` 优先请求 `dl.zongqir.com`；当镜像不可达时，**自动回退到 GitHub Releases**（通过 `/releases/latest` 重定向与 `SHA256SUMS.txt` 解析，避开 GitHub REST API 匿名限流）。未注入该变量的源码编译版本直接请求 GitHub Releases。全链路强制 HTTPS、重定向域名白名单及安装前流式 SHA-256 校验。
 
 ### Windows SmartScreen 与哈希校验
 
-Qollect 是个人独立开源项目，当前 Windows 安装包暂未购买商业代码签名证书，首次运行可能触发 Windows SmartScreen“未知发布者”提示。建议运行前对照对应 GitHub Release 中的 `SHA256SUMS.txt` 校验哈希：
+Qollect 是个人独立开源项目，当前 Windows 构建暂未购买商业代码签名证书，首次运行可能触发 Windows SmartScreen“未知发布者”提示。建议运行前对照对应 GitHub Release 中的 `SHA256SUMS.txt` 校验哈希：
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\Qollect-Setup-<version>-x64.exe
+Get-FileHash -Algorithm SHA256 .\Qollect-Portable-<version>-x64.zip
 ```
 
 隐私说明与私密漏洞反馈渠道见 [SECURITY.md](SECURITY.md)。

@@ -3,7 +3,7 @@ name: Warm GPUI Rust Cache
 on:
   push:
     branches:
-      - dev-fav
+      - main
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'

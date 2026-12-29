@@ -53,7 +53,7 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 6. **单文件代码行数红线与存量棘轮**
    - **计量口径**：按**非测试生产代码行数**计算（`#[cfg(test)]` 超过约 200 行时独立拆至同级 `*_tests.rs` 或 `tests/`，避免因压行数抑制单测）。
    - **新增文件**：推荐 `<= 800` 行，硬上限 `1,000` 行；必须按领域职责内聚拆分，禁止机械横切（如 `part1.rs / part2.rs`）。
-   - **单文件上限与零存量负债**：全仓所有 Rust 生产文件均已收敛至 1,000 行非测试代码以下（原超标文件 `clipboard_repo/`、`clipboard_manager/`、`presenter/`、`platform/windows/`、`window_ctl/`、`preview/` 均已按职责拆为内聚子模块目录，`settings/mod.rs`、`ai/mod.rs`、`tray_daemon.rs`、`collector/main.go` 亦均在 1,000 行以下，`presenter/lib.rs` 非测试代码为 27 行）；`qollect-host` 与 `qollect-gpui` 防火墙测试已将单文件 `< 1,000` 非测试行固化为自动门禁。
+   - **单文件上限与零存量负债**：全仓所有 Rust 生产文件均已收敛至 1,000 行非测试代码以下（原超标文件 `clipboard_repo/`、`clipboard_manager/`、`presenter/`、`platform/windows/`、`window_ctl/`、`preview/`、`qollect-presenter/src/settings/`、`qollect-gpui/src/tests/` 均已按职责拆为内聚子模块目录，`settings/mod.rs`、`ai/mod.rs`、`tray_daemon.rs`、`collector/main.go` 亦均在 1,000 行以下，`presenter/lib.rs` 非测试代码为 27 行）；`qollect-core`、`qollect-presenter`、`qollect-host` 与 `qollect-gpui` 四个 crate 的防火墙测试均已将单文件 `< 1,000` 非测试行固化为自动门禁。
 
 7. **单测与自动化测试优先**（防回归）
    - 新功能设计优先考虑可测性：业务逻辑、筛选、转换、状态流转下沉到无 GUI 依赖的 `qollect-core` / `qollect-presenter` 跑毫秒级单测；关键 UI 交互链由 `qollect-gpui` 的 `#[gpui_kit::test]` 覆盖。
@@ -144,7 +144,7 @@ cargo clippy --workspace --lib -- -D clippy::correctness
 
 ## GPUI 桌面端发版流程
 
-1. **唯一触发方式**：合并/提交代码至主开发分支（当前 `dev-fav`）且前置业务提交已按 **T1/T2** 通过对应本地门禁后，纯升版提交走 **T0 零重编**——更新 `Cargo.toml` 中 `[workspace.package].version` 并执行 `cargo update --workspace --offline` 秒级同步 `Cargo.lock`（无需重跑全仓单测、Windows 交叉检查或未改动的 Collector Go 测试），提交并推送分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），由 [`.github/workflows/release-gpui.yml`](.github/workflows/release-gpui.yml) 自动注入版本号编译、生成 Inno Setup 安装包、上传 GitHub Release 与 R2。
+1. **唯一触发方式**：合并/提交代码至主开发分支（当前 `main`）且前置业务提交已按 **T1/T2** 通过对应本地门禁后，纯升版提交走 **T0 零重编**——更新 `Cargo.toml` 中 `[workspace.package].version` 并执行 `cargo update --workspace --offline` 秒级同步 `Cargo.lock`（无需重跑全仓单测、Windows 交叉检查或未改动的 Collector Go 测试），提交并推送分支及带注释标签 `gpui-v<version>` 至双远端（`origin` + `github`），由 [`.github/workflows/release-gpui.yml`](.github/workflows/release-gpui.yml) 自动注入版本号编译、生成 Inno Setup 安装包与 Portable ZIP、上传 GitHub Release 与 R2。
 2. **发布后必验收**：
    - `https://github.com/zongqir-apps/qollector/releases/tag/gpui-v<version>`
    - `https://dl.zongqir.com/releases/latest/gpui-latest.json`（版本号与 SHA-256 正确）
