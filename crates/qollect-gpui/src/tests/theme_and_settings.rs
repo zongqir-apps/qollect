@@ -479,7 +479,7 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
                 content_type: "text".into(),
                 filename: None,
                 payload_bytes: 939,
-                relay_endpoint: "https://qollect-share.zongqir.com".into(),
+                relay_endpoint: "https://share.example.com".into(),
             };
             v.share_modal = Some(modal);
             cx.notify();

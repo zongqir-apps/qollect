@@ -20,17 +20,17 @@ Qollect deliberately focuses on **Windows 10/11 as its sole first-class desktop 
 - **Linux**: Supported for local development and CI verification only (no native Wayland desktop claim).
 - **macOS**: Not an active desktop target.
 
-## How Qollect Compares
+## Qollect vs. Windows `Win+V`
 
-Rather than competing on cross-platform checkboxes or plugin ecosystems, Qollect targets the gap between ultra-light legacy Win32 tools and heavy WebView/Electron apps:
+Qollect is designed for users who outgrow Windows' built-in clipboard history (`Win+V`) and want instant search, organization, and local text actions without sacrificing lightweight daily ergonomics:
 
-| Tool | Runtime / Memory Approach | UI & Themes | Search & Smart Actions | Platform Focus | Trade-offs |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Qollect** | Native Rust + GPUI (zero WebView2 / Electron), bounded caches, WorkingSet trim | Modern Light & Dark mineral themes, `Mini` & `Normal` densities | SQLite FTS5, `#tag`, paste queues, transforms, quick entities, offline QR, opt-in OCR/AI/SMTP | Windows 10/11 only | Newer GPUI renderer; unsigned indie installers |
-| **Windows `Win+V`** | Built into OS | Minimal system flyout | Basic text/image/pin history | Windows 10/11 | Zero install, but no search, tags, or transforms |
-| **Ditto** | Native Win32 C++ | Classic utility UI | Mature search, network sync, scripting | Windows | Battle-tested stability; dated visual ergonomics |
-| **EcoPaste** | Tauri (WebView2 on Windows) | Modern cross-platform UI | History, favorites, OCR, grouping | Windows / macOS / Linux | Broad platform reach; WebView2 runtime overhead |
-| **CopyQ** | Qt C++ | Functional desktop UI | Powerful scripting, tabs, custom commands | Windows / macOS / Linux | Extremely extensible; heavier UX and steeper setup |
+| Dimension | Qollect | Windows `Win+V` |
+| :--- | :--- | :--- |
+| **Runtime & Footprint** | Native Rust + GPUI (zero WebView2 / Electron), bounded caches, idle WorkingSet trim | Built into Windows |
+| **Search & Retrieval** | SQLite FTS5 full-text search, `#tag` inline queries, type & date filters (`Alt+1..4`) | No search or filtering |
+| **Organization** | Favorites view, `AND/OR` tag facets, inline notes (`F2`), multi-select, FIFO/LIFO paste queue | Basic pin toggle |
+| **Smart Preview & Actions** | Syntax-aware preview, color swatches, JSON/URL/Base64/timestamp transforms, quick entities, offline QR, opt-in OCR/AI/SMTP | Plain list preview only |
+| **Trade-offs** | Unsigned indie installer; Windows 10/11 only | Zero install, built right into the OS |
 
 ## Key Features
 

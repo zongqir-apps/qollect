@@ -492,9 +492,9 @@ mod tests {
         use crate::tray_daemon::{instance_window_title_for_key, tray_primary_hud_event};
         use crate::window_ctl::{normalized_instance_hash, single_instance_mutex_name};
 
-        let a = r"  C:\Users\宗旗\AppData\Roaming\Qollect\  ";
-        let b = r"c:\users\宗旗\appdata\roaming\qollect/";
-        let c = r"C:\Users\宗旗\AppData\Roaming\Qollect";
+        let a = r"  C:\Users\测试用户\AppData\Roaming\Qollect\  ";
+        let b = r"c:\users\测试用户\appdata\roaming\qollect/";
+        let c = r"C:\Users\测试用户\AppData\Roaming\Qollect";
 
         let ha = normalized_instance_hash(a);
         assert_eq!(ha, normalized_instance_hash(b));

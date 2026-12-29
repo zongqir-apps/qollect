@@ -18,7 +18,7 @@ Qollect intentionally stays small and focused. Pull requests that introduce the 
 
 | Non-Goal | Rationale |
 | :--- | :--- |
-| Floating desktop balls (360-style widgets) | Adds permanent visual clutter and background overlay state |
+| Floating desktop balls / overlay widgets | Adds permanent visual clutter and background overlay state |
 | Multiple always-on pinned sticky windows | Competes with the single transient HUD model |
 | Plugin marketplace or script extension runtime | Raises idle memory, attack surface, and long-term API debt |
 | UI Automation browser address scraping | Too slow and fragile; only lightweight `CF_HTML SourceURL:` is kept |

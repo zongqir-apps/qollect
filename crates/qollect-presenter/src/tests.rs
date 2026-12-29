@@ -296,7 +296,7 @@ fn extracts_quick_entities_otp_meeting_url_and_email() {
         .iter()
         .any(|e| e.kind == QuickEntityKind::Email && e.value == "ops@example.com"));
 
-    let meeting = "宗旗邀请你参加腾讯会议\n会议主题：Qollect GPUI 架构评审\n会议号：881 234 5678\n点击入会：https://meeting.tencent.com/dm/abc";
+    let meeting = "张三邀请你参加腾讯会议\n会议主题：Qollect GPUI 架构评审\n会议号：881 234 5678\n点击入会：https://meeting.tencent.com/dm/abc";
     let m_entities = extract_quick_entities(meeting);
     assert!(m_entities.iter().any(|e| {
         e.kind == QuickEntityKind::MeetingId
@@ -352,7 +352,7 @@ fn formats_utf8_truncation_time_and_file_link_summaries_safely() {
     assert_eq!(link.domain, "github.com");
     assert_eq!(link.path, "/longbridge/gpui-component");
 
-    let files = parse_file_summary("C:\\Users\\zongqir\\Desktop\\report.pdf\nD:\\data\\raw.csv").unwrap();
+    let files = parse_file_summary("C:\\Users\\alice\\Desktop\\report.pdf\nD:\\data\\raw.csv").unwrap();
     assert_eq!(files.primary_name, "report.pdf");
     assert_eq!(files.total_count, 2);
 }
@@ -861,7 +861,7 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
 
     // Ensure generic tech text mentioning "code" + "1000" is NEVER misclassified as an OTP
     let tech_entities = extract_quick_entities(
-        "直接报准确数值和行为：1. 单批上限是 1000，status_code=200，路径 /vol1/1000/code",
+        "直接报准确数值和行为：1. 单批上限是 1000，status_code=200，路径 /srv/app/workspace",
     );
     assert!(
         !tech_entities
