@@ -1,14 +1,11 @@
-//! Independent on-demand `720×560` GPUI Settings Window (0 MB idle memory when closed).
-//! Covers General, Capture, Shortcuts (live Win32 hotkey rebind), Integrations (AI, Native OCR, Collector), and Data.
+//! Independent on-demand `720x560` GPUI Settings Window (0 MB idle memory when closed).
+//! Covers General, Capture, Shortcuts (live Win32 hotkey rebind), Integrations (SMTP, AI, OCR, Collector), and Data.
 
+mod actions;
 mod handles;
 mod panels;
 
 pub use handles::SettingsRuntimeHandles;
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::separator::Separator;
@@ -22,21 +19,17 @@ use gpui_kit::{
     AnyWindowHandle, Context, Entity, FocusHandle, KeyDownEvent, SharedString, Subscription,
     Window, WindowControlArea, div, px,
 };
-use parking_lot::Mutex;
-use qollect_host::{
-    DEFAULT_TOGGLE_SHORTCUT, is_win32_autostart_enabled, parse_global_hotkey,
-    resolve_startup_hotkey, set_win32_autostart,
-};
+use qollect_host::{is_win32_autostart_enabled, parse_global_hotkey};
 use qollect_presenter::{
-    AiSaveRequest, AiSettingsDto, CollectorSaveRequest, CollectorSettingsDto, GeneralSettingsDto,
-    OcrSettingsDto, StorageSummaryDto, UpdateCheckResult, UpdateDownloadProgress,
+    AiSettingsDto, CollectorSettingsDto, EmailRelayConfig, GeneralSettingsDto, Locale,
+    OcrSettingsDto, StorageSummaryDto, settings_text,
 };
 
-use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, lucide_icon, rgba_alpha};
+use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, lucide_icon};
 
 pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
-const AUTOSTART_REG_NAME: &str = "Qollect";
+pub(super) const AUTOSTART_REG_NAME: &str = "Qollect";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -50,23 +43,36 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [(Self, &'static str, &'static str); 6] = [
-        (Self::General, "常规与行为", "sliders-horizontal"),
-        (Self::Capture, "采集与感知", "radar"),
-        (Self::Shortcuts, "快捷键", "keyboard"),
-        (Self::Integrations, "集成与识别", "plug"),
-        (Self::Data, "数据与维护", "database"),
-        (Self::About, "关于与更新", "info"),
+    pub const ALL: [(Self, &'static str); 6] = [
+        (Self::General, "sliders-horizontal"),
+        (Self::Capture, "radar"),
+        (Self::Shortcuts, "keyboard"),
+        (Self::Integrations, "plug"),
+        (Self::Data, "database"),
+        (Self::About, "info"),
     ];
+
+    pub fn label(self, locale: Locale) -> &'static str {
+        let s = settings_text(locale);
+        match self {
+            Self::General => s.tab_general,
+            Self::Capture => s.tab_capture,
+            Self::Shortcuts => s.tab_shortcuts,
+            Self::Integrations => s.tab_integrations,
+            Self::Data => s.tab_data,
+            Self::About => s.tab_about,
+        }
+    }
 }
 
 pub(crate) struct SettingsWindowView {
     pub(super) handles: SettingsRuntimeHandles,
-    window_handle: AnyWindowHandle,
-    focus_handle: FocusHandle,
+    pub(super) window_handle: AnyWindowHandle,
+    pub(super) focus_handle: FocusHandle,
     _activation_sub: Subscription,
     pub(super) active_tab: SettingsTab,
     pub(super) general: GeneralSettingsDto,
+    pub(super) email: EmailRelayConfig,
     pub(super) autostart_actual: bool,
     pub(super) ai: AiSettingsDto,
     pub(super) ocr: OcrSettingsDto,
@@ -74,29 +80,36 @@ pub(crate) struct SettingsWindowView {
     pub(super) storage: StorageSummaryDto,
     pub(super) recording_shortcut: bool,
     pub(super) clear_all_armed: bool,
-    clear_all_seq: u64,
+    pub(super) clear_all_seq: u64,
     pub(super) update_checking: bool,
     pub(super) update_downloading: bool,
     pub(super) update_progress: Option<(u64, Option<u64>)>,
     pub(super) update_status: Option<String>,
     pub(super) update_error: Option<String>,
     pub(super) toast: Option<(SharedString, bool)>,
-    toast_seq: u64,
+    pub(super) toast_seq: u64,
     // Form input entities
     pub(super) shortcut_input: Entity<InputState>,
     _shortcut_sub: Subscription,
     pub(super) cleanup_max_items_input: Entity<InputState>,
     pub(super) cleanup_max_days_input: Entity<InputState>,
+    // Email inputs [CORE MANDATORY FEATURE — DO NOT REMOVE]
+    pub(super) email_host: Entity<InputState>,
+    pub(super) email_port: Entity<InputState>,
+    pub(super) email_from: Entity<InputState>,
+    pub(super) email_user: Entity<InputState>,
+    pub(super) email_pass: Entity<InputState>,
+    pub(super) email_recips: Entity<InputState>,
     // AI inputs
     pub(super) ai_key: Entity<InputState>,
     pub(super) ai_model: Entity<InputState>,
     pub(super) ai_custom_url: Entity<InputState>,
+    // OCR inputs
+    pub(super) ocr_vision_model: Entity<InputState>,
     // Collector inputs
     pub(super) collector_endpoint: Entity<InputState>,
     pub(super) collector_token: Entity<InputState>,
 }
-
-const STORED_SECRET_PH: &str = "已保存密钥（留空保持不变，输入即覆盖）";
 
 impl Drop for SettingsWindowView {
     fn drop(&mut self) {
@@ -109,6 +122,11 @@ impl Drop for SettingsWindowView {
 }
 
 impl SettingsWindowView {
+    #[inline]
+    pub(super) fn locale(&self) -> Locale {
+        Locale::from_tag(&self.general.language)
+    }
+
     pub(crate) fn new(
         handles: SettingsRuntimeHandles,
         window_handle: AnyWindowHandle,
@@ -117,10 +135,12 @@ impl SettingsWindowView {
     ) -> Self {
         let snap = handles.settings().load_snapshot_sync();
         let general = snap.general;
+        let email = snap.email;
         let ai = snap.ai;
         let ocr = snap.ocr;
         let collector = snap.collector;
         let storage = snap.storage;
+        let s = settings_text(Locale::from_tag(&general.language));
 
         let autostart_actual = if cfg!(target_os = "windows") {
             is_win32_autostart_enabled(AUTOSTART_REG_NAME)
@@ -135,7 +155,7 @@ impl SettingsWindowView {
             cx.new(|cx| {
                 InputState::new(w, cx)
                     .masked(true)
-                    .placeholder(if has_stored { STORED_SECRET_PH } else { ph })
+                    .placeholder(if has_stored { s.ph_stored_secret } else { ph })
             })
         };
 
@@ -173,12 +193,20 @@ impl SettingsWindowView {
             _shortcut_sub: shortcut_sub,
             cleanup_max_items_input: mk("50000", general.cleanup_max_items.to_string(), window, cx),
             cleanup_max_days_input: mk("90", general.cleanup_max_age_days.to_string(), window, cx),
+            email_host: mk("smtp.internal.local", email.smtp_host.clone(), window, cx),
+            email_port: mk("465", email.smtp_port.to_string(), window, cx),
+            email_from: mk(s.ph_email_from, email.from_address.clone(), window, cx),
+            email_user: mk(s.ph_email_user, email.username.clone(), window, cx),
+            email_pass: mk_secret(!email.password.is_empty(), s.ph_email_pass, window, cx),
+            email_recips: mk(s.ph_email_recips, email.default_recipients.join(", "), window, cx),
             ai_key: mk_secret(ai.has_api_key, "API Key", window, cx),
-            ai_model: mk("模型名称", ai.model.clone(), window, cx),
+            ai_model: mk(s.ph_ai_model, ai.model.clone(), window, cx),
             ai_custom_url: mk("https://api.example.com/v1", custom_url_init, window, cx),
+            ocr_vision_model: mk(s.ph_ocr_vision_model, ocr.ai_vision_model.clone(), window, cx),
             collector_endpoint: mk("https://collector.example.com/ingest", collector.endpoint.clone(), window, cx),
             collector_token: mk_secret(collector.has_token, "Bearer Token", window, cx),
             general,
+            email,
             autostart_actual,
             ai,
             ocr,
@@ -197,525 +225,41 @@ impl SettingsWindowView {
         }
     }
 
-    pub(super) fn show_toast(&mut self, msg: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.push_toast(msg.into(), false, window, cx);
-    }
-
-    pub(super) fn show_error_toast(&mut self, msg: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.push_toast(msg.into(), true, window, cx);
-    }
-
-    fn push_toast(&mut self, msg: String, is_error: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.toast_seq = self.toast_seq.wrapping_add(1);
-        let seq = self.toast_seq;
-        self.toast = Some((SharedString::from(msg), is_error));
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(2800)).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.toast_seq == seq {
-                    view.toast = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn reset_default_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording_shortcut = false;
-        self.shortcut_input.update(cx, |i, cx| i.set_value(DEFAULT_TOGGLE_SHORTCUT.to_string(), window, cx));
-        self.apply_hotkey(window, cx);
-    }
-
-    pub(super) fn toggle_shortcut_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording_shortcut = !self.recording_shortcut;
-        if self.recording_shortcut {
-            // Temporarily pause the active OS hotkey so pressing the current chord is captured here
-            // instead of hiding/showing the HUD.
-            if let Some(ref daemon) = self.handles.tray_daemon {
-                let _ = daemon.rebind_hotkey_sync(None);
-            }
-            self.focus_handle.focus(window, cx);
-            self.show_toast("请直接按下目标组合键（Esc 取消）", window, cx);
-        } else {
-            self.restore_current_hotkey();
-        }
-        cx.notify();
-    }
-
-    fn restore_current_hotkey(&self) {
-        if let Some(ref daemon) = self.handles.tray_daemon {
-            let parsed = resolve_startup_hotkey(
-                self.general.toggle_window_shortcut_enabled,
-                &self.general.toggle_window_shortcut,
-            );
-            let _ = daemon.rebind_hotkey_sync(parsed);
-        }
-    }
-
-    pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.general.clone();
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_general_async(cfg).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(saved) => {
-                    view.general = saved;
-                    view.show_toast(toast_msg, window, cx);
-                }
-                Err(e) => view.show_toast(format!("保存失败: {e}"), window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn toggle_autostart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.autostart_actual;
-        match set_win32_autostart(AUTOSTART_REG_NAME, next, "--minimized") {
-            Ok(()) => {
-                self.autostart_actual = next;
-                self.general.autostart_enabled = next;
-                self.save_general_now(
-                    if next { "已开启开机自启动（静默驻托盘）" } else { "已关闭开机自启动" },
-                    window,
-                    cx,
-                );
-            }
-            Err(err) => self.show_toast(err, window, cx),
-        }
-    }
-
-    pub(super) fn cancel_shortcut_recording(&mut self) {
-        if self.recording_shortcut {
-            self.recording_shortcut = false;
-            self.restore_current_hotkey();
-        }
-    }
-
-    pub(super) fn apply_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_recording = self.recording_shortcut;
-        self.recording_shortcut = false;
-        let raw = self.shortcut_input.read(cx).value().trim().to_ascii_lowercase();
-        if raw.is_empty() {
-            if was_recording {
-                self.restore_current_hotkey();
-            }
-            self.show_error_toast("快捷键不能为空（例如 alt+x）", window, cx);
-            return;
-        }
-        let parsed = resolve_startup_hotkey(self.general.toggle_window_shortcut_enabled, &raw);
-        if self.general.toggle_window_shortcut_enabled && parsed.is_none() {
-            if was_recording {
-                self.restore_current_hotkey();
-            }
-            self.show_error_toast(format!("不支持或系统保留的快捷键: {raw}"), window, cx);
-            return;
-        }
-        if let Some(daemon) = self.handles.tray_daemon.clone() {
-            let fallback = resolve_startup_hotkey(
-                self.general.toggle_window_shortcut_enabled,
-                &self.general.toggle_window_shortcut,
-            );
-            cx.spawn_in(window, async move |this, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let r = daemon.rebind_hotkey_sync(parsed);
-                        if r.is_err() {
-                            let _ = daemon.rebind_hotkey_sync(fallback);
-                        }
-                        r
-                    })
-                    .await;
-                let _ = this.update_in(cx, |view, window, cx| match res {
-                    Ok(()) => {
-                        view.general.toggle_window_shortcut = raw;
-                        view.save_general_now("全局快捷键已保存并实时生效", window, cx);
-                    }
-                    Err(err) => {
-                        view.shortcut_input.update(cx, |i, cx| {
-                            i.set_value(view.general.toggle_window_shortcut.clone(), window, cx);
-                        });
-                        view.show_error_toast(err, window, cx);
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        self.general.toggle_window_shortcut = raw;
-        self.save_general_now("全局快捷键已保存并实时生效", window, cx);
-    }
-
-    pub(super) fn save_or_test_ai(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let req = AiSaveRequest {
-            enabled: self.ai.enabled,
-            provider: self.ai.provider,
-            custom_base_url: self.ai_custom_url.read(cx).value().trim().to_string(),
-            api_key_input: self.ai_key.read(cx).value().to_string(),
-            model_input: self.ai_model.read(cx).value().to_string(),
-        };
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_ai_async(req, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let ph = if saved.has_api_key { STORED_SECRET_PH } else { "API Key" };
-                        view.ai = saved;
-                        view.ai_key.update(cx, |i, cx| {
-                            i.set_value(String::new(), window, cx);
-                            i.set_placeholder(ph, window, cx);
-                        });
-                    }
-                    view.show_toast(msg, window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("AI 操作失败: {e}"), window, cx),
-            });
-        }).detach();
-    }
-
-    pub(super) fn save_or_test_ocr(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.ocr.clone();
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_ocr_async(cfg, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        view.ocr = saved;
-                    }
-                    view.show_toast(msg, window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("OCR 操作失败: {e}"), window, cx),
-            });
-        }).detach();
-    }
-
-    pub(super) fn save_or_test_collector(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let req = CollectorSaveRequest {
-            enabled: self.collector.enabled,
-            endpoint_input: self.collector_endpoint.read(cx).value().to_string(),
-            token_input: self.collector_token.read(cx).value().to_string(),
-        };
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_collector_async(req, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let ph = if saved.has_token { STORED_SECRET_PH } else { "Bearer Token" };
-                        view.collector = saved;
-                        view.collector_token.update(cx, |i, cx| {
-                            i.set_value(String::new(), window, cx);
-                            i.set_placeholder(ph, window, cx);
-                        });
-                    }
-                    view.show_toast(msg, window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("Collector 失败: {e}"), window, cx),
-            });
-        }).detach();
-    }
-
-    pub(super) fn sync_collector_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.handles.settings().clone();
-        self.show_toast("正在触发 Collector 同步...", window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.sync_collector_now_async().await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(r) => view.show_toast(
-                    format!("同步完成：本次上传 {} 条，今日共 {} 条，待传 {} 条", r.uploaded, r.today_uploaded, r.pending),
-                    window,
-                    cx,
-                ),
-                Err(e) => view.show_error_toast(format!("同步失败: {e}"), window, cx),
-            });
-        }).detach();
-    }
-
-    pub(super) fn save_cleanup_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items_raw = self.cleanup_max_items_input.read(cx).value().to_string();
-        let days_raw = self.cleanup_max_days_input.read(cx).value().to_string();
-        let base = self.general.clone();
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings
-                .validate_and_save_cleanup_policy_async(base, items_raw, days_raw)
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(saved) => {
-                    view.general = saved;
-                    view.show_toast("自动清理策略已保存", window, cx);
-                }
-                Err(e) => view.show_error_toast(e, window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn compact_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.compact_database_async().await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(storage) => {
-                    view.storage = storage;
-                    view.show_toast("数据库已完成 WAL 刷盘与 VACUUM 压缩", window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("压缩失败: {e}"), window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn open_data_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { settings.open_data_folder_sync() })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(()) => view.show_toast("已打开数据目录", window, cx),
-                Err(e) => view.show_error_toast(format!("打开目录失败: {e}"), window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn check_for_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_checking || self.update_downloading {
-            return;
-        }
-        self.update_checking = true;
-        self.update_error = None;
-        self.update_status = Some("正在检查最新版本...".into());
-        cx.notify();
-        let current_ver = env!("QOLLECT_APP_VERSION").to_string();
-        let handles = self.handles.clone();
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.check_for_update_async(current_ver).await;
-            let _ = this.update_in(cx, |v, _, cx| {
-                v.update_checking = false;
-                match res {
-                    Ok(UpdateCheckResult::Available(manifest)) => {
-                        v.update_status = Some(format!("发现新版本 v{}", manifest.version));
-                        handles.set_available_update(Some(manifest));
-                    }
-                    Ok(UpdateCheckResult::UpToDate { current }) => {
-                        v.update_status = Some(format!("当前已是最新版本 v{current}"));
-                        handles.set_available_update(None);
-                    }
-                    Err(err) => {
-                        v.update_status = None;
-                        v.update_error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
-        }).detach();
-    }
-
-    pub(super) fn download_and_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_downloading {
-            return;
-        }
-        let Some(manifest) = self.handles.available_update() else {
-            return;
-        };
-        self.update_downloading = true;
-        self.update_error = None;
-        self.update_progress = Some((0, None));
-        self.update_status = Some("正在下载安装包...".into());
-        cx.notify();
-        let shared_prog = Arc::new(Mutex::new((0u64, None::<u64>)));
-        let prog_reader = Arc::clone(&shared_prog);
-        let prog_writer = Arc::clone(&shared_prog);
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let done_poll = Arc::clone(&done_flag);
-        cx.spawn_in(window, async move |this, cx| {
-            while !done_poll.load(Ordering::Relaxed) {
-                cx.background_executor().timer(Duration::from_millis(120)).await;
-                let snap = *prog_reader.lock();
-                if this.update(cx, |v, cx| {
-                    v.update_progress = Some(snap);
-                    cx.notify();
-                }).is_err() { break; }
-            }
-        }).detach();
-        let settings = self.handles.settings().clone();
-        let tray = self.handles.tray_daemon.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings
-                .download_and_verify_update_async(
-                    manifest,
-                    move |p: UpdateDownloadProgress| {
-                        *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
-                    },
-                )
-                .await;
-            done_flag.store(true, Ordering::Relaxed);
-            let _ = this.update_in(cx, |v, w, cx| {
-                v.update_downloading = false;
-                match res {
-                    Ok(exe_path) => {
-                        v.update_status = Some("SHA-256 校验通过，正在启动静默安装并重启...".into());
-                        match qollect_host::launch_silent_windows_installer(&exe_path) {
-                            Ok(()) => {
-                                if let Some(ref d) = tray { d.request_graceful_quit(); }
-                            }
-                            Err(err) => v.update_error = Some(err),
-                        }
-                    }
-                    Err(err) => {
-                        v.update_error = Some(err);
-                        v.update_status = None;
-                        v.show_error_toast("更新下载失败", w, cx);
-                    }
-                }
-                cx.notify();
-            });
-        }).detach();
-    }
-
-    pub(super) fn arm_or_confirm_clear_all_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.clear_all_armed {
-            self.clear_all_armed = true;
-            self.clear_all_seq = self.clear_all_seq.wrapping_add(1);
-            let seq = self.clear_all_seq;
-            self.show_error_toast("高危操作：4 秒内再次点击以永久清空全部剪贴板数据", window, cx);
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let _ = this.update(cx, |v, cx| {
-                    if v.clear_all_seq == seq {
-                        v.clear_all_armed = false;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-            cx.notify();
-            return;
-        }
-        self.clear_all_armed = false;
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.clear_all_data_async().await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(storage) => {
-                    view.storage = storage;
-                    view.show_toast("已清空全部本地剪贴板历史与收藏", window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("清空失败: {e}"), window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn export_json_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_new_path(std::path::Path::new(&self.storage.data_dir_display), Some("qollect-backup.json"));
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(dest_path))) = rx.await else {
-                return;
-            };
-            let res = settings.export_json_backup_async(dest_path).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(stats) => {
-                    let msg = if stats.skipped_binary_count > 0 {
-                        format!("已导出 {} 条文本记录（跳过 {} 条图片/文件）", stats.exported_count, stats.skipped_binary_count)
-                    } else {
-                        format!("已导出 {} 条文本记录", stats.exported_count)
-                    };
-                    view.show_toast(msg, window, cx);
-                }
-                Err(e) => view.show_error_toast(format!("导出失败: {e}"), window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn import_json_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择 Qollect JSON 备份文件".into()),
-        });
-        let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(src_path) = paths.into_iter().next() else {
-                return;
-            };
-            let res = settings.import_json_backup_async(src_path).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(stats) => {
-                    view.storage = stats.storage;
-                    view.show_toast(
-                        format!(
-                            "已导入 {} 条 · 合并 {} 条 · 跳过 {} 条",
-                            stats.imported_count, stats.merged_count, stats.skipped_count
-                        ),
-                        window,
-                        cx,
-                    );
-                }
-                Err(e) => view.show_error_toast(format!("导入失败: {e}"), window, cx),
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_provider = self.ai.provider.next();
-        self.ai.provider = next_provider;
-        let (next_model, has_key) = self
-            .ai
-            .profile_for(next_provider)
-            .map(|p| (p.model.clone(), p.has_api_key))
-            .unwrap_or_else(|| (next_provider.default_model(), false));
-        self.ai.model = next_model.clone();
-        self.ai.has_api_key = has_key;
-        self.ai_model.update(cx, |i, cx| i.set_value(next_model, window, cx));
-        self.ai_key.update(cx, |i, cx| {
-            i.set_value(String::new(), window, cx);
-            i.set_placeholder(if has_key { STORED_SECRET_PH } else { "API Key" }, window, cx);
-        });
-        cx.notify();
-    }
-
-    fn close_and_return_to_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_shortcut_recording();
-        self.handles.clear_window_slot(self.window_handle);
-        let handles = self.handles.clone();
-        window.remove_window();
-        cx.defer(move |cx| {
-            handles.activate_hud_window(cx);
-        });
+    pub(super) fn refresh_locale_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = settings_text(self.locale());
+        self.email_from.update(cx, |i, cx| i.set_placeholder(s.ph_email_from, window, cx));
+        self.email_user.update(cx, |i, cx| i.set_placeholder(s.ph_email_user, window, cx));
+        let ep = if !self.email.password.is_empty() { s.ph_stored_secret } else { s.ph_email_pass };
+        self.email_pass.update(cx, |i, cx| i.set_placeholder(ep, window, cx));
+        self.email_recips.update(cx, |i, cx| i.set_placeholder(s.ph_email_recips, window, cx));
+        let ap = if self.ai.has_api_key { s.ph_stored_secret } else { "API Key" };
+        self.ai_key.update(cx, |i, cx| i.set_placeholder(ap, window, cx));
+        self.ai_model.update(cx, |i, cx| i.set_placeholder(s.ph_ai_model, window, cx));
+        self.ocr_vision_model.update(cx, |i, cx| i.set_placeholder(s.ph_ocr_vision_model, window, cx));
+        let cp = if self.collector.has_token { s.ph_stored_secret } else { "Bearer Token" };
+        self.collector_token.update(cx, |i, cx| i.set_placeholder(cp, window, cx));
     }
 }
 
 impl Render for SettingsWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MacHudPalette::resolve(cx.theme().is_dark(), DEFAULT_GLASS_OPACITY);
+        let loc = self.locale();
+        let s = settings_text(loc);
 
         v_flex()
             .id("qollect-settings-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let loc = this.locale();
+                let s = settings_text(loc);
                 if this.recording_shortcut {
                     cx.stop_propagation();
                     let k = ev.keystroke.key.to_ascii_lowercase();
                     if k == "escape" {
                         this.recording_shortcut = false;
                         this.restore_current_hotkey();
-                        this.show_toast("已取消热键录制", window, cx);
+                        this.show_toast(s.toast_hk_cancelled, window, cx);
                         return;
                     }
                     if matches!(k.as_str(), "control" | "alt" | "shift" | "platform" | "meta" | "super" | "command") {
@@ -734,7 +278,7 @@ impl Render for SettingsWindowView {
                             this.shortcut_input.update(cx, |i, cx| i.set_value(parsed.canonical.clone(), window, cx));
                             this.apply_hotkey(window, cx);
                         }
-                        Err(err) => this.show_error_toast(format!("无效组合键 ({spec}): {err}"), window, cx),
+                        Err(err) => this.show_error_toast(qollect_presenter::i18n::settings::invalid_hotkey(loc, &spec, &err), window, cx),
                     }
                     return;
                 }
@@ -771,11 +315,11 @@ impl Render for SettingsWindowView {
                                         this.close_and_return_to_hud(window, cx);
                                     }))
                                     .child(lucide_icon("arrow-left", 13.0, palette.text_primary))
-                                    .child(div().text_size(px(11.5)).text_color(palette.text_primary).child("返回")),
+                                    .child(div().text_size(px(11.5)).text_color(palette.text_primary).child(s.btn_back)),
                             )
                             .child(Separator::vertical().w(px(1.)).h(px(14.)).color(palette.hairline))
                             .child(lucide_icon("settings", 14.0, palette.accent))
-                            .child(div().text_size(px(13.)).font_medium().child("Qollect 设置")),
+                            .child(div().text_size(px(13.)).font_medium().child(s.window_title)),
                     )
                     .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(
@@ -802,13 +346,13 @@ impl Render for SettingsWindowView {
                             .bg(palette.input_bg)
                             .border_r_1()
                             .border_color(palette.hairline)
-                            .children(SettingsTab::ALL.into_iter().map(|(tab, label, icon)| {
+                            .children(SettingsTab::ALL.into_iter().map(|(tab, icon)| {
                                 let active = self.active_tab == tab;
                                 h_flex()
                                     .id(("settings-tab", tab as usize))
                                     .w_full().h(px(34.)).px(px(10.)).gap(px(8.)).items_center()
                                     .rounded(px(8.)).cursor_pointer()
-                                    .bg(if active { palette.accent_soft_bg } else { rgba_alpha(0x000000, 0.0) })
+                                    .bg(if active { palette.accent_soft_bg } else { palette.transparent_bg() })
                                     .hover(|s| s.bg(if active { palette.accent_soft_bg } else { palette.hover_pill_bg }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.active_tab != tab {
@@ -818,7 +362,7 @@ impl Render for SettingsWindowView {
                                         }
                                     }))
                                     .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
-                                    .child(div().flex_1().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(label))
+                                    .child(div().flex_1().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(tab.label(loc)))
                                     .when(tab == SettingsTab::About && self.handles.available_update().is_some(), |r| {
                                         r.child(div().w(px(6.)).h(px(6.)).rounded(px(99.)).bg(palette.accent))
                                     })
@@ -826,7 +370,7 @@ impl Render for SettingsWindowView {
                             .child(div().flex_1())
                             .child(
                                 div().px(px(8.)).py(px(4.)).text_size(px(10.5)).text_color(palette.text_tertiary)
-                                    .child(format!("Native GPUI v{}", env!("QOLLECT_APP_VERSION"))),
+                                    .child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))),
                             ),
                     )
                     .child(
@@ -847,17 +391,11 @@ impl Render for SettingsWindowView {
                     ),
             )
             .when_some(self.toast.clone(), |root, (msg, is_error)| {
-                let toast_bg = if is_error {
-                    rgba_alpha(0xD92D20, 0.94)
-                } else if palette.is_dark {
-                    rgba_alpha(0x2C2C2E, 0.96)
-                } else {
-                    rgba_alpha(0x1D1D1F, 0.92)
-                };
+                let toast_bg = palette.toast_bg(is_error);
                 root.child(
                     div().absolute().bottom(px(14.)).left(px(180.)).right(px(18.)).flex().justify_center().child(
                         div().px(px(14.)).py(px(6.)).rounded(px(99.)).bg(toast_bg)
-                            .border_1().border_color(rgba_alpha(0xFFFFFF, 0.12))
+                            .border_1().border_color(palette.toast_border())
                             .text_size(px(11.5)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows())
                             .child(msg),
                     ),

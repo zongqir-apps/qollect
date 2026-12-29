@@ -118,25 +118,27 @@ pub fn build_card_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Format relative & absolute timestamps matching Qollect's concise style (`刚刚` / `1分钟前` / `12/27 20:44`).
+/// Format relative & absolute timestamps using locale-aware concise style.
 pub fn format_card_time(timestamp_secs: i64, now_secs: i64, language: &str) -> String {
-    let is_zh = language.to_lowercase().starts_with("zh");
+    format_card_time_for_locale(
+        timestamp_secs,
+        now_secs,
+        crate::i18n::Locale::from_tag(language),
+    )
+}
+
+pub fn format_card_time_for_locale(
+    timestamp_secs: i64,
+    now_secs: i64,
+    locale: crate::i18n::Locale,
+) -> String {
     let diff = now_secs - timestamp_secs;
 
     if (0..3_600).contains(&diff) {
         if diff < 60 {
-            return if is_zh {
-                "刚刚".to_string()
-            } else {
-                "Just now".to_string()
-            };
+            return crate::i18n::time::just_now(locale).to_string();
         }
-        let mins = diff / 60;
-        return if is_zh {
-            format!("{mins}分钟前")
-        } else {
-            format!("{mins}m ago")
-        };
+        return crate::i18n::time::minutes_ago(locale, diff / 60);
     }
 
     let Some(dt) = Local.timestamp_opt(timestamp_secs, 0).single() else {
@@ -567,34 +569,27 @@ pub fn extract_quick_entities(text: &str) -> Vec<QuickEntity> {
             before_ok && after_ok
         })
     };
-    let has_otp_context = [
-        "验证码",
-        "校验码",
-        "动态码",
-        "安全码",
-        "一次性密码",
-        "verification code",
-        "verify code",
-        "auth code",
-        "login code",
-        "security code",
-        "passcode",
-        "one-time",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    let has_otp_context = crate::i18n::patterns::OTP_CONTEXT_KEYWORDS_CJK
+        .iter()
+        .any(|kw| lower.contains(kw))
+        || [
+            "verification code",
+            "verify code",
+            "auth code",
+            "login code",
+            "security code",
+            "passcode",
+            "one-time",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
         || has_otp_word("otp");
-    let has_meeting_context = [
-        "会议号",
-        "腾讯会议",
-        "钉钉会议",
-        "飞书会议",
-        "meeting id",
-        "meeting:",
-        "zoom",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
+    let has_meeting_context = crate::i18n::patterns::MEETING_CONTEXT_KEYWORDS_CJK
+        .iter()
+        .any(|kw| lower.contains(kw))
+        || ["meeting id", "meeting:", "zoom"]
+            .iter()
+            .any(|kw| lower.contains(kw));
 
     // 1. Scan tokens for URLs and Emails
     for raw_token in bounded.split_whitespace() {
@@ -700,6 +695,92 @@ fn find_grouped_meeting_id(line: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Split `text` into `(slice, is_hit)` spans highlighting non-overlapping case-insensitive
+/// matches of search terms in `raw_query` while skipping `#tag` / `source:` / `type:` filter tokens.
+/// Safe across UTF-8 multi-byte boundaries (CJK, Emoji, non-ASCII case folding).
+pub fn split_search_highlight_spans<'a>(text: &'a str, raw_query: &str) -> Vec<(&'a str, bool)> {
+    if text.is_empty() || raw_query.trim().is_empty() {
+        return vec![(text, false)];
+    }
+    let src_prefix_cjk = crate::i18n::patterns::FILTER_PREFIX_SOURCE_CJK;
+    let type_prefix_cjk = crate::i18n::patterns::FILTER_PREFIX_TYPE_CJK;
+    let terms: Vec<Vec<char>> = raw_query
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.is_empty()
+                && !tok.starts_with('#')
+                && !tok.to_ascii_lowercase().starts_with("source:")
+                && !tok.to_ascii_lowercase().starts_with("type:")
+                && !tok.starts_with(src_prefix_cjk)
+                && !tok.starts_with(type_prefix_cjk)
+        })
+        .map(|tok| tok.chars().flat_map(char::to_lowercase).collect::<Vec<_>>())
+        .filter(|chars| !chars.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return vec![(text, false)];
+    }
+
+    // Map each folded char back to its originating byte range in `text`.
+    let mut folded: Vec<char> = Vec::with_capacity(text.len());
+    let mut char_ranges: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_start, ch) in text.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for fc in ch.to_lowercase() {
+            folded.push(fc);
+            char_ranges.push((byte_start, byte_end));
+        }
+    }
+
+    let mut raw_hits: Vec<(usize, usize)> = Vec::new();
+    let n = folded.len();
+    for term in &terms {
+        let m = term.len();
+        if m == 0 || m > n {
+            continue;
+        }
+        let mut i = 0;
+        while i + m <= n {
+            if folded[i..i + m] == term[..] {
+                let start_byte = char_ranges[i].0;
+                let end_byte = char_ranges[i + m - 1].1;
+                raw_hits.push((start_byte, end_byte));
+                i += m;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if raw_hits.is_empty() {
+        return vec![(text, false)];
+    }
+    raw_hits.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_hits.len());
+    for (s, e) in raw_hits {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut spans = Vec::with_capacity(merged.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s > cursor {
+            spans.push((&text[cursor..s], false));
+        }
+        spans.push((&text[s..e], true));
+        cursor = e;
+    }
+    if cursor < text.len() {
+        spans.push((&text[cursor..], false));
+    }
+    spans
 }
 
 fn find_digit_runs(text: &str, min_len: usize, max_len: usize) -> Vec<String> {

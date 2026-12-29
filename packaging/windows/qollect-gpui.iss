@@ -1,9 +1,9 @@
 ; Inno Setup 6 installer script for Qollect Native (GPUI)
 ; Compile on Windows via:
-;   ISCC.exe /DMyAppVersion=1.1.0 /DMyExePath=C:\temp\qollect-gpui-target\release\qollect-gpui.exe /DMyOutputDir=C:\temp\dist packaging\windows\qollect-gpui.iss
+;   ISCC.exe /DMyAppVersion=<version> /DMyExePath=C:\temp\qollect-gpui-target\release\qollect-gpui.exe /DMyOutputDir=C:\temp\dist packaging\windows\qollect-gpui.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #error "MyAppVersion must be passed via /DMyAppVersion=<version> (single source: Cargo.toml)"
 #endif
 #ifndef MyExePath
   #define MyExePath "..\..\target\release\qollect-gpui.exe"

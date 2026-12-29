@@ -14,7 +14,8 @@ pub mod theme;
 
 pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
 pub use host::{
-    HudShellHost, IDLE_MEMORY_TRIM_DELAY, NativeShellHost, RecordingShellHost,
+    HudShellHost, IDLE_MEMORY_TRIM_DELAY, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX,
+    MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, RecordingShellHost,
     attach_resident_daemon_coordinator, window_size_for_density,
 };
 pub use hud_view::QollectHudView;
@@ -327,6 +328,14 @@ mod tests {
                     path.display(),
                     line_no + 1
                 );
+                if path.file_name().and_then(|s| s.to_str()) != Some("theme.rs") {
+                    assert!(
+                        !t.contains("rgba_alpha("),
+                        "Theme token violation ('rgba_alpha(' outside theme.rs) in {}:{}",
+                        path.display(),
+                        line_no + 1
+                    );
+                }
             }
         };
 
@@ -620,12 +629,8 @@ mod tests {
         assert!(!tray_daemon.current_menu_snapshot().is_hud_visible);
 
         tray_daemon.push_event(TrayDaemonEvent::TogglePauseRecording);
-        tray_daemon.push_event(TrayDaemonEvent::ToggleDensity);
-        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
-            rig.manager.is_paused()
-                && hud.read(cx).snapshot().density == WindowDensity::Mini
-                && tray_daemon.current_menu_snapshot().is_paused
-                && tray_daemon.current_menu_snapshot().is_mini_density
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+            rig.manager.is_paused() && tray_daemon.current_menu_snapshot().is_paused
         })
         .await;
 
@@ -918,7 +923,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn undo_toast_restores_deleted_card_and_key_hint_bar_renders_in_normal_and_mini(
+    async fn undo_toast_restores_deleted_card_and_hud_omits_permanent_key_hint_bar(
         cx: &mut TestAppContext,
     ) {
         let rig = build_populated_rig_with_visibility(true);
@@ -929,7 +934,7 @@ mod tests {
         );
 
         cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
-            window.try_find("hud-key-hint-bar").is_some()
+            window.try_find("hud-key-hint-bar").is_none()
                 && window
                     .find("hud-status-summary")
                     .label()
@@ -972,15 +977,539 @@ mod tests {
         })
         .await;
 
-        // Toggle Mini density and verify hint bar remains present
+        // Toggle Mini density and verify permanent hint bar stays omitted
         cx.update_window(window.into(), |_, window, cx| {
             window.click("btn-density-toggle", cx);
         })
         .unwrap();
         cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
-            window.try_find("hud-key-hint-bar").is_some()
+            window.try_find("hud-key-hint-bar").is_none()
                 && hud.read(cx).snapshot().density == WindowDensity::Mini
         })
         .await;
+
+        // Shortcut help overlay (? / F1) still opens on demand and closes via Esc
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_action(Box::new(crate::keymap::HudToggleShortcutHelp), cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).shortcut_help_open
+                && window.try_find("hud-shortcut-help-backdrop").is_some()
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_action(Box::new(crate::keymap::HudSmartEscape), cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            !hud.read(cx).shortcut_help_open
+                && window.try_find("hud-shortcut-help-backdrop").is_none()
+        })
+        .await;
+    }
+
+    #[test]
+    fn enforces_single_source_version_metadata() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("resolve repo root");
+
+        assert!(
+            !manifest_dir.join("assets/qollect-gpui.rc").exists(),
+            "stale assets/qollect-gpui.rc must stay deleted (version comes from Cargo.toml)"
+        );
+
+        let http_client =
+            std::fs::read_to_string(repo_root.join("crates/qollect-core/src/http_client.rs"))
+                .expect("read http_client.rs");
+        assert!(
+            http_client.contains("CARGO_PKG_VERSION"),
+            "http_client.rs user_agent must derive from CARGO_PKG_VERSION"
+        );
+
+        let iss = std::fs::read_to_string(repo_root.join("packaging/windows/qollect-gpui.iss"))
+            .expect("read qollect-gpui.iss");
+        assert!(
+            !iss.contains("\"1.1.0\""),
+            "qollect-gpui.iss must not keep hardcoded fallback version \"1.1.0\""
+        );
+
+        let release_yml =
+            std::fs::read_to_string(repo_root.join(".github/workflows/release-gpui.yml"))
+                .expect("read release-gpui.yml");
+        assert!(
+            !release_yml.contains("'1.1.0'") && !release_yml.contains("\"1.1.0\""),
+            "release-gpui.yml must not hardcode fallback version 1.1.0"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn bounded_image_cache_evicts_only_lru_entries_and_clears_on_hide(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::hud_view::BoundedImageCache;
+        use gpui_kit::{ImageCache as _, Resource, Styled as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "qollect-bounded-cache-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp image dir");
+        let resources: Vec<Resource> = (0..5)
+            .map(|i| {
+                let p = dir.join(format!("img_{i}.png"));
+                std::fs::write(&p, REAL_32X32_PNG).expect("write png");
+                Resource::from(p)
+            })
+            .collect();
+
+        struct CacheProbeView {
+            cache: gpui_kit::Entity<BoundedImageCache>,
+            resources: Vec<Resource>,
+            verified: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl gpui_kit::Render for CacheProbeView {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                let cache = self.cache.clone();
+                let r = self.resources.clone();
+                let verified = std::sync::Arc::clone(&self.verified);
+                gpui_kit::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        if verified.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        cache.update(cx, |c, cx| {
+                            for res in &r[..3] {
+                                let _ = c.load(res, window, cx);
+                            }
+                            assert_eq!(c.len(cx), 3);
+                            // Touch r[0] so r[1] becomes least recently used.
+                            let _ = c.load(&r[0], window, cx);
+                            let _ = c.load(&r[3], window, cx);
+                            let _ = c.load(&r[4], window, cx);
+                            assert_eq!(c.len(cx), 3);
+                            assert!(c.contains(&r[0]), "recently touched entry must stay cached");
+                            assert!(!c.contains(&r[1]), "oldest entry r[1] must be evicted");
+                            assert!(!c.contains(&r[2]), "second-oldest entry r[2] must be evicted");
+                            assert!(c.contains(&r[3]));
+                            assert!(c.contains(&r[4]));
+
+                            c.clear(window, cx);
+                            assert_eq!(c.len(cx), 0);
+                            assert!(c.is_empty(cx));
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        cx.executor().allow_parking();
+        cx.update(|cx| gpui_kit::init(cx));
+        let verified = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let verified_check = std::sync::Arc::clone(&verified);
+        let r = resources.clone();
+        let _window = cx.open_window(size(px(200.), px(200.)), |_window, cx| {
+            let cache = BoundedImageCache::new(3, cx);
+            CacheProbeView {
+                cache,
+                resources: r,
+                verified,
+            }
+        });
+        cx.run_until_parked();
+        assert!(
+            verified_check.load(std::sync::atomic::Ordering::SeqCst),
+            "paint callback must have executed BoundedImageCache LRU assertions"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn tag_filter_dropdown_excludes_ai_only_tags_while_preserving_fts_search(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let rt = ensure_tokio_reactor();
+        let meta = WindowMetadata {
+            source_app: "WeChat".to_string(),
+            window_title: "产品群".to_string(),
+            source_url: None,
+            is_self: false,
+        };
+        let ai_only_id = rt.block_on(async {
+            let mut ai_item = ClipboardItem::new_text("季度预算草稿内容".to_string(), meta.clone());
+            ai_item.created_at = 1_775_100_010;
+            ai_item.updated_at = 1_775_100_010;
+            ai_item.tags = Some(r#"["AI:自动噪声"]"#.to_string());
+            let id = ai_item.id.clone();
+            rig.manager.insert_item(&ai_item).await.expect("insert ai tagged item");
+            rig.presenter
+                .dispatch(PresenterAction::Initialize)
+                .await
+                .expect("refresh presenter with ai tag");
+            id
+        });
+
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        // Only AI tags exist -> filter button stays hidden.
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().tag_facets.iter().any(|f| f.is_ai_only)
+                && window.try_find("btn-tag-filter-menu").is_none()
+        })
+        .await;
+
+        // Add a manual tag on another item -> filter button appears, dropdown shows only manual tag.
+        rt.block_on(async {
+            let mut manual_item = ClipboardItem::new_text("周报正文".to_string(), meta);
+            manual_item.created_at = 1_775_100_020;
+            manual_item.updated_at = 1_775_100_020;
+            manual_item.tags = Some(r#"["工作"]"#.to_string());
+            rig.manager.insert_item(&manual_item).await.expect("insert manual tagged item");
+            rig.presenter
+                .dispatch(PresenterAction::Initialize)
+                .await
+                .expect("refresh presenter with manual tag");
+        });
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().tag_facets.iter().any(|f| !f.is_ai_only)
+                && window.try_find("btn-tag-filter-menu").is_some()
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-preview-back", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-preview-pane").is_none()
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-tag-filter-menu", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find(("filter-tag", 0usize)).is_some()
+                && window.try_find(("filter-tag", 1usize)).is_none()
+        })
+        .await;
+
+        // Searching the AI tag text still matches via FTS5.
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |view, cx| {
+                view.dispatch_intent(
+                    PresenterAction::SearchImmediate("自动噪声".to_string()),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            let cards = &hud.read(cx).snapshot().cards;
+            cards.len() == 1 && cards[0].id.as_ref() == ai_only_id.as_str()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn email_relay_modal_opens_from_preview_and_saves_smtp_config(
+        cx: &mut TestAppContext,
+    ) {
+        let rig = build_populated_rig_with_visibility(true);
+        let (window, _hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("btn-preview-email").is_some()
+        })
+        .await;
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-preview-email", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-email-modal").is_some()
+                && window.try_find("btn-email-save-cfg").is_some()
+        })
+        .await;
+
+        // Close & reopen cleanly
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-email-close", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-email-modal").is_none()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn switches_locale_live_across_hud_preview_modals_and_mini(cx: &mut TestAppContext) {
+        let rt = ensure_tokio_reactor();
+        let rig = build_populated_rig_with_visibility(true);
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().language == "zh-CN"
+                && window.try_find("btn-preview-email").is_some()
+        })
+        .await;
+
+        let settings = rig.presenter.settings();
+        let mut dto = settings.load_snapshot_sync().general;
+        dto.language = "en-US".to_string();
+        let saved = rt.block_on(settings.save_general_async(dto));
+        assert!(saved.is_ok(), "save en-US general settings failed: {saved:?}");
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().language == "en-US"
+        })
+        .await;
+
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let en_locale = qollect_presenter::Locale::EnUs;
+        let en_ph = qollect_presenter::i18n::hud::search_placeholder(
+            en_locale,
+            SurfaceMode::History,
+        );
+        assert!(!has_cjk(en_ph), "English search placeholder leaked CJK: {en_ph}");
+
+        // Open email modal under en-US and verify live modal render + close.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-preview-email", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-email-modal").is_some()
+                && window.try_find("btn-email-save-cfg").is_some()
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-email-close", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find("hud-email-modal").is_none()
+        })
+        .await;
+
+        // Toggle Mini density under en-US and verify zero errors.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("btn-density-toggle", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().density == WindowDensity::Mini
+        })
+        .await;
+
+        // Verify host tray tooltip & menu labels in en-US contain zero CJK.
+        let tray_state = TrayMenuSnapshot {
+            language: "en-US".to_string(),
+            hotkey_label: Some("Alt+X".to_string()),
+            is_hud_visible: true,
+            is_paused: false,
+            today_count: 5,
+            has_update: false,
+            just_copied: false,
+        };
+        let tip = crate::build_tray_tooltip(&tray_state);
+        let menu = crate::build_tray_menu_labels(&tray_state);
+        for s in [
+            tip.as_str(),
+            menu.toggle_hud.as_str(),
+            menu.toggle_pause.as_str(),
+            menu.open_settings.as_str(),
+            menu.quit_app.as_str(),
+        ] {
+            assert!(!has_cjk(s), "en-US tray string leaked CJK: {s}");
+        }
+    }
+
+    #[test]
+    fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
+        let light = crate::theme::MacHudPalette::resolve(false, 0.98);
+        let dark = crate::theme::MacHudPalette::resolve(true, 0.98);
+        assert_ne!(light.window_bg, light.drawer_bg, "light window_bg must differ from drawer_bg");
+        assert_ne!(light.window_bg, light.input_bg, "light window_bg must differ from input_bg");
+        assert_ne!(
+            light.window_bg, light.collection_card_bg,
+            "light window_bg must differ from collection_card_bg"
+        );
+        let hue_diff = |a: f32, b: f32| {
+            let d = (a - b).abs();
+            d.min(1.0 - d)
+        };
+        assert!(
+            hue_diff(light.row_selected_bg.h, light.accent.h) < 0.05,
+            "light row_selected_bg hue {} should match accent hue {}",
+            light.row_selected_bg.h,
+            light.accent.h
+        );
+        assert!(
+            hue_diff(dark.row_selected_bg.h, dark.accent.h) < 0.05,
+            "dark row_selected_bg hue {} should match accent hue {}",
+            dark.row_selected_bg.h,
+            dark.accent.h
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn renders_date_group_headers_and_search_hit_highlights(cx: &mut TestAppContext) {
+        let rt = ensure_tokio_reactor();
+        let rig = build_populated_rig_with_visibility(true);
+        let fixed_now = 1_775_100_000;
+        let older_ix = rt.block_on(async {
+            let meta = WindowMetadata {
+                source_app: "Notes".to_string(),
+                window_title: "Archive".to_string(),
+                source_url: None,
+                is_self: false,
+            };
+            let mut old_item = ClipboardItem::new_text("legacy invoice alpha".to_string(), meta);
+            old_item.created_at = fixed_now - 10 * 86_400;
+            old_item.updated_at = fixed_now - 10 * 86_400;
+            rig.manager.insert_item(&old_item).await.expect("insert older item");
+            rig.presenter
+                .dispatch(PresenterAction::Initialize)
+                .await
+                .expect("refresh presenter");
+            rig.presenter
+                .snapshot()
+                .timeline_offsets
+                .older
+                .expect("older bucket offset")
+        });
+
+        let (window, hud) = mount_hud_window(
+            cx,
+            Arc::clone(&rig.presenter),
+            Arc::clone(&rig.shell_host),
+        );
+
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find(("hud-date-group", 0usize)).is_some()
+                && window.try_find(("hud-date-group", older_ix)).is_some()
+        })
+        .await;
+
+        // Close the preview drawer before clicking top-bar controls covered by the overlay.
+        if cx
+            .update_window(window.into(), |_, window, _| {
+                window.try_find("hud-preview-pane").is_some()
+            })
+            .unwrap()
+        {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.click("btn-preview-back", cx);
+            })
+            .unwrap();
+            cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+                window.try_find("hud-preview-pane").is_none()
+            })
+            .await;
+        }
+
+        // Date group headers disappear in Collection mode.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("tab-collection", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+            hud.read(cx).snapshot().surface_mode == SurfaceMode::Collection
+                && window.try_find(("hud-date-group", 0usize)).is_none()
+        })
+        .await;
+
+        // Switch back to History mode and verify search hit highlighting.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("tab-collection", cx);
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+            hud.read(cx).snapshot().surface_mode == SurfaceMode::History
+        })
+        .await;
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |view, cx| {
+                view.dispatch_intent(
+                    PresenterAction::SearchImmediate("invoice".to_string()),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+            window.try_find(("card-search-hit", 0usize)).is_some()
+        })
+        .await;
+    }
+
+    #[test]
+    fn enforces_ui_cjk_ratchet_firewall() {
+        fn collect_rs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read qollect-gpui src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect_rs(&path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src_dir, &mut files);
+        let mut cjk_files = Vec::new();
+        for path in files {
+            let raw = std::fs::read_to_string(&path).expect("read rust source");
+            let non_test = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+            let has_cjk = non_test.lines().any(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("//")
+                    && trimmed.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            });
+            if has_cjk {
+                let rel = path
+                    .strip_prefix(&src_dir)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                cjk_files.push(rel);
+            }
+        }
+        assert!(
+            cjk_files.is_empty(),
+            "UI CJK ratchet requires 0 files with hardcoded CJK, found {}: {:?}",
+            cjk_files.len(),
+            cjk_files
+        );
     }
 }

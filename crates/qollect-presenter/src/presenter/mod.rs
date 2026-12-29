@@ -15,6 +15,8 @@ use qollect_core::share::prepare_offline_qr;
 use tokio::sync::{watch, Mutex};
 
 use crate::actions::{PresenterAction, ShellEffect};
+use crate::error::{PresenterError, PresenterResult};
+use crate::i18n::{self, Locale, errors::ErrorMessageKey};
 use crate::model::{
     PasteQueueMode, PreviewViewModel, StreamFilterState, SurfaceMode, ViewSnapshot, WindowDensity,
     DEFAULT_PAGE_SIZE, MAX_PAGE_LIMIT, update_ui_layout_prefs,
@@ -272,28 +274,75 @@ impl QollectPresenter {
         &self.manager
     }
 
+    #[cfg(test)]
+    pub(crate) async fn raw_item_count(&self) -> usize {
+        self.state.lock().await.raw_items.len()
+    }
+
+    /// Resolve and validate the local path for `RevealItemInFolder` with strongly-typed errors.
+    pub fn resolve_reveal_target_path(
+        item_type: &str,
+        image_paths: Option<&str>,
+        content: Option<&str>,
+        image_dir: &std::path::Path,
+    ) -> PresenterResult<String> {
+        match item_type {
+            "image" => {
+                let (orig, thumb) = projection::extract_image_paths(image_paths, image_dir);
+                orig.or(thumb).ok_or(PresenterError::Validation {
+                    key: ErrorMessageKey::ImagePathMissing,
+                    detail: None,
+                })
+            }
+            "file" => content
+                .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
+                .map(ToString::to_string)
+                .ok_or(PresenterError::Validation {
+                    key: ErrorMessageKey::FilePathEmpty,
+                    detail: None,
+                }),
+            _ => Err(PresenterError::Validation {
+                key: ErrorMessageKey::RevealUnsupportedType,
+                detail: None,
+            }),
+        }
+    }
+
+    async fn current_locale(&self) -> Locale {
+        Locale::from_tag(&self.state.lock().await.language)
+    }
+
     /// Hydrate the complete, untruncated original text content of an item directly from SQLite.
     /// Prevents `EditContent` from ever overwriting full text with a truncated preview/snippet.
-    pub async fn load_full_item_content(&self, item_id: &str) -> Result<String, String> {
+    pub async fn load_full_item_content(&self, item_id: &str) -> PresenterResult<String> {
         let item = self
             .manager
             .get_item_by_id(item_id)
             .await
-            .map_err(|e| format!("读取原文失败: {e}"))?
-            .ok_or_else(|| "找不到该条目，可能已被删除".to_string())?;
+            .map_err(|e| {
+                PresenterError::validation_detail(ErrorMessageKey::ReadOriginalFailed, e)
+            })?
+            .ok_or_else(|| PresenterError::NotFound {
+                item_id: item_id.to_string(),
+            })?;
         Ok(item.content.unwrap_or_default())
     }
 
     /// Prepare a purely offline QR PNG for short text, link, or code items (`<= 450B`).
-    pub async fn prepare_share_modal(&self, item_id: &str) -> Result<PreparedShareModal, String> {
+    pub async fn prepare_share_modal(
+        &self,
+        item_id: &str,
+    ) -> PresenterResult<PreparedShareModal> {
         let full = self
             .manager
             .get_item_by_id(item_id)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "条目不存在或已被删除".to_string())?;
-        let (qr_png_bytes, text) =
-            prepare_offline_qr(&full.type_, full.content.as_deref()).map_err(|e| e.to_string())?;
+            .map_err(PresenterError::storage)?
+            .ok_or_else(|| {
+                PresenterError::validation(ErrorMessageKey::ItemMissingOrDeleted, None)
+            })?;
+        let (qr_png_bytes, text) = prepare_offline_qr(&full.type_, full.content.as_deref())
+            .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
         Ok(PreparedShareModal { qr_png_bytes, text })
     }
 
@@ -309,52 +358,53 @@ impl QollectPresenter {
 
     /// Dispatch a user or system intent, mutate presenter/core state atomically, broadcast a new
     /// `Arc<ViewSnapshot>` if state changed, and return declarative `ShellEffect`s for the thin UI shell.
-    pub async fn dispatch(&self, action: PresenterAction) -> Result<Vec<ShellEffect>, String> {
+    pub async fn dispatch(&self, action: PresenterAction) -> PresenterResult<Vec<ShellEffect>> {
         // Keep slow/blocking I/O outside `self.state` mutex so search, focus movement, and hiding stay instant.
         match action {
             PresenterAction::RecognizeItemOcr { item_id } => {
-                let text = self.manager.recognize_image_and_update(&item_id).await?;
+                let text = self
+                    .manager
+                    .recognize_image_and_update(&item_id)
+                    .await
+                    .map_err(PresenterError::internal)?;
                 let chars = text.chars().count();
                 let mut state = self.state.lock().await;
+                let locale = Locale::from_tag(&state.language);
                 state.last_error = None;
                 state.cached_full_focused = None;
                 self.reload_stream_into_state(&mut state, true).await?;
                 let effects = vec![ShellEffect::ToastFeedback {
-                    message: format!("已识别 {chars} 字并写入搜索索引"),
+                    message: i18n::toasts::ocr_indexed(locale, chars),
                 }];
                 self.publish_snapshot(&mut state).await;
                 return Ok(effects);
             }
             PresenterAction::ShareItem { item_id } => {
+                let locale = self.current_locale().await;
                 let prepared = self.prepare_share_modal(&item_id).await?;
-                let _ = self.manager.copy_plain_text(&prepared.text).await;
-                return Ok(vec![ShellEffect::ToastFeedback {
-                    message: "已生成离线二维码并复制文本".to_string(),
-                }]);
+                let message = match self.manager.copy_plain_text(&prepared.text).await {
+                    Ok(()) => i18n::toasts::share_qr_copied(locale),
+                    Err(err) => i18n::toasts::share_qr_copy_failed(locale, &err.to_string()),
+                };
+                return Ok(vec![ShellEffect::ToastFeedback { message }]);
             }
             PresenterAction::RevealItemInFolder { item_id } => {
+                let locale = self.current_locale().await;
                 let full = self
                     .manager
                     .get_item_by_id(&item_id)
                     .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Clipboard item not found: {item_id}"))?;
+                    .map_err(PresenterError::storage)?
+                    .ok_or_else(|| PresenterError::NotFound {
+                        item_id: item_id.clone(),
+                    })?;
                 let image_dir = self.manager.image_dir().to_path_buf();
-                let target_path = match full.type_.as_str() {
-                    "image" => {
-                        let (orig, thumb) =
-                            projection::extract_image_paths(full.image_paths.as_deref(), &image_dir);
-                        orig.or(thumb)
-                            .ok_or_else(|| "找不到图片文件路径".to_string())?
-                    }
-                    "file" => full
-                        .content
-                        .as_deref()
-                        .and_then(|raw| raw.lines().map(str::trim).find(|l| !l.is_empty()))
-                        .map(ToString::to_string)
-                        .ok_or_else(|| "文件路径为空".to_string())?,
-                    _ => return Err("仅支持在文件夹中显示图片或文件".to_string()),
-                };
+                let target_path = Self::resolve_reveal_target_path(
+                    full.type_.as_str(),
+                    full.image_paths.as_deref(),
+                    full.content.as_deref(),
+                    &image_dir,
+                )?;
                 let is_image = full.type_ == "image";
                 let reveal_result = tokio::task::spawn_blocking(move || {
                     let canonical =
@@ -364,12 +414,18 @@ impl QollectPresenter {
                             &canonical, &image_dir,
                         )
                     {
-                        return Err("图片路径超出受管目录范围".to_string());
+                        return Err(i18n::errors::format_error(
+                            locale,
+                            ErrorMessageKey::ImageOutsideManagedDir,
+                            None,
+                        ));
                     }
                     qollect_core::core::safe_open::reveal_path_in_explorer(&canonical)
                 })
                 .await
-                .map_err(|e| format!("打开目录任务失败: {e}"))?;
+                .map_err(|e| {
+                    PresenterError::validation_detail(ErrorMessageKey::RevealTaskFailed, e)
+                })?;
                 let mut effects = Vec::new();
                 if let Err(err) = reveal_result {
                     effects.push(ShellEffect::ToastFeedback { message: err });
@@ -381,8 +437,10 @@ impl QollectPresenter {
                     .manager
                     .get_item_by_id(&item_id)
                     .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("Clipboard item not found: {item_id}"))?;
+                    .map_err(PresenterError::storage)?
+                    .ok_or_else(|| PresenterError::NotFound {
+                        item_id: item_id.clone(),
+                    })?;
                 let open_res = match full.type_.as_str() {
                     "link" => {
                         let raw = full.content.unwrap_or_default();
@@ -396,7 +454,7 @@ impl QollectPresenter {
                             qollect_core::core::safe_open::open_http_url(&url)
                         })
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(PresenterError::internal)?
                     }
                     "file" => {
                         let first = full
@@ -409,7 +467,7 @@ impl QollectPresenter {
                             qollect_core::core::safe_open::open_local_file_safely(&first)
                         })
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(PresenterError::internal)?
                     }
                     _ => Ok(()),
                 };
@@ -486,7 +544,7 @@ impl QollectPresenter {
         &self,
         state: &mut PresenterState,
         target: SurfaceMode,
-    ) -> Result<(), String> {
+    ) -> PresenterResult<()> {
         state.surface_mode = target;
         state.selected_ids.clear();
         state.session_unfavorited_ids.clear();
@@ -499,7 +557,7 @@ impl QollectPresenter {
         &self,
         state: &mut PresenterState,
         preserve_focus_id: bool,
-    ) -> Result<(), String> {
+    ) -> PresenterResult<()> {
         let prev_focused_id = if preserve_focus_id {
             state
                 .focused_index
@@ -531,12 +589,12 @@ impl QollectPresenter {
                     self.manager
                         .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(PresenterError::storage)?
                 } else {
                     self.manager
                         .get_recent_light((limit + 1) as i32)
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(PresenterError::storage)?
                 }
             }
             SurfaceMode::Collection => {
@@ -548,12 +606,12 @@ impl QollectPresenter {
                     self.manager
                         .search_items_with_filters_ui(&text_query, core_filters, limit + 1)
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(PresenterError::storage)?
                 } else {
                     self.manager
                         .get_collection_favorite_items()
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(PresenterError::storage)?
                 }
             }
         };
@@ -613,7 +671,7 @@ impl QollectPresenter {
         &self,
         state: &PresenterState,
         item_id: &str,
-    ) -> Result<ClipboardItem, String> {
+    ) -> PresenterResult<ClipboardItem> {
         if let Some(ref cached) = state.cached_full_focused {
             if cached.id == item_id && !cached.content_truncated && !cached.ocr_truncated {
                 return Ok(cached.clone());
@@ -627,8 +685,10 @@ impl QollectPresenter {
         self.manager
             .get_item_by_id(item_id)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Clipboard item not found: {item_id}"))
+            .map_err(PresenterError::storage)?
+            .ok_or_else(|| PresenterError::NotFound {
+                item_id: item_id.to_string(),
+            })
     }
 
     pub(super) async fn write_item_to_clipboard(
@@ -636,7 +696,7 @@ impl QollectPresenter {
         item: &ClipboardItem,
         plain_text_only: bool,
         skip_touch: bool,
-    ) -> Result<(), String> {
+    ) -> PresenterResult<()> {
         if plain_text_only && item.type_ != "image" && item.type_ != "file" {
             let text = item
                 .content
@@ -646,7 +706,7 @@ impl QollectPresenter {
             self.manager
                 .copy_plain_text(text)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(PresenterError::clipboard)?;
             if !skip_touch {
                 let _ = self.manager.touch(&item.id).await;
             }
@@ -655,7 +715,7 @@ impl QollectPresenter {
             self.manager
                 .copy_to_clipboard_ext(item, skip_touch)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(PresenterError::clipboard)
         }
     }
 

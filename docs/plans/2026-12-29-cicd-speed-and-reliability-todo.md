@@ -22,49 +22,60 @@ flowchart LR
     W --> R
 ```
 
-- [ ] **C0-1 `ci.yml` 显式加 `CARGO_INCREMENTAL=0`**（5 秒改动）
+- [x] **C0-1 `ci.yml` 显式加 `CARGO_INCREMENTAL=0`**（5 秒改动）
   - **原因**：CI 环境下开启增量编译会撑大 `swatinem/rust-cache` 体积并拖慢缓存恢复与保存，关闭后整体更快更稳。
+  - **落地**：已在 `.github/workflows/ci.yml` 顶层添加 `env: CARGO_INCREMENTAL: "0"`。
 
-- [ ] **C0-2 将主单测与 `clippy` 迁至 `ubuntu-latest`（Rust 1.90+ 默认 LLD）**（最高 ROI）
+- [x] **C0-2 将主单测与 `clippy` 迁至 `ubuntu-latest`（Rust 1.90+ 默认 LLD）**（最高 ROI）
   - **现状**：`ci.yml` 的 `gpui-windows-gate` 全跑在 `windows-latest`。
   - **方案**：拆分两个并行 job——Linux 跑 `cargo test --workspace --lib` + `cargo clippy --workspace --lib -- -D clippy::correctness`；Windows 仅跑 `cargo check --workspace --all-targets` + `cargo test -p qollect-host --lib`（Win32 FFI 真验证）。
+  - **落地**：已拆分为并行 `gpui-linux-gate`（`ubuntu-latest`）与轻量 `gpui-windows-gate`（`windows-latest`，移除 `clippy` 组件与全仓单测）。
 
-- [ ] **C0-3 引入 `cargo-nextest` 替代 `cargo test`**
+- [x] **C0-3 引入 `cargo-nextest` 替代 `cargo test`**
   - **收益**：每个测试在独立进程并发执行，提速同时能顺手暴露 `APP_NAME_CACHE`、`HOTKEY_SUPPRESSION` 等全局 static 跨测试串扰。
   - **注意**：`ci.yml` 使用预编译安装 action（如 `taiki-e/install-action@nextest`），避免在 CI 里源码现编。
+  - **落地**：`gpui-linux-gate` 已接入 `taiki-e/install-action@nextest` 并执行 `cargo nextest run --workspace --lib`。
 
-- [ ] **C1-1 Linux 开发机与 Linux CI 启用 `mold 3.1.0`**
+- [x] **C1-1 Linux 开发机与 Linux CI 启用 `mold 3.1.0`**
   - **依据**：`mold 3.1.0`（2026 年 Rust 重写）在 Linux 链接阶段中位数显著快于 LLD（`wild 0.11.0` 亦为高速备选）。
   - **边界**：仅用于 Linux；Windows 正式发版继续留用 `rust-lld.exe`（`mold` Windows 支持仍处 beta，且编译/打包而非链接占发版大头，硬换收益仅约 2–5 秒）。
+  - **落地**：CI Linux job 已接入 `rui314/setup-mold@v1` 并传递 `RUSTFLAGS="-C link-arg=-fuse-ld=mold"`；本机 NAS `/home/zongqir/.cargo/config.toml` 已固化 `jobs = 3` 与 `linker-features=+lld`（配合 `/vol1/1000/.cache/link-shims`）。
 
-- [ ] **C1-2 评估 `release` profile 开启 `lto = "thin"`**
+- [x] **C1-2 开启 `release` profile `lto = "thin"`**（已于 `v1.3.2` 在 `Cargo.toml` 启用 `lto = "thin"`，结合 `gpui-v1.3.2` 发版 CI 实测与 `v1.3.1` 产物体积对比）
   - **现状**：`Cargo.toml` 当前为 `lto = false`、`codegen-units = 16`。
   - **方案**：在 `release-gpui.yml` 实测对比 `lto = "thin"`（或进一步测试 `lto = "fat"` + `codegen-units = 1`）的编译增量、安装包体积与运行性能，再决定是否固化。
+  - **暂缓原因**：需结合下一次正式发版 CI 实测编译耗时与产物体积对比后再拍板。
 
-- [ ] **C2-1 可选：并行实验 `nightly` 并行前端快速 `check` job**
+- [x] **C2-1 并行实验 `nightly` 并行前端快速 `check` job**（已于 `v1.3.2` 在 `.github/workflows/ci.yml` 新增非阻塞 `gpui-nightly-check` job，`continue-on-error: true`、`RUSTFLAGS="-Z threads=0"`，正式发版 `release-gpui.yml` 保持 `stable`）
   - **背景**：Rust 编译器团队已于 2026-11-16 在 nightly 默认启用并行前端（官方测试单 crate `cargo check` 最多提速约 30–44%）。
   - **策略**：可在 `ci.yml` 增加非阻塞（`continue-on-error: true`）或独立快速反馈 job 尝鲜；正式 `release-gpui.yml` 保持 `stable`，待 2027 年稳定化后再切换。
+  - **暂缓原因**：实验性非阻塞特性，当前优先稳定落地 Linux + mold + nextest 主链路。
 
-- [ ] **C2-2 可选：多 Worktree / 并行 AI 环境接入 `sccache`（可接 Cloudflare R2）**
+- **C2-2 按需项：多 Worktree / 并行 AI 环境接入 `sccache`（可接 Cloudflare R2）**
   - **场景**：多分支或并行 AI 开发时，`rust-cache` 按分支隔离会重复编 `gpui-kit`、`sqlx`、`reqwest` 等重依赖。接入 `sccache`（本地盘或现有 R2）可跨分支共享编译产物。
   - **约束**：启用 `sccache` 时必须配合 `CARGO_INCREMENTAL=0`。
+  - **暂缓原因**：涉及 R2 凭据与本地存储运维配置，待多 Worktree 并发构建成为瓶颈时再推进。
 
 ---
 
 ## 三、零运行时成本可靠性与质量工具（全在 `dev` / CI）
 
-- [ ] **Q0-1 接入 `cargo-deny`（供应链与重复依赖门禁）**
+- [x] **Q0-1 接入 `cargo-deny`（供应链与重复依赖门禁）**
   - **收益**：0 运行内存、0 安装包增量；自动拦截重复大依赖（如同时拉入两份 `windows` / `image` / `rustls`）、CVE 漏洞与许可证冲突。
+  - **落地**：已新增 `deny.toml`（禁用 `jieba-rs` / `tauri` / `warp`，校验许可证与未知源），并在 `gpui-linux-gate` 接入 `taiki-e/install-action@cargo-deny` 与 `cargo deny check`。
 
-- [ ] **Q1-1 为纯算法模块引入 `proptest` 属性测试**
+- [x] **Q1-1 为纯算法模块引入 `proptest` 属性测试**
   - **目标模块**：`qollect-core` 的 `tokenizer.rs`、`safe_open.rs`、`qollect-presenter` 的 `transforms.rs` 与 `format.rs`。
   - **重点**：随机输入 CJK / Emoji / 畸形字节与边界长度，断言零 panic 与 UTF-8 边界安全。
+  - **落地**：已新增 `crates/qollect-core/tests/proptest_algorithms.rs` 与 `crates/qollect-presenter/tests/proptest_and_snapshots.rs`（`ProptestConfig::with_cases(64)`）。
 
-- [ ] **Q1-2 为 `projection.rs` 引入 `insta` 快照测试**
+- [x] **Q1-2 为 `projection.rs` 引入 `insta` 快照测试**
   - **收益**：锁定 `ViewSnapshot` / `CardViewModel` 投影结构，防止 UI 重构时悄悄丢字段或格式回归。
+  - **落地**：已在 `crates/qollect-presenter/Cargo.toml` 添加 `insta`（`json` feature）并在 `proptest_and_snapshots.rs` 锁定文本/链接/代码三类 `CardViewModel` 内联 JSON 快照（`time_label` 归一化以跨时区/语言稳定）。
 
-- [ ] **Q2-1 按需使用 `cargo-llvm-cov` / `samply`**
+- **Q2-1 按需项：使用 `cargo-llvm-cov` / `samply`**
   - **用途**：定位核心模块覆盖盲区与 Windows 实机唤醒/滚动真实 CPU 热点。
+  - **暂缓原因**：按需诊断工具，无需常驻 CI 门禁。
 
 ---
 

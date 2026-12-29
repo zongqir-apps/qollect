@@ -114,14 +114,14 @@ fn resolve_code_font_family(cx: &App) -> Option<SharedString> {
 /// Resolve the active Alibaba PuHuiTi 3.0 family name if registered on this platform.
 fn resolve_puhuiti_family(cx: &App) -> Option<SharedString> {
     let names = cx.text_system().all_font_names();
-    for preferred in ["Alibaba PuHuiTi 3.0", "阿里巴巴普惠体 3.0"] {
+    for preferred in ["Alibaba PuHuiTi 3.0", qollect_presenter::i18n_patterns::FONT_PUHUITI_CN_ALIAS] {
         if names.iter().any(|n| n == preferred) {
             return Some(SharedString::from(preferred));
         }
     }
     names
         .into_iter()
-        .find(|n| n.contains("PuHuiTi") || n.contains("普惠体"))
+        .find(|n| n.contains("PuHuiTi") || n.contains(qollect_presenter::i18n_patterns::FONT_PUHUITI_CN_SUBSTR))
         .map(SharedString::from)
 }
 
@@ -239,24 +239,9 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
 
 /// Compact calibrated macOS pill button backed by `gpui-component`'s `Button`
 /// (hover/pressed darkening, focus ring, loading spinner, and keyboard activation).
-pub fn pill_button(
-    id: impl Into<gpui_kit::ElementId>,
-    label: impl Into<SharedString>,
-    primary: bool,
-) -> Button {
-    let btn = Button::new(id)
-        .label(label)
-        .xsmall()
-        .rounded(ButtonRounded::Size(px(99.)))
-        .h(px(28.))
-        .px(px(12.))
-        .font_medium()
-        .cursor_pointer();
-    if primary {
-        btn.primary()
-    } else {
-        btn.secondary()
-    }
+pub fn pill_button(id: impl Into<gpui_kit::ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
+    let btn = Button::new(id).label(label).xsmall().rounded(ButtonRounded::Size(px(99.))).h(px(28.)).px(px(12.)).font_medium().cursor_pointer();
+    if primary { btn.primary() } else { btn.secondary() }
 }
 
 /// Render a crisp Lucide SVG icon bundled inside `gpui_kit::assets::AllAssets`.
@@ -341,7 +326,7 @@ impl MacHudPalette {
                 icon_muted: rgba_alpha(0x94949C, 1.0),
                 row_hover_bg: rgba_alpha(0xFFFFFF, 0.045),
                 row_focused_bg: rgba_alpha(0x0A84FF, 0.12),
-                row_selected_bg: rgba_alpha(0x83D84A, 0.16),
+                row_selected_bg: rgba_alpha(0x0A84FF, 0.22),
                 collection_card_bg: rgba_alpha(0x2A2A30, card_a),
                 collection_card_border: rgba_alpha(0xFFFFFF, 0.08),
                 hover_pill_bg: rgba_alpha(0xFFFFFF, 0.08),
@@ -366,19 +351,19 @@ impl MacHudPalette {
             let card_a = (0.35 + g * 0.63).clamp(0.60, 0.98);
             Self {
                 is_dark: false,
-                window_bg: rgba_alpha(0xFFFFFF, g * 0.98),
-                window_border: rgba_alpha(0x000000, 0.085),
+                window_bg: rgba_alpha(0xF6F6F8, g * 0.98),
+                window_border: rgba_alpha(0x000000, 0.11),
                 drawer_bg: rgba_alpha(0xFFFFFF, drawer_a),
-                input_bg: rgba_alpha(0x000000, 0.028),
+                input_bg: rgba_alpha(0xFFFFFF, (0.72 + g * 0.26).clamp(0.82, 0.98)),
                 input_border: rgba_alpha(0x000000, 0.075),
-                hairline: rgba_alpha(0x000000, 0.045),
+                hairline: rgba_alpha(0x000000, 0.065),
                 icon_circle_bg: rgba_alpha(0x000000, 0.04),
                 icon_muted: rgba_alpha(0x86868F, 1.0),
-                row_hover_bg: rgba_alpha(0x000000, 0.022),
-                row_focused_bg: rgba_alpha(0x007AFF, 0.042),
-                row_selected_bg: rgba_alpha(0x83D84A, 0.12),
-                collection_card_bg: rgba_alpha(0xFFFDF8, card_a),
-                collection_card_border: rgba_alpha(0x000000, 0.07),
+                row_hover_bg: rgba_alpha(0x000000, 0.032),
+                row_focused_bg: rgba_alpha(0x007AFF, 0.075),
+                row_selected_bg: rgba_alpha(0x007AFF, 0.13),
+                collection_card_bg: rgba_alpha(0xFFFFFF, card_a),
+                collection_card_border: rgba_alpha(0x000000, 0.085),
                 hover_pill_bg: rgba_alpha(0x000000, 0.048),
                 chip_bg: rgba_alpha(0x000000, 0.042),
                 accent: rgba_alpha(0x007AFF, 1.0),
@@ -401,26 +386,37 @@ impl MacHudPalette {
     }
 
     pub fn type_icon_name(item_type: &str, code_language: Option<&str>) -> &'static str {
-        if code_language.is_some() {
-            return "braces";
-        }
-        match item_type {
-            "image" => "image",
-            "link" => "link",
-            "file" => "file",
-            _ => "type",
-        }
+        if code_language.is_some() { return "braces"; }
+        match item_type { "image" => "image", "link" => "link", "file" => "file", _ => "type" }
     }
 
-    pub fn type_display_label(item_type: &str, code_language: Option<&str>) -> &'static str {
-        if code_language.is_some() {
-            return "代码";
-        }
-        match item_type {
-            "image" => "图片",
-            "link" => "链接",
-            "file" => "文件",
-            _ => "文本",
+    pub fn type_display_label(item_type: &str, code_language: Option<&str>, locale: qollect_presenter::Locale) -> &'static str {
+        qollect_presenter::i18n::hud::type_display_label(locale, item_type, code_language)
+    }
+
+    pub fn transparent_bg(&self) -> Hsla { rgba_alpha(0x000000, 0.0) }
+    pub fn search_highlight_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.28) } else { rgba_alpha(0x007AFF, 0.16) } }
+    pub fn date_divider_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x8E8E96, 0.85) } else { rgba_alpha(0x6E6E77, 0.82) } }
+    pub fn modal_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.42 } else { 0.20 }) }
+    pub fn toast_bg(&self, is_error: bool) -> Hsla {
+        if is_error { rgba_alpha(0xD92D20, 0.94) } else if self.is_dark { rgba_alpha(0x2C2C32, 0.96) } else { rgba_alpha(0x1D1D1F, 0.92) }
+    }
+    pub fn toast_border(&self) -> Hsla { rgba_alpha(0xFFFFFF, 0.12) }
+    pub fn toast_action_bg(&self, hovered: bool) -> Hsla { rgba_alpha(0xFFFFFF, if hovered { 0.28 } else { 0.16 }) }
+    pub fn qr_surface_bg(&self) -> Hsla { rgba_alpha(0xFFFFFF, 1.0) }
+    pub fn quick_note_circle_bg(&self) -> Hsla { rgba_alpha(0xFFFFFF, if self.is_dark { 0.08 } else { 0.56 }) }
+    /// `(backdrop, pill_bg, pill_hover_bg, pill_border, pill_fg)` for the dark fullscreen lightbox.
+    pub fn lightbox_palette(&self) -> (Hsla, Hsla, Hsla, Hsla, Hsla) {
+        (rgba_alpha(0x000000, 0.84), rgba_alpha(0x1C1C1E, 0.86), rgba_alpha(0x3A3A3C, 0.92), rgba_alpha(0xFFFFFF, 0.16), rgba_alpha(0xFFFFFF, 0.94))
+    }
+    pub fn card_bg_preset_swatch(&self, bg_id: &str, hex: u32) -> Hsla {
+        rgba_alpha(if bg_id == "default" && self.is_dark { 0x3A3A40 } else { hex }, 1.0)
+    }
+    pub fn quick_note_check_fg(&self, theme_id: QuickNoteThemeId) -> Hsla {
+        if matches!(theme_id, QuickNoteThemeId::Default | QuickNoteThemeId::Amber) && !self.is_dark {
+            rgba_alpha(0x1D1D1F, 0.92)
+        } else {
+            self.text_on_accent
         }
     }
 
@@ -449,12 +445,12 @@ impl MacHudPalette {
 
     pub fn type_badge_colors(&self, item_type: &str, code_language: Option<&str>) -> (Hsla, Hsla) {
         let (hex, bg_a) = if code_language.is_some() {
-            (if self.is_dark { 0xBF5AF2 } else { 0x7C3AED }, if self.is_dark { 0.16 } else { 0.10 })
+            (if self.is_dark { 0xA78BFA } else { 0x6D5BD0 }, if self.is_dark { 0.14 } else { 0.09 })
         } else {
             match item_type {
-                "link" => (if self.is_dark { 0x0A84FF } else { 0x007AFF }, if self.is_dark { 0.16 } else { 0.10 }),
-                "image" => (if self.is_dark { 0x30D158 } else { 0x16A34A }, if self.is_dark { 0.15 } else { 0.10 }),
-                "file" => (if self.is_dark { 0xFF9F0A } else { 0xD97706 }, if self.is_dark { 0.15 } else { 0.10 }),
+                "link" => (if self.is_dark { 0x389BFF } else { 0x0B6BCB }, if self.is_dark { 0.14 } else { 0.09 }),
+                "image" => (if self.is_dark { 0x4ADE80 } else { 0x2E8B57 }, if self.is_dark { 0.13 } else { 0.09 }),
+                "file" => (if self.is_dark { 0xFBBF24 } else { 0xB4690E }, if self.is_dark { 0.13 } else { 0.09 }),
                 _ => return (self.icon_circle_bg, self.text_tertiary),
             }
         };

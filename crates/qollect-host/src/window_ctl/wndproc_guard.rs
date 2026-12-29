@@ -5,16 +5,14 @@ use super::REGISTERED_HUD_HWND;
 mod hud_wndproc_guard {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{LazyLock, OnceLock};
+    use std::sync::LazyLock;
 
     use parking_lot::Mutex;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND,
-        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+        DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     };
-    use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn,
     };
@@ -48,69 +46,9 @@ mod hud_wndproc_guard {
         USES_WIN10_RGN_ROUNDING.load(Ordering::Relaxed)
     }
 
-    fn windows_build_number() -> u32 {
-        static BUILD: OnceLock<u32> = OnceLock::new();
-        *BUILD.get_or_init(|| {
-            #[repr(C)]
-            struct OsVersionInfoExW {
-                dw_os_version_info_size: u32,
-                dw_major_version: u32,
-                dw_minor_version: u32,
-                dw_build_number: u32,
-                dw_platform_id: u32,
-                sz_csd_version: [u16; 128],
-                w_service_pack_major: u16,
-                w_service_pack_minor: u16,
-                w_suite_mask: u16,
-                w_product_type: u8,
-                w_reserved: u8,
-            }
-            let mut info = OsVersionInfoExW {
-                dw_os_version_info_size: std::mem::size_of::<OsVersionInfoExW>() as u32,
-                dw_major_version: 0,
-                dw_minor_version: 0,
-                dw_build_number: 0,
-                dw_platform_id: 0,
-                sz_csd_version: [0; 128],
-                w_service_pack_major: 0,
-                w_service_pack_minor: 0,
-                w_suite_mask: 0,
-                w_product_type: 0,
-                w_reserved: 0,
-            };
-            let status = unsafe {
-                use windows::core::{s, w};
-                use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-                let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
-                    return 0;
-                };
-                let Some(proc_addr) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
-                    return 0;
-                };
-                let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoExW) -> i32 =
-                    std::mem::transmute(proc_addr);
-                rtl_get_version(&raw mut info)
-            };
-            if status == 0 {
-                info.dw_build_number
-            } else {
-                0
-            }
-        })
-    }
-
-    fn experimental_acrylic_env_enabled() -> bool {
-        std::env::var("QOLLECT_EXPERIMENTAL_ACRYLIC")
-            .ok()
-            .is_some_and(|v| {
-                let t = v.trim();
-                t == "1" || t.eq_ignore_ascii_case("true")
-            })
-    }
-
     /// Apply smooth rounded corners on both Windows 11 (native DWM `DWMWCP_ROUND` + `DWMWA_COLOR_NONE`
-    /// + synced `DWMWA_USE_IMMERSIVE_DARK_MODE`, plus opt-in Build >= 22621 experimental Acrylic)
-    /// and Windows 10 (DPI-scaled `CreateRoundRectRgn` aligned to exact client bounds).
+    /// + synced `DWMWA_USE_IMMERSIVE_DARK_MODE`) and Windows 10 (DPI-scaled `CreateRoundRectRgn`
+    /// aligned to exact client bounds).
     pub(super) unsafe fn apply_rounded_corners(hwnd: HWND, is_dark: bool, track_hud_mode: bool) {
         let pref = DWMWCP_ROUND;
         let dwm_ok = DwmSetWindowAttribute(
@@ -139,25 +77,6 @@ mod hud_wndproc_guard {
                 (&raw const color_none).cast(),
                 std::mem::size_of_val(&color_none) as u32,
             );
-            if super::should_enable_win11_acrylic(
-                windows_build_number(),
-                experimental_acrylic_env_enabled(),
-            ) {
-                let margins = MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
-                };
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-                let backdrop = DWMSBT_TRANSIENTWINDOW;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_SYSTEMBACKDROP_TYPE,
-                    (&raw const backdrop).cast(),
-                    std::mem::size_of_val(&backdrop) as u32,
-                );
-            }
             return;
         }
 
@@ -456,15 +375,6 @@ pub fn register_hud_hwnd_and_install_guard(raw_hwnd: usize) {
     hud_wndproc_guard::install(raw_hwnd);
     #[cfg(not(target_os = "windows"))]
     REGISTERED_HUD_HWND.store(raw_hwnd, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Minimum Windows 11 build (22H2) required for `DWMWA_SYSTEMBACKDROP_TYPE` (`DWMSBT_TRANSIENTWINDOW`).
-pub const WIN11_22H2_MIN_BUILD: u32 = 22621;
-
-/// Pure gate controlling the opt-in Win11 22H2+ System Acrylic prototype.
-/// Strictly disabled on Win10, Win11 21H2, and whenever `QOLLECT_EXPERIMENTAL_ACRYLIC` is unset.
-pub fn should_enable_win11_acrylic(build_number: u32, env_enabled: bool) -> bool {
-    env_enabled && build_number >= WIN11_22H2_MIN_BUILD
 }
 
 /// Apply Win32 rounded corners + soft border tint to any GPUI window HWND (HUD or Settings).

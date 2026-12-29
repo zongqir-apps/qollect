@@ -1,429 +1,17 @@
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
-use std::time::Duration;
-use thiserror::Error;
+pub mod config;
+mod prompts;
 
-// System prompts configuration (embedded in EXE)
-const SYSTEM_PROMPTS_JSON: &str = include_str!("../../prompts/ai_tag_generation.json");
-const MAX_AI_TAGS: usize = 20;
+pub use config::{AIConfig, AICredentials, AIError, AIProvider, validate_ai_base_url};
+pub use prompts::get_system_prompt;
+
+use prompts::parse_ai_tag_output;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
 const MAX_AI_TAG_RESPONSE_TOKENS: u32 = 280;
 const AI_REQUEST_MAX_ATTEMPTS: u32 = 3;
 const MAX_AI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSLATE_INPUT_CHARS: usize = 12_000;
-
-/// Validate an AI OpenAI-compatible base URL via the shared HTTP validator.
-pub fn validate_ai_base_url(raw: &str) -> Result<String, AIError> {
-    crate::http_client::validate_endpoint_url(raw, true).map_err(AIError::ConfigError)
-}
-
-fn is_placeholder_ai_token(value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "" | "none" | "null" | "n/a" | "na" | "无")
-}
-
-fn parse_ai_tag_output(raw_text: &str) -> (Vec<String>, Option<String>, Option<String>, Vec<String>) {
-    let normalized_lines: Vec<&str> = raw_text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("```"))
-        .collect();
-
-    let mut code_language: Option<String> = None;
-    let mut ai_title: Option<String> = None;
-    let mut ai_queries: Vec<String> = Vec::new();
-    let mut tag_lines: Vec<String> = Vec::new();
-    let mut fallback_lines: Vec<String> = Vec::new();
-    let mut saw_structured_field = false;
-    let mut expecting_tags_continuation = false;
-
-    for line in normalized_lines {
-        if let Some(lang_val) = strip_prefixed_value(line, "LANG") {
-            saw_structured_field = true;
-            expecting_tags_continuation = false;
-            if code_language.is_none() {
-                code_language =
-                    normalize_optional_text(Some(lang_val)).map(|lang| lang.to_lowercase());
-            }
-            continue;
-        }
-        if let Some(title_val) = strip_prefixed_value(line, "TITLE") {
-            saw_structured_field = true;
-            expecting_tags_continuation = false;
-            if ai_title.is_none() {
-                ai_title = normalize_optional_text(Some(title_val));
-            }
-            continue;
-        }
-
-        if let Some(queries_part) = strip_prefixed_value(line, "QUERIES") {
-            saw_structured_field = true;
-            expecting_tags_continuation = false;
-            let clean = queries_part.trim();
-            if !is_placeholder_ai_token(clean) {
-                ai_queries = clean
-                    .split(&['|', ';', '；', '\n'][..])
-                    .map(|s| {
-                        s.trim()
-                            .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '-'))
-                            .to_string()
-                    })
-                    .filter(|s| !is_placeholder_ai_token(s))
-                    .collect();
-            }
-            continue;
-        }
-
-        if let Some(tags_part) = strip_prefixed_value(line, "TAGS") {
-            saw_structured_field = true;
-            let clean = tags_part.trim();
-            if clean.is_empty() {
-                expecting_tags_continuation = true;
-            } else {
-                expecting_tags_continuation = false;
-                if !is_placeholder_ai_token(clean) {
-                    tag_lines.push(clean.to_string());
-                }
-            }
-            continue;
-        }
-
-        if expecting_tags_continuation {
-            // Stay in continuation mode for multi-line bullet lists (`TAGS:\n- rust\n- tauri`)
-            // until another recognized header is encountered; exit after a plain non-bullet line.
-            let is_bullet_line = line.starts_with("- ")
-                || line.starts_with("* ")
-                || line.starts_with("• ");
-            if !is_bullet_line {
-                expecting_tags_continuation = false;
-            }
-            if !is_placeholder_ai_token(line) {
-                tag_lines.push(line.to_string());
-            }
-            continue;
-        }
-
-        if !saw_structured_field {
-            fallback_lines.push(line.to_string());
-        }
-    }
-
-    if !saw_structured_field {
-        tag_lines = fallback_lines;
-    }
-
-    let tags_text: String = tag_lines.join("\n");
-    let mut seen = HashSet::new();
-    let tags: Vec<String> = tags_text
-        .split(&[',', '\u{ff0c}', '\n'][..])
-        .map(|s| {
-            s.trim()
-                .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '-'))
-                .to_string()
-        })
-        .filter(|s| {
-            !is_placeholder_ai_token(s)
-                && strip_prefixed_value(s, "LANG").is_none()
-                && strip_prefixed_value(s, "TITLE").is_none()
-                && strip_prefixed_value(s, "QUERIES").is_none()
-                && strip_prefixed_value(s, "TAGS").is_none()
-        })
-        .filter(|s| seen.insert(s.to_lowercase()))
-        .take(MAX_AI_TAGS)
-        .collect();
-
-    (tags, code_language, ai_title, ai_queries)
-}
-
-#[derive(Debug, Deserialize)]
-struct SystemPrompts {
-    #[serde(rename = "zh-CN")]
-    zh_cn: PromptConfig,
-    #[serde(rename = "en-US")]
-    en_us: PromptConfig,
-}
-
-#[derive(Debug, Deserialize)]
-struct PromptConfig {
-    system_prompt: String,
-}
-
-// Lazy load system prompts
-static SYSTEM_PROMPTS: LazyLock<SystemPrompts> = LazyLock::new(|| {
-    serde_json::from_str(SYSTEM_PROMPTS_JSON).expect("Failed to parse system prompts JSON")
-});
-
-/// Get system prompt (by language)
-pub fn get_system_prompt(language: &str) -> &'static str {
-    match language {
-        "zh-CN" | "zh" => &SYSTEM_PROMPTS.zh_cn.system_prompt,
-        "en-US" | "en" => &SYSTEM_PROMPTS.en_us.system_prompt,
-        _ => &SYSTEM_PROMPTS.zh_cn.system_prompt, // Default to Chinese
-    }
-}
-
-fn strip_prefixed_value<'a>(value: &'a str, key: &str) -> Option<&'a str> {
-    let key = key.trim_end_matches(':');
-    // Strip common markdown list/heading prefixes (`- `, `* `, `• `, `**`)
-    let mut s = value.trim();
-    loop {
-        if let Some(rest) = s
-            .strip_prefix("- ")
-            .or_else(|| s.strip_prefix("* "))
-            .or_else(|| s.strip_prefix("• "))
-        {
-            s = rest.trim_start();
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("**") {
-            s = rest.trim_start();
-            continue;
-        }
-        break;
-    }
-
-    let s_bytes = s.as_bytes();
-    let key_bytes = key.as_bytes();
-    if s_bytes.len() < key_bytes.len()
-        || !s_bytes[..key_bytes.len()].eq_ignore_ascii_case(key_bytes)
-    {
-        return None;
-    }
-
-    let mut rest = &s[key_bytes.len()..];
-    // Allow optional closing bold markers before the colon (e.g. `**TITLE**: foo` or `**TITLE:** foo`)
-    rest = rest.trim_start();
-    if let Some(after_bold) = rest.strip_prefix("**") {
-        rest = after_bold.trim_start();
-    }
-    let rest = rest
-        .strip_prefix(':')
-        .or_else(|| rest.strip_prefix('：'))?;
-    let mut cleaned = rest.trim();
-    if let Some(after_bold) = cleaned.strip_prefix("**") {
-        cleaned = after_bold.trim();
-    }
-    if let Some(before_bold) = cleaned.strip_suffix("**") {
-        cleaned = before_bold.trim();
-    }
-    Some(cleaned)
-}
-
-fn normalize_optional_text(value: Option<&str>) -> Option<String> {
-    let normalized = value.unwrap_or("").trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-    if is_placeholder_ai_token(normalized) {
-        None
-    } else {
-        Some(normalized.to_string())
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum AIError {
-    #[error("HTTP request failed: {0}")]
-    RequestError(#[from] reqwest::Error),
-    #[error("API error: {0}")]
-    ApiError(String),
-    #[error("Invalid configuration: {0}")]
-    ConfigError(String),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub enum AIProvider {
-    SiliconFlow,
-    Volcano,
-    Alibaba,
-    OpenAI,
-    Gemini,
-    Custom { name: String, base_url: String },
-}
-
-impl AIProvider {
-    pub fn base_url(&self) -> &str {
-        match self {
-            AIProvider::SiliconFlow => "https://api.siliconflow.cn/v1",
-            AIProvider::Volcano => "https://ark.cn-beijing.volces.com/api/v3",
-            AIProvider::Alibaba => "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            AIProvider::OpenAI => "https://api.openai.com/v1",
-            AIProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
-            AIProvider::Custom { base_url, .. } => base_url,
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            AIProvider::SiliconFlow => "SiliconFlow",
-            AIProvider::Volcano => "Volcano",
-            AIProvider::Alibaba => "Alibaba",
-            AIProvider::OpenAI => "OpenAI",
-            AIProvider::Gemini => "Gemini",
-            AIProvider::Custom { name, .. } => name,
-        }
-    }
-
-    /// Get available models for this provider (fallback list)
-    pub fn available_models(&self) -> Vec<String> {
-        match self {
-            AIProvider::SiliconFlow => vec![
-                "Qwen/Qwen2.5-7B-Instruct".to_string(),
-                "Qwen/Qwen2.5-14B-Instruct".to_string(),
-                "Qwen/Qwen2.5-32B-Instruct".to_string(),
-                "Qwen/Qwen2.5-72B-Instruct".to_string(),
-                "deepseek-ai/DeepSeek-V2.5".to_string(),
-                "THUDM/glm-4-9b-chat".to_string(),
-            ],
-            AIProvider::Volcano => vec![
-                "doubao-seed-1-8-251228".to_string(),
-                "ep-20250101-xxxxx".to_string(),
-            ],
-            AIProvider::Alibaba => vec![
-                "qwen-turbo".to_string(),
-                "qwen-plus".to_string(),
-                "qwen-max".to_string(),
-                "qwen-max-longcontext".to_string(),
-            ],
-            AIProvider::OpenAI => vec![
-                "gpt-4o".to_string(),
-                "gpt-4o-mini".to_string(),
-                "gpt-4-turbo".to_string(),
-                "gpt-3.5-turbo".to_string(),
-            ],
-            AIProvider::Gemini => vec![
-                "gemini-2.0-flash".to_string(),
-                "gemini-1.5-flash".to_string(),
-                "gemini-1.5-pro".to_string(),
-            ],
-            AIProvider::Custom { .. } => vec![
-                "gpt-3.5-turbo".to_string(),
-                "gpt-4".to_string(),
-                "gpt-4-turbo".to_string(),
-            ],
-        }
-    }
-
-    /// Get default model
-    pub fn default_model(&self) -> String {
-        match self {
-            AIProvider::SiliconFlow => "Qwen/Qwen2.5-7B-Instruct".to_string(),
-            AIProvider::Volcano => "doubao-seed-1-8-251228".to_string(),
-            AIProvider::Alibaba => "qwen-turbo".to_string(),
-            AIProvider::OpenAI => "gpt-4o-mini".to_string(),
-            AIProvider::Gemini => "gemini-2.0-flash".to_string(),
-            AIProvider::Custom { .. } => "gpt-3.5-turbo".to_string(),
-        }
-    }
-}
-
-/// AI 供应商的凭证信息
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AICredentials {
-    pub api_key: String,
-    pub model: String,
-}
-
-impl AICredentials {
-    pub fn new(api_key: String, model: String) -> Self {
-        Self { api_key, model }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AIConfig {
-    pub current_provider: AIProvider,
-    pub credentials: HashMap<String, AICredentials>, // key 是 provider 的字符串表示
-    pub enabled: bool,
-    #[serde(default)]
-    pub custom_prompt: Option<String>, // 用户自定义提示词（未来功能）
-}
-
-impl AIConfig {
-    /// 获取当前供应商的凭证
-    pub fn get_current_credentials(&self) -> Option<&AICredentials> {
-        self.credentials
-            .get(&self.provider_key(&self.current_provider))
-    }
-
-    /// 获取当前供应商的 API Key
-    pub fn get_current_api_key(&self) -> String {
-        self.get_current_credentials()
-            .map(|c| c.api_key.clone())
-            .unwrap_or_default()
-    }
-
-    /// 获取当前供应商的模型
-    pub fn get_current_model(&self) -> String {
-        self.get_current_credentials()
-            .map(|c| c.model.clone())
-            .unwrap_or_else(|| self.current_provider.default_model())
-    }
-
-    /// 设置当前供应商的凭证
-    pub fn set_current_credentials(&mut self, api_key: String, model: String) {
-        let key = self.provider_key(&self.current_provider);
-        self.credentials
-            .insert(key, AICredentials::new(api_key, model));
-    }
-
-    /// 生成供应商的唯一键
-    fn provider_key(&self, provider: &AIProvider) -> String {
-        match provider {
-            AIProvider::SiliconFlow => "siliconflow".to_string(),
-            AIProvider::Volcano => "volcano".to_string(),
-            AIProvider::Alibaba => "alibaba".to_string(),
-            AIProvider::OpenAI => "openai".to_string(),
-            AIProvider::Gemini => "gemini".to_string(),
-            AIProvider::Custom { name, .. } => format!("custom_{}", name),
-        }
-    }
-}
-
-impl Default for AIConfig {
-    fn default() -> Self {
-        Self {
-            current_provider: AIProvider::SiliconFlow,
-            credentials: HashMap::new(),
-            enabled: false,
-            custom_prompt: None,
-        }
-    }
-}
-
-// 用于反序列化旧格式配置的临时结构
-#[derive(Debug, Deserialize)]
-struct LegacyAIConfig {
-    provider: AIProvider,
-    api_key: String,
-    model: String,
-    enabled: bool,
-}
-
-impl AIConfig {
-    /// 从旧格式配置迁移
-    pub fn from_legacy(json_str: &str) -> Result<Self, serde_json::Error> {
-        // 尝试解析为新格式
-        if let Ok(config) = serde_json::from_str::<AIConfig>(json_str) {
-            return Ok(config);
-        }
-
-        // 如果失败，尝试解析为旧格式并迁移
-        let legacy: LegacyAIConfig = serde_json::from_str(json_str)?;
-
-        let mut config = AIConfig {
-            current_provider: legacy.provider.clone(),
-            credentials: HashMap::new(),
-            enabled: legacy.enabled,
-            custom_prompt: None,
-            ..Default::default()
-        };
-
-        // 将旧的 api_key 和 model 迁移到 credentials
-        if !legacy.api_key.is_empty() {
-            config.set_current_credentials(legacy.api_key, legacy.model);
-        }
-
-        Ok(config)
-    }
-}
 
 #[derive(Debug, Serialize)]
 struct ChatMessage {
@@ -695,14 +283,12 @@ impl AIService {
             let error_text =
                 crate::http_client::read_response_text_bounded(response, 64 * 1024).await?;
             eprintln!("[AI] request failed with status {}", status);
-            let formatted =
-                extract_api_error_from_body(&error_text, true).unwrap_or(error_text);
+            let formatted = extract_api_error_from_body(&error_text, true).unwrap_or(error_text);
             return Err(AIError::ApiError(formatted));
         }
 
         let response_text =
-            crate::http_client::read_response_text_bounded(response, MAX_AI_RESPONSE_BYTES)
-                .await?;
+            crate::http_client::read_response_text_bounded(response, MAX_AI_RESPONSE_BYTES).await?;
         println!("[AI] response size: {} bytes", response_text.len());
 
         let chat_response = parse_chat_response(&response_text)?;
@@ -754,8 +340,7 @@ impl AIService {
             .await?;
 
         let status = response.status();
-        let body =
-            crate::http_client::read_response_text_bounded(response, 256 * 1024).await?;
+        let body = crate::http_client::read_response_text_bounded(response, 256 * 1024).await?;
         if !status.is_success() {
             let formatted = extract_api_error_from_body(&body, true).unwrap_or(body);
             return Err(AIError::ApiError(format!("HTTP {}: {}", status, formatted)));
@@ -814,14 +399,12 @@ impl AIService {
         if !response.status().is_success() {
             let error_text =
                 crate::http_client::read_response_text_bounded(response, 64 * 1024).await?;
-            let formatted =
-                extract_api_error_from_body(&error_text, true).unwrap_or(error_text);
+            let formatted = extract_api_error_from_body(&error_text, true).unwrap_or(error_text);
             return Err(AIError::ApiError(formatted));
         }
 
         let response_text =
-            crate::http_client::read_response_text_bounded(response, MAX_AI_RESPONSE_BYTES)
-                .await?;
+            crate::http_client::read_response_text_bounded(response, MAX_AI_RESPONSE_BYTES).await?;
         let chat_response = parse_chat_response(&response_text)?;
 
         let output = chat_response

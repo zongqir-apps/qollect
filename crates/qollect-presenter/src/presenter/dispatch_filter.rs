@@ -16,7 +16,7 @@ impl QollectPresenter {
         state: &mut PresenterState,
         effects: &mut Vec<ShellEffect>,
         action: PresenterAction,
-    ) -> Result<(), String> {
+    ) -> crate::error::PresenterResult<()> {
         match action {
             PresenterAction::Initialize => {
                 let ui_prefs = load_ui_layout_prefs(self.manager.data_dir());

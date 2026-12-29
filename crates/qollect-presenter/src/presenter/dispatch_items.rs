@@ -1,6 +1,8 @@
 use qollect_core::core::models::{ClipboardItem, WindowMetadata};
 
 use crate::actions::{PresenterAction, ShellEffect, UndoAction};
+use crate::error::{PresenterError, PresenterResult};
+use crate::i18n::{self, Locale, errors::ErrorMessageKey};
 use crate::model::SurfaceMode;
 
 use super::projection::{
@@ -15,7 +17,7 @@ impl QollectPresenter {
         state: &mut PresenterState,
         effects: &mut Vec<ShellEffect>,
         action: PresenterAction,
-    ) -> Result<(), String> {
+    ) -> PresenterResult<()> {
         match action {
             PresenterAction::OpenQuickNoteById { item_id } => {
                 if let Some(idx) = state.raw_items.iter().position(|it| it.id == item_id) {
@@ -52,7 +54,7 @@ impl QollectPresenter {
                     self.manager
                         .toggle_favorite(&target_id)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::storage)?;
                     if let Some((idx, true)) = was_fav_in_collection {
                         if !state.active_filter().has_committed_user_filters()
                             && !state
@@ -69,7 +71,7 @@ impl QollectPresenter {
                     }
                     if was_fav {
                         effects.push(ShellEffect::UndoToast {
-                            message: "已取消收藏".to_string(),
+                            message: i18n::toasts::unfavorited(Locale::from_tag(&state.language)),
                             undo: UndoAction::RestoreFavorite(vec![target_id]),
                         });
                     }
@@ -87,7 +89,7 @@ impl QollectPresenter {
                     .manager
                     .soft_delete_item(&item_id)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(PresenterError::storage)?;
                 state.selected_ids.retain(|id| id != &item_id);
                 state.session_unfavorited_ids.retain(|(id, _)| id != &item_id);
                 state.cached_full_focused = None;
@@ -102,7 +104,7 @@ impl QollectPresenter {
                 }
                 if deleted {
                     effects.push(ShellEffect::UndoToast {
-                        message: "已删除".to_string(),
+                        message: i18n::toasts::deleted(Locale::from_tag(&state.language)),
                         undo: UndoAction::RestoreDeleted(vec![item_id]),
                     });
                 }
@@ -131,11 +133,10 @@ impl QollectPresenter {
                         }
                     }
                     effects.push(ShellEffect::ToastFeedback {
-                        message: if restored_ids.len() == 1 {
-                            "已撤销删除".to_string()
-                        } else {
-                            format!("已恢复 {} 条记录", restored_ids.len())
-                        },
+                        message: i18n::toasts::restored_many(
+                            Locale::from_tag(&state.language),
+                            restored_ids.len(),
+                        ),
                     });
                     self.publish_snapshot(state).await;
                 }
@@ -150,11 +151,11 @@ impl QollectPresenter {
                     self.manager
                         .update_item(&full)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::storage)?;
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(state, true).await?;
                     effects.push(ShellEffect::ToastFeedback {
-                        message: "已保存修改".to_string(),
+                        message: i18n::toasts::saved_edit(Locale::from_tag(&state.language)),
                     });
                     self.publish_snapshot(state).await;
                 }
@@ -169,7 +170,7 @@ impl QollectPresenter {
                             .manager
                             .soft_delete_item(&id)
                             .await
-                            .map_err(|e| e.to_string())?
+                            .map_err(PresenterError::storage)?
                         {
                             deleted_ids.push(id.clone());
                         }
@@ -179,7 +180,10 @@ impl QollectPresenter {
                     self.reload_stream_into_state(state, true).await?;
                     if !deleted_ids.is_empty() {
                         effects.push(ShellEffect::UndoToast {
-                            message: format!("已删除 {} 条记录", deleted_ids.len()),
+                            message: i18n::toasts::deleted_many(
+                                Locale::from_tag(&state.language),
+                                deleted_ids.len(),
+                            ),
                             undo: UndoAction::RestoreDeleted(deleted_ids),
                         });
                     }
@@ -190,7 +194,7 @@ impl QollectPresenter {
                         .manager
                         .soft_delete_item(&target_id)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::storage)?;
                     state
                         .session_unfavorited_ids
                         .retain(|(uid, _)| uid != &target_id);
@@ -203,7 +207,7 @@ impl QollectPresenter {
                     }
                     if deleted {
                         effects.push(ShellEffect::UndoToast {
-                            message: "已删除".to_string(),
+                            message: i18n::toasts::deleted(Locale::from_tag(&state.language)),
                             undo: UndoAction::RestoreDeleted(vec![target_id]),
                         });
                     }
@@ -238,7 +242,7 @@ impl QollectPresenter {
                     self.manager
                         .insert_item(&item)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::storage)?;
                     if auto_favorite {
                         let _ = self.manager.set_favorite(&item.id, true).await;
                     }
@@ -248,9 +252,9 @@ impl QollectPresenter {
                     state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
                     effects.push(ShellEffect::ToastFeedback {
                         message: if auto_favorite {
-                            "已保存到收藏夹".to_string()
+                            i18n::toasts::saved_quick_note_favorite(Locale::from_tag(&state.language))
                         } else {
-                            "已保存快捷记录".to_string()
+                            i18n::toasts::saved_quick_note(Locale::from_tag(&state.language))
                         },
                     });
                     self.publish_snapshot(state).await;
@@ -267,7 +271,7 @@ impl QollectPresenter {
                 self.manager
                     .update_item_metadata_only(&item_id, &next_metadata)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(PresenterError::storage)?;
                 state.cached_full_focused = None;
                 self.reload_stream_into_state(state, true).await?;
                 self.publish_snapshot(state).await;
@@ -283,7 +287,7 @@ impl QollectPresenter {
                 self.manager
                     .update_item(&full)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(PresenterError::storage)?;
                 state.cached_full_focused = None;
                 self.reload_stream_into_state(state, true).await?;
                 self.publish_snapshot(state).await;
@@ -303,14 +307,19 @@ impl QollectPresenter {
                 } else {
                     Some(
                         serde_json::to_string(&normalized_tags)
-                            .map_err(|e| format!("Failed to serialize tags: {e}"))?,
+                            .map_err(|e| {
+                                PresenterError::validation_detail(
+                                    ErrorMessageKey::SerializationFailed,
+                                    e,
+                                )
+                            })?,
                     )
                 };
                 full.content_updated = false;
                 self.manager
                     .update_item(&full)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(PresenterError::storage)?;
                 state.cached_full_focused = None;
                 self.reload_stream_into_state(state, true).await?;
                 self.publish_snapshot(state).await;
@@ -376,14 +385,12 @@ impl QollectPresenter {
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(state, true).await?;
                     effects.push(ShellEffect::ToastFeedback {
-                        message: if failed > 0 {
-                            format!(
-                                "已为 {updated} 条内容追加 {} 个标签（{failed} 条更新失败）",
-                                to_add.len()
-                            )
-                        } else {
-                            format!("已为 {updated} 条内容追加 {} 个标签", to_add.len())
-                        },
+                        message: i18n::toasts::tags_appended(
+                            Locale::from_tag(&state.language),
+                            updated,
+                            to_add.len(),
+                            failed,
+                        ),
                     });
                     self.publish_snapshot(state).await;
                 }
@@ -410,25 +417,22 @@ impl QollectPresenter {
                     let count = changed_ids.len();
                     state.cached_full_focused = None;
                     self.reload_stream_into_state(state, true).await?;
+                    let locale = Locale::from_tag(&state.language);
                     if !favorite && count > 0 {
                         effects.push(ShellEffect::UndoToast {
-                            message: if count == 1 {
-                                "已取消收藏".to_string()
-                            } else {
-                                format!("已批量取消收藏 {count} 条内容")
-                            },
+                            message: i18n::toasts::batch_unfavorited(locale, count),
                             undo: UndoAction::RestoreFavorite(changed_ids),
                         });
                     } else {
                         effects.push(ShellEffect::ToastFeedback {
                             message: if count == 0 {
                                 if favorite {
-                                    "所选条目已在收藏夹中".to_string()
+                                    i18n::toasts::already_all_favorited(locale)
                                 } else {
-                                    "所选条目均未收藏".to_string()
+                                    i18n::toasts::none_favorited(locale)
                                 }
                             } else {
-                                format!("已批量收藏 {count} 条内容")
+                                i18n::toasts::batch_favorited(locale, count)
                             },
                         });
                     }
@@ -464,7 +468,7 @@ impl QollectPresenter {
                         self.manager
                             .insert_item(&item)
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(PresenterError::storage)?;
                         let _ = self.manager.set_favorite(&item.id, true).await;
                         state.selected_ids.clear();
                         state.cached_full_focused = None;
@@ -472,15 +476,105 @@ impl QollectPresenter {
                         state.focused_index = (!state.raw_items.is_empty()).then_some(0);
                         state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
                         effects.push(ShellEffect::ToastFeedback {
-                            message: format!("已将 {count} 条内容合并保存为收藏笔记"),
+                            message: i18n::toasts::merged_saved_favorite(
+                                Locale::from_tag(&state.language),
+                                count,
+                            ),
                         });
                         self.publish_snapshot(state).await;
                     } else {
                         effects.push(ShellEffect::ToastFeedback {
-                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                            message: i18n::toasts::no_mergeable_content(Locale::from_tag(
+                                &state.language,
+                            )),
                         });
                     }
                 }
+            }
+
+            PresenterAction::SaveEmailRelayConfig { config } => {
+                let locale = Locale::from_tag(&state.language);
+                let mut resolved = config;
+                let stored = self
+                    .manager
+                    .load_email_relay_config()
+                    .await
+                    .unwrap_or_default();
+                resolved.resolve_password_with_stored(&stored.password);
+                resolved
+                    .validate()
+                    .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
+                self.manager
+                    .save_email_relay_config(&resolved)
+                    .await
+                    .map_err(|e| {
+                        PresenterError::validation_detail(ErrorMessageKey::EmailConfigSaveFailed, e)
+                    })?;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: i18n::email::email_text(locale).saved_config.to_string(),
+                });
+                self.publish_snapshot(state).await;
+            }
+
+            PresenterAction::TestEmailRelayConnection {
+                config,
+                test_recipient,
+            } => {
+                let mut resolved = config;
+                let stored = self
+                    .manager
+                    .load_email_relay_config()
+                    .await
+                    .unwrap_or_default();
+                resolved.resolve_password_with_stored(&stored.password);
+                resolved
+                    .validate_connection_fields()
+                    .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
+                let msg = qollect_core::email::EmailService::test_connection(
+                    &resolved,
+                    test_recipient,
+                )
+                .await
+                .map_err(|e| {
+                    PresenterError::validation_detail(ErrorMessageKey::EmailTestFailed, e)
+                })?;
+                effects.push(ShellEffect::ToastFeedback { message: msg });
+            }
+
+            PresenterAction::SendItemEmail {
+                item_id,
+                recipients,
+                custom_subject,
+                body_note,
+            } => {
+                let locale = Locale::from_tag(&state.language);
+                let cfg = self
+                    .manager
+                    .load_email_relay_config()
+                    .await
+                    .map_err(|e| {
+                        PresenterError::validation_detail(ErrorMessageKey::EmailConfigLoadFailed, e)
+                    })?;
+                if !cfg.enabled {
+                    return Err(PresenterError::validation(
+                        ErrorMessageKey::EmailRelayDisabled,
+                        None,
+                    ));
+                }
+                let full = self.resolve_full_item_by_id(&state, &item_id).await?;
+                let sent_to = qollect_core::email::EmailService::send_item(
+                    &cfg,
+                    &full,
+                    self.manager.image_dir(),
+                    recipients,
+                    custom_subject,
+                    body_note,
+                )
+                .await
+                .map_err(PresenterError::network)?;
+                effects.push(ShellEffect::ToastFeedback {
+                    message: i18n::email::sent_to(locale, &sent_to),
+                });
             }
 
             PresenterAction::RequestQuickNote => {

@@ -25,6 +25,10 @@ use crate::settings::SettingsRuntimeHandles;
 pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
 pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(180);
 pub const WORKING_SET_EMPTY_IDLE_DELAY: Duration = Duration::from_secs(3600);
+pub const MIN_NORMAL_WIDTH_PX: f32 = 360.0;
+pub const MAX_NORMAL_WIDTH_PX: f32 = 760.0;
+pub const MIN_NORMAL_HEIGHT_PX: f32 = 400.0;
+pub const MAX_NORMAL_HEIGHT_PX: f32 = 900.0;
 
 /// Window pixel dimensions `(width, height)` for each HUD density mode:
 /// - `Mini`: exact legacy compact dimensions (`320x450`, matching `windowLayoutStorage.js`)
@@ -140,11 +144,27 @@ impl NativeShellHost {
         let (default_w, default_h) = window_size_for_density(density);
         let cur_w = f32::from(vp.width);
         let cur_h = f32::from(vp.height);
-        let (win_w, win_h) = if cur_w >= 290.0 && cur_h >= 340.0 {
-            (cur_w, cur_h)
-        } else {
-            window.resize(size(px(default_w), px(default_h)));
-            (default_w, default_h)
+        let (win_w, win_h) = match density {
+            WindowDensity::Mini => {
+                let (mw, mh) = window_size_for_density(WindowDensity::Mini);
+                if (cur_w - mw).abs() > 1.0 || (cur_h - mh).abs() > 1.0 {
+                    window.resize(size(px(mw), px(mh)));
+                }
+                (mw, mh)
+            }
+            WindowDensity::Normal => {
+                if cur_w >= 290.0 && cur_h >= 340.0 {
+                    let cw = cur_w.clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX);
+                    let ch = cur_h.clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX);
+                    if (cur_w - cw).abs() > 1.0 || (cur_h - ch).abs() > 1.0 {
+                        window.resize(size(px(cw), px(ch)));
+                    }
+                    (cw, ch)
+                } else {
+                    window.resize(size(px(default_w), px(default_h)));
+                    (default_w, default_h)
+                }
+            }
         };
 
         let raw_hwnd = self.native_hwnd.load(Ordering::SeqCst);
@@ -476,29 +496,6 @@ pub fn attach_resident_daemon_coordinator(
                                 break;
                             }
                         }
-                        TrayDaemonEvent::ToggleDensity => {
-                            let res = cx.update_window(hud_window, |_, window, cx| {
-                                let Some(hud_entity) = hud_weak.upgrade() else {
-                                    return false;
-                                };
-                                hud_entity.update(cx, |view, cx| {
-                                    let target = match view.snapshot().density {
-                                        WindowDensity::Normal => WindowDensity::Mini,
-                                        WindowDensity::Mini => WindowDensity::Normal,
-                                    };
-                                    view.dispatch_intent(
-                                        PresenterAction::SetWindowDensity(target),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                                true
-                            });
-                            if !matches!(res, Ok(true)) {
-                                hud_missing = true;
-                                break;
-                            }
-                        }
                         TrayDaemonEvent::TogglePauseRecording => {
                             presenter_for_sync.toggle_pause();
                         }
@@ -537,7 +534,6 @@ pub fn attach_resident_daemon_coordinator(
                     hotkey_label: tray_daemon.current_hotkey_label(),
                     is_hud_visible: shell_host.is_window_visible(),
                     is_paused: presenter_for_sync.is_paused(),
-                    is_mini_density: snap.density == WindowDensity::Mini,
                     today_count: snap.today_count,
                     has_update: settings_handles
                         .as_ref()

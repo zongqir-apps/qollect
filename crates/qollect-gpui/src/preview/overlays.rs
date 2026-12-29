@@ -13,15 +13,15 @@ use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{Animation, AnimationExt as _, App, Context, Hsla, MouseButton, ObjectFit, WindowControlArea, div, ease_out_quint, img, px, rgba};
 use qollect_presenter::{
-    CardViewModel, ColorSwatch, PresenterAction, TransformContext, TransformRuleId,
-    resolve_matching_transforms,
+    CardViewModel, ColorSwatch, Locale, PresenterAction, TransformContext, TransformRuleId,
+    hud_text, resolve_matching_transforms,
 };
 
 use crate::hud_view::{ItemNoteInlineEditor, QollectHudView, QuickNoteModal};
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSaveQuickNote, HudSmartEscape};
 use crate::theme::{
     CARD_BG_PRESETS, MacHudPalette, QuickNoteThemeId, card_bg_swatch_check_color, lucide_icon,
-    rgba_alpha, text_tooltip,
+    text_tooltip,
 };
 
 impl QollectHudView {
@@ -33,6 +33,7 @@ impl QollectHudView {
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let h = hud_text(self.locale());
         let item_id_for_save = overlay.item_id.clone();
         let input_for_save = overlay.input.clone();
         let item_id_for_key = overlay.item_id.clone();
@@ -64,7 +65,7 @@ impl QollectHudView {
                 div().flex_1().min_w_0().h(px(22.)).flex().items_center().child(
                     Input::new(&overlay.input)
                         .id("hud-overlay-input")
-                        .aria_label("备注")
+                        .aria_label(h.aria_note)
                         .appearance(false)
                         .bordered(false)
                         .w_full(),
@@ -82,7 +83,7 @@ impl QollectHudView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .tooltip(text_tooltip("保存备注 (Enter / Ctrl+Enter)"))
+                    .tooltip(text_tooltip(h.tip_save_note))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |t, _, w, cx| {
                         cx.stop_propagation();
@@ -103,7 +104,7 @@ impl QollectHudView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .tooltip(text_tooltip("取消 (Esc)"))
+                    .tooltip(text_tooltip(h.tip_cancel_esc))
                     .hover(|s| s.bg(palette.hover_pill_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|t, _, w, cx| {
@@ -172,11 +173,7 @@ impl QollectHudView {
                 let is_active = active_norm == *bg_id;
                 let id_for_click = item_id.to_string();
                 let bg_for_click = (*bg_id).to_string();
-                let swatch_bg = if *bg_id == "default" && palette.is_dark {
-                    rgba_alpha(0x3A3A40, 1.0)
-                } else {
-                    rgba_alpha(*hex, 1.0)
-                };
+                let swatch_bg = palette.card_bg_preset_swatch(bg_id, *hex);
                 let check_fg = card_bg_swatch_check_color(bg_id, palette.is_dark);
                 div()
                     .id(("card-bg-dot", row_ix * 10 + c_ix))
@@ -213,6 +210,7 @@ impl QollectHudView {
         thumb_path: &str,
         palette: &MacHudPalette,
     ) -> gpui_kit::AnyElement {
+        let h = hud_text(self.locale());
         let fg_muted = palette.text_tertiary;
         let is_visible = self.snapshot.is_panel_visible;
         div()
@@ -241,7 +239,7 @@ impl QollectHudView {
                                 .justify_center()
                                 .text_size(px(12.))
                                 .text_color(fg_muted)
-                                .child("加载图片...")
+                                .child(h.overlay_loading_img)
                                 .into_any_element()
                         })
                         .with_fallback(move || {
@@ -252,7 +250,7 @@ impl QollectHudView {
                                 .justify_center()
                                 .text_size(px(12.))
                                 .text_color(fg_muted)
-                                .child("[图片]")
+                                .child(h.placeholder_image)
                                 .into_any_element()
                         }),
                 )
@@ -268,13 +266,14 @@ impl QollectHudView {
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let h = hud_text(self.locale());
         let (card_bg, card_fg, card_muted) = modal.theme.resolve(palette.is_dark, self.glass_opacity);
         let has_content = !modal.textarea.read(cx).value().trim().is_empty();
-        let circle_bg = if palette.is_dark { rgba_alpha(0xFFFFFF, 0.08) } else { rgba_alpha(0xFFFFFF, 0.56) };
+        let circle_bg = palette.quick_note_circle_bg();
         let header_title = if modal.editing_item_id.is_some() {
-            "编辑原文"
+            h.title_edit_raw
         } else {
-            "快捷记录 · 自动保存到收藏夹"
+            h.title_quick_note_fav
         };
         let circle_btn = |id: &'static str, icon: &'static str| {
             div()
@@ -331,7 +330,7 @@ impl QollectHudView {
                             .when(modal.editing_item_id.is_none(), |row| {
                                 row.child(
                                     circle_btn("btn-quick-note-palette", "palette")
-                                        .tooltip(text_tooltip("切换笔记颜色"))
+                                        .tooltip(text_tooltip(h.tip_switch_note_color))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             if let Some(m) = this.quick_note_modal.as_mut() {
@@ -343,7 +342,7 @@ impl QollectHudView {
                             })
                             .child(
                                 circle_btn("btn-quick-note-close", "x")
-                                    .tooltip(text_tooltip("关闭返回 (Esc)"))
+                                    .tooltip(text_tooltip(h.tip_close_esc))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.close_overlay(window, cx);
@@ -369,7 +368,7 @@ impl QollectHudView {
                     .justify_between()
                     .border_t_1()
                     .border_color(palette.hairline)
-                    .child(div().text_size(px(10.5)).text_color(card_muted).child("Ctrl+Enter 保存 · Enter 换行 · Esc 返回"))
+                    .child(div().text_size(px(10.5)).text_color(card_muted).child(h.quick_note_hint))
                     .child(
                         div()
                             .id("btn-quick-note-save")
@@ -391,7 +390,7 @@ impl QollectHudView {
                                 cx.stop_propagation();
                                 this.submit_quick_note_modal(window, cx);
                             }))
-                            .child("保存"),
+                            .child(h.btn_save),
                     ),
             )
             .when(modal.color_panel_open && modal.editing_item_id.is_none(), |overlay| {
@@ -412,11 +411,7 @@ impl QollectHudView {
                         .shadow(palette.drawer_shadows())
                         .children(QuickNoteThemeId::ALL.into_iter().map(|theme_id| {
                             let is_active = modal.theme == theme_id;
-                            let check_fg = if matches!(theme_id, QuickNoteThemeId::Default | QuickNoteThemeId::Amber) && !palette.is_dark {
-                                rgba_alpha(0x1D1D1F, 0.92)
-                            } else {
-                                palette.text_on_accent
-                            };
+                            let check_fg = palette.quick_note_check_fg(theme_id);
                             div()
                                 .id(("quick-note-dot", theme_id as usize))
                                 .test_support()
@@ -481,13 +476,105 @@ pub(crate) fn quick_transforms_for_card(
         .collect()
 }
 
-pub(crate) fn render_rich_card_body(
-    card: &CardViewModel,
-    fallback: &str,
+pub(crate) fn render_date_group_header(
+    ix: usize,
+    bucket: qollect_presenter::TimelineBucket,
+    locale: Locale,
+    palette: &MacHudPalette,
+) -> gpui_kit::AnyElement {
+    h_flex()
+        .id(("hud-date-group", ix))
+        .test_support()
+        .w_full()
+        .h(px(22.))
+        .px(px(14.))
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .font_medium()
+                .text_color(palette.date_divider_fg())
+                .child(qollect_presenter::timeline_bucket_label(locale, bucket)),
+        )
+        .child(div().flex_1().h(px(1.)).bg(palette.hairline))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_highlighted_text(
+    ix: usize,
+    text: &str,
+    query: &str,
     body_px: f32,
+    is_code: bool,
+    multi_line: bool,
     palette: &MacHudPalette,
     cx: &App,
 ) -> gpui_kit::AnyElement {
+    let spans = qollect_presenter::split_search_highlight_spans(text, query);
+    let has_hit = spans.iter().any(|(_, hit)| *hit);
+    if !has_hit {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .when(multi_line, |d| d.max_h(px(36.)).overflow_hidden().line_height(px(18.)))
+            .when(!multi_line, |d| d.truncate())
+            .text_size(px(body_px))
+            .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
+            .text_color(palette.text_primary)
+            .child(text.to_string())
+            .into_any_element();
+    }
+    let mut marked_first = false;
+    let hi_bg = palette.search_highlight_bg();
+    let accent = palette.accent;
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .overflow_hidden()
+        .when(multi_line, |d| d.max_h(px(36.)).line_height(px(18.)))
+        .text_size(px(body_px))
+        .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
+        .text_color(palette.text_primary)
+        .children(spans.into_iter().map(|(seg, hit)| {
+            if hit {
+                let base = div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .rounded(px(3.))
+                    .px(px(1.5))
+                    .bg(hi_bg)
+                    .text_color(accent)
+                    .font_medium()
+                    .child(seg.to_string());
+                if !marked_first {
+                    marked_first = true;
+                    base.id(("card-search-hit", ix)).test_support().into_any_element()
+                } else {
+                    base.into_any_element()
+                }
+            } else {
+                div().flex_shrink_0().whitespace_nowrap().child(seg.to_string()).into_any_element()
+            }
+        }))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_rich_card_body(
+    ix: usize,
+    card: &CardViewModel,
+    fallback: &str,
+    highlight_query: &str,
+    body_px: f32,
+    locale: Locale,
+    palette: &MacHudPalette,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let has_query = !highlight_query.trim().is_empty();
     if let Some(ref link) = card.link_summary {
         let primary = card.ai_title.as_deref().unwrap_or(&link.domain).to_string();
         let sub = if card.ai_title.is_some() {
@@ -495,18 +582,28 @@ pub(crate) fn render_rich_card_body(
         } else {
             link.path.clone()
         };
+        let primary_el = if has_query && qollect_presenter::split_search_highlight_spans(&primary, highlight_query).iter().any(|(_, h)| *h) {
+            render_highlighted_text(ix, &primary, highlight_query, body_px, false, false, palette, cx)
+        } else {
+            div().flex_shrink_0().max_w(px(160.)).truncate().text_size(px(body_px)).font_medium().text_color(palette.text_primary).child(primary).into_any_element()
+        };
         return h_flex()
             .w_full()
             .min_w_0()
             .items_center()
             .gap(px(5.))
             .overflow_hidden()
-            .child(div().flex_shrink_0().max_w(px(160.)).truncate().text_size(px(body_px)).font_medium().text_color(palette.text_primary).child(primary))
+            .child(primary_el)
             .when(!sub.is_empty(), |r| r.child(div().flex_1().min_w_0().truncate().text_size(px((body_px - 1.0).max(10.5))).text_color(palette.text_tertiary).child(sub)))
             .into_any_element();
     }
     if let Some(ref f) = card.file_summary {
         let icon = qollect_presenter::file_icon_for_ext(f.primary_ext.as_deref(), f.primary_is_dir);
+        let name_el = if has_query {
+            render_highlighted_text(ix, &f.primary_name, highlight_query, body_px, false, false, palette, cx)
+        } else {
+            div().flex_1().min_w_0().truncate().text_size(px(body_px)).text_color(palette.text_primary).child(f.primary_name.clone()).into_any_element()
+        };
         return h_flex()
             .w_full()
             .min_w_0()
@@ -514,7 +611,7 @@ pub(crate) fn render_rich_card_body(
             .gap(px(6.))
             .overflow_hidden()
             .child(lucide_icon(icon, 13.0, palette.accent))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(body_px)).text_color(palette.text_primary).child(f.primary_name.clone()))
+            .child(name_el)
             .when_some(f.primary_ext.clone(), |r, ext| {
                 r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(ext))
             })
@@ -524,6 +621,19 @@ pub(crate) fn render_rich_card_body(
             .into_any_element();
     }
     let is_code = card.code_language.is_some();
+    let text_el = if fallback.is_empty() {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(body_px))
+            .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
+            .text_color(palette.text_tertiary)
+            .child(hud_text(locale).placeholder_blank_record.to_string())
+            .into_any_element()
+    } else {
+        render_highlighted_text(ix, fallback, highlight_query, body_px, is_code, false, palette, cx)
+    };
     h_flex()
         .w_full()
         .min_w_0()
@@ -531,16 +641,7 @@ pub(crate) fn render_rich_card_body(
         .gap(px(6.))
         .overflow_hidden()
         .when_some(card.color_swatch.as_ref(), |row, swatch| row.child(render_swatch_chip(swatch, cx)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(body_px))
-                .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
-                .text_color(if fallback.is_empty() { palette.text_tertiary } else { palette.text_primary })
-                .child(if fallback.is_empty() { "（空白记录）".to_string() } else { fallback.to_string() }),
-        )
+        .child(text_el)
         .when_some(card.code_language.clone(), |r, lang| {
             r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
         })
@@ -563,34 +664,22 @@ pub(crate) fn render_swatch_chip(swatch: &ColorSwatch, cx: &App) -> impl IntoEle
 
 /// Lightweight `?` / `F1` shortcut cheatsheet overlay (~45 LOC).
 pub(crate) fn render_shortcut_help_overlay(
+    locale: Locale,
     corner_r: f32,
     palette: &MacHudPalette,
     cx: &mut Context<QollectHudView>,
 ) -> impl IntoElement {
-    let rows = [
-        ("↑ / ↓ · Ctrl+J/K", "上下移动焦点"),
-        ("Enter / 双击", "自动粘贴到上一窗口"),
-        ("Shift+Enter", "纯文本粘贴（去格式）"),
-        ("Ctrl+C", "仅复制（不隐藏窗口）"),
-        ("中键卡片 / 托盘", "纯文本粘贴 / 暂停或恢复记录"),
-        ("单击卡片", "打开 / 切换预览抽屉"),
-        ("Tab", "切换「历史 / 收藏」"),
-        ("/ · Ctrl+F", "聚焦搜索框（支持 #标签）"),
-        ("F2 / T", "快速备注 / 管理标签"),
-        ("Alt+F / Del×2", "收藏 / 二次确认删除"),
-        ("Ctrl+M / Alt+D", "切换 320×450 ↔ 480×560"),
-        ("Ctrl+, / ? / F1", "打开设置 / 快捷键速查"),
-        ("Esc", "逐层关闭 → 清搜索 → 隐藏"),
-    ];
+    let rows = qollect_presenter::i18n::hud::shortcut_help_rows(locale);
     div()
         .id("hud-shortcut-help-backdrop")
+        .test_support()
         .key_context(HUD_QUICK_NOTE_CONTEXT)
         .occlude()
         .absolute()
         .inset_0()
         .size_full()
         .rounded(px(corner_r))
-        .bg(rgba_alpha(0x000000, if palette.is_dark { 0.44 } else { 0.20 }))
+        .bg(palette.modal_scrim())
         .flex()
         .items_center()
         .justify_center()
@@ -630,7 +719,7 @@ pub(crate) fn render_shortcut_help_overlay(
                                 .gap(px(6.))
                                 .items_center()
                                 .child(lucide_icon("keyboard", 13.5, palette.accent))
-                                .child(div().text_size(px(12.5)).font_medium().text_color(palette.text_primary).child("快捷键速查")),
+                                .child(div().text_size(px(12.5)).font_medium().text_color(palette.text_primary).child(hud_text(locale).title_shortcut_help)),
                         )
                         .child(
                             div()

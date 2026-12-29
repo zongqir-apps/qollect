@@ -327,7 +327,7 @@ fn project_card_model(
     };
 
     CardViewModel {
-        id: item.id.clone(),
+        id: Arc::<str>::from(item.id.as_str()),
         item_type: item.type_.clone(),
         snippet,
         ai_title,

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-fn overlap_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn overlap_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
     let ax2 = a.0 + a.2;
     let ay2 = a.1 + a.3;
     let bx2 = b.0 + b.2;

@@ -1,5 +1,8 @@
 name: CI
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 on:
   push:
     branches:
@@ -37,8 +40,47 @@ jobs:
           go vet ./...
           go test -race -v ./...
 
+  gpui-linux-gate:
+    name: GPUI Linux Gate (Deny, Nextest & Clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux GUI build libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libasound2-dev pkg-config
+
+      - name: Setup mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "qollect-gpui-linux-ci"
+
+      - name: Supply-chain & dependency gate (cargo-deny)
+        run: cargo deny check
+
+      - name: Cargo nextest (workspace lib + integration tests)
+        run: RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo nextest run --workspace --lib --tests
+
+      - name: Cargo clippy (correctness gate)
+        run: RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo clippy --workspace --lib -- -D clippy::correctness
+
   gpui-windows-gate:
-    name: GPUI Workspace Check, Test & Clippy (Windows)
+    name: GPUI Windows Lightweight Check & Host FFI Tests
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -53,8 +95,6 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -65,8 +105,28 @@ jobs:
       - name: Cargo check (workspace)
         run: cargo check --workspace --all-targets
 
-      - name: Cargo unit tests (workspace lib)
-        run: cargo test --workspace --lib
+      - name: Cargo host FFI unit tests
+        run: cargo test -p qollect-host --lib
 
-      - name: Cargo clippy (correctness gate)
-        run: cargo clippy --workspace --lib -- -D clippy::correctness
+  gpui-nightly-check:
+    name: GPUI Nightly Parallel-Frontend Check (Non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux GUI build libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev libasound2-dev pkg-config
+
+      - name: Setup Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "qollect-gpui-nightly-check"
+
+      - name: Parallel-frontend cargo check
+        run: RUSTFLAGS="-Z threads=0" cargo check --workspace --all-targets

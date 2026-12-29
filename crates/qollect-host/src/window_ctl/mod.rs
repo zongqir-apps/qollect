@@ -13,6 +13,7 @@ pub use geometry::{
 };
 pub use hwnd_ops::{
     clamp_win32_hwnd_to_work_area, hide_win32_hwnd, is_win32_hwnd_foreground,
+    is_win32_hwnd_occluded_by_foreground, is_win32_hwnd_visible_not_iconic,
     is_win32_hwnd_visible_or_unbound, set_win32_hwnd_always_on_top, show_win32_hwnd_near_cursor,
     trim_process_heap, trim_win32_working_set,
 };
@@ -21,8 +22,8 @@ pub use system_integration::{
     launch_silent_windows_installer, set_win32_autostart, SingleInstanceGuard,
 };
 pub use wndproc_guard::{
-    WIN11_22H2_MIN_BUILD, apply_win32_rounded_corners, hud_window_corner_radius_px,
-    register_hud_hwnd_and_install_guard, should_enable_win11_acrylic,
+    apply_win32_rounded_corners, hud_window_corner_radius_px,
+    register_hud_hwnd_and_install_guard,
 };
 
 /// Check whether a Win32 virtual key (`VK_*`) is currently physically held down.
@@ -49,15 +50,20 @@ pub(super) static HOTKEY_SUPPRESSION: parking_lot::Mutex<crate::hotkey::HotkeySu
     });
 pub(super) static REGISTERED_HUD_HWND: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+pub(super) static HUD_ALWAYS_ON_TOP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(super) fn monotonic_now_ms() -> u64 {
+pub(crate) fn monotonic_now_ms() -> u64 {
     let start = MONOTONIC_EPOCH.get_or_init(std::time::Instant::now);
     (start.elapsed().as_millis() as u64).saturating_add(1)
 }
 
 pub fn registered_hud_hwnd() -> usize {
     REGISTERED_HUD_HWND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn is_hud_always_on_top() -> bool {
+    HUD_ALWAYS_ON_TOP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Arm OS-level WndProc suppression synchronously on `WM_HOTKEY` (both wake and hide) so residual

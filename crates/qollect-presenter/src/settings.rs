@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use qollect_core::ai::{AIConfig, AIProvider, AIService};
 use qollect_core::config::{CollectorConfig, GeneralConfig};
-use qollect_core::core::clipboard_manager::ClipboardManager;
-use qollect_core::ocr::OcrConfig;
+use qollect_core::email::{EmailRelayConfig, EmailService};
+use qollect_core::ocr::{OcrConfig, OcrEngineMode};
 use qollect_core::updater::{DownloadProgress, UpdateCheckOutcome, UpdateManifest};
 
 use crate::actions::PresenterAction;
@@ -108,14 +108,11 @@ impl AiProviderKind {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::SiliconFlow => "硅基流动 (SiliconFlow)",
-            Self::Volcano => "火山引擎 (Volcano)",
-            Self::Alibaba => "阿里云百炼 (Alibaba)",
-            Self::OpenAI => "OpenAI",
-            Self::Gemini => "Google Gemini",
-            Self::Custom => "自定义 OpenAI 兼容",
-        }
+        crate::i18n::settings::provider_display_name(self, crate::i18n::Locale::ZhCn)
+    }
+
+    pub fn label_for(self, locale: crate::i18n::Locale) -> &'static str {
+        crate::i18n::settings::provider_display_name(self, locale)
     }
 
     pub fn is_custom(self) -> bool {
@@ -220,9 +217,34 @@ pub struct AiSaveRequest {
     pub model_input: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OcrEngineKind {
+    #[default]
+    Native,
+    AiVision,
+}
+
+impl OcrEngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::AiVision => "ai_vision",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ai_vision" | "ai-vision" | "ai" => Self::AiVision,
+            _ => Self::Native,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrSettingsDto {
     pub enabled: bool,
+    pub engine: OcrEngineKind,
+    pub ai_vision_model: String,
     pub auto_ocr: bool,
     pub language: String,
 }
@@ -231,6 +253,11 @@ impl From<OcrConfig> for OcrSettingsDto {
     fn from(c: OcrConfig) -> Self {
         Self {
             enabled: c.enabled,
+            engine: match c.engine {
+                OcrEngineMode::Native => OcrEngineKind::Native,
+                OcrEngineMode::AiVision => OcrEngineKind::AiVision,
+            },
+            ai_vision_model: c.ai_vision_model.unwrap_or_default(),
             auto_ocr: c.auto_ocr,
             language: c.language,
         }
@@ -239,8 +266,14 @@ impl From<OcrConfig> for OcrSettingsDto {
 
 impl From<&OcrSettingsDto> for OcrConfig {
     fn from(d: &OcrSettingsDto) -> Self {
+        let model = d.ai_vision_model.trim();
         Self {
             enabled: d.enabled,
+            engine: match d.engine {
+                OcrEngineKind::Native => OcrEngineMode::Native,
+                OcrEngineKind::AiVision => OcrEngineMode::AiVision,
+            },
+            ai_vision_model: (!model.is_empty()).then(|| model.to_string()),
             auto_ocr: d.auto_ocr,
             language: d.language.clone(),
         }
@@ -349,6 +382,7 @@ pub struct UpdateDownloadProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     pub general: GeneralSettingsDto,
+    pub email: EmailRelayConfig,
     pub ai: AiSettingsDto,
     pub ocr: OcrSettingsDto,
     pub collector: CollectorSettingsDto,
@@ -371,12 +405,18 @@ impl SettingsPresenter {
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
         qollect_core::async_rt::block_on(async move {
             let general = mgr.load_general_config().await.unwrap_or_default();
+            let email = mgr
+                .load_email_relay_config()
+                .await
+                .unwrap_or_default()
+                .masked_for_client();
             let ai = mgr.load_ai_config().await.unwrap_or_default();
             let ocr = mgr.load_ocr_config().await.unwrap_or_default();
             let collector = mgr.load_collector_config().await.unwrap_or_default();
             let (active_count, db_bytes) = mgr.get_storage_summary().await;
             SettingsSnapshot {
                 general: GeneralSettingsDto::from(general),
+                email,
                 ai: AiSettingsDto::from_core(&ai),
                 ocr: OcrSettingsDto::from(ocr),
                 collector: CollectorSettingsDto::from_core(&collector),
@@ -389,7 +429,10 @@ impl SettingsPresenter {
         })
     }
 
-    pub async fn save_general_async(&self, dto: GeneralSettingsDto) -> Result<GeneralSettingsDto, String> {
+    pub async fn save_general_async(
+        &self,
+        dto: GeneralSettingsDto,
+    ) -> crate::error::PresenterResult<GeneralSettingsDto> {
         let mut cfg = GeneralConfig::from(&dto);
         cfg.validate();
         qollect_core::platform::clipboard_trait::set_ignore_sensitive_clipboard(
@@ -401,11 +444,12 @@ impl SettingsPresenter {
         qollect_core::async_rt::run_on_tokio(async move {
             mgr.save_general_config(&cfg_save)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(crate::error::PresenterError::storage)?;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
-            Ok::<_, String>(())
+            Ok::<_, crate::error::PresenterError>(())
         })
-        .await??;
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(GeneralSettingsDto::from(cfg))
     }
 
@@ -414,20 +458,30 @@ impl SettingsPresenter {
         base: GeneralSettingsDto,
         max_items_raw: String,
         max_days_raw: String,
-    ) -> Result<GeneralSettingsDto, String> {
-        let items = max_items_raw
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "最大保留条数必须为整数（范围 100 ~ 999999）".to_string())?;
+    ) -> crate::error::PresenterResult<GeneralSettingsDto> {
+        let items = max_items_raw.trim().parse::<u32>().map_err(|_| {
+            crate::error::PresenterError::validation(
+                crate::i18n::errors::ErrorMessageKey::CleanupMaxItemsInvalid,
+                None,
+            )
+        })?;
         if !(100..=999_999).contains(&items) {
-            return Err("最大保留条数须在 100 ~ 999999 之间（禁止填 0 防误删）".to_string());
+            return Err(crate::error::PresenterError::validation(
+                crate::i18n::errors::ErrorMessageKey::CleanupMaxItemsOutOfRange,
+                None,
+            ));
         }
-        let days = max_days_raw
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "最长保留天数必须为整数（范围 1 ~ 3650）".to_string())?;
+        let days = max_days_raw.trim().parse::<u32>().map_err(|_| {
+            crate::error::PresenterError::validation(
+                crate::i18n::errors::ErrorMessageKey::CleanupMaxAgeInvalid,
+                None,
+            )
+        })?;
         if !(1..=3650).contains(&days) {
-            return Err("最长保留天数须在 1 ~ 3650 天之间（禁止填 0 防误删）".to_string());
+            return Err(crate::error::PresenterError::validation(
+                crate::i18n::errors::ErrorMessageKey::CleanupMaxAgeOutOfRange,
+                None,
+            ));
         }
         let mut next = base;
         next.cleanup_max_items = items;
@@ -439,7 +493,8 @@ impl SettingsPresenter {
         &self,
         req: AiSaveRequest,
         test_only: bool,
-    ) -> Result<(AiSettingsDto, String), String> {
+    ) -> crate::error::PresenterResult<(AiSettingsDto, String)> {
+        let locale = crate::i18n::Locale::from_tag(&self.presenter.snapshot().language);
         let mgr = Arc::clone(self.presenter.manager());
         qollect_core::async_rt::run_on_tokio(async move {
             let mut cfg = mgr.load_ai_config().await.unwrap_or_default();
@@ -461,46 +516,110 @@ impl SettingsPresenter {
 
             if test_only {
                 let svc = AIService::new(cfg.clone());
-                svc.test_connection().await.map_err(|e| e.to_string())?;
-                Ok((AiSettingsDto::from_core(&cfg), "AI 连通性测试通过".to_string()))
-            } else {
-                mgr.save_ai_config(&cfg).await.map_err(|e| e.to_string())?;
+                svc.test_connection()
+                    .await
+                    .map_err(crate::error::PresenterError::network)?;
                 Ok((
                     AiSettingsDto::from_core(&cfg),
-                    "AI 配置已保存并实时生效".to_string(),
+                    crate::i18n::settings::settings_text(locale).ai_test_ok.to_string(),
+                ))
+            } else {
+                mgr.save_ai_config(&cfg)
+                    .await
+                    .map_err(crate::error::PresenterError::storage)?;
+                Ok((
+                    AiSettingsDto::from_core(&cfg),
+                    crate::i18n::settings::settings_text(locale).ai_saved_ok.to_string(),
                 ))
             }
         })
-        .await?
+        .await
+        .map_err(crate::error::PresenterError::internal)?
     }
 
     pub async fn save_or_test_ocr_async(
         &self,
         dto: OcrSettingsDto,
         test_only: bool,
-    ) -> Result<(OcrSettingsDto, String), String> {
+    ) -> crate::error::PresenterResult<(OcrSettingsDto, String)> {
+        let locale = crate::i18n::Locale::from_tag(&self.presenter.snapshot().language);
         let cfg = OcrConfig::from(&dto);
         let mgr = Arc::clone(self.presenter.manager());
         qollect_core::async_rt::run_on_tokio(async move {
             if test_only {
-                let msg = ClipboardManager::test_ocr_config(&cfg)?;
+                let msg = mgr
+                    .test_ocr_config_async(&cfg)
+                    .await
+                    .map_err(crate::error::PresenterError::internal)?;
                 Ok((OcrSettingsDto::from(cfg), msg))
             } else {
-                mgr.save_ocr_config(&cfg).await.map_err(|e| e.to_string())?;
+                mgr.save_ocr_config(&cfg)
+                    .await
+                    .map_err(crate::error::PresenterError::storage)?;
                 Ok((
                     OcrSettingsDto::from(cfg),
-                    "本地 OCR 配置已保存并热加载".to_string(),
+                    crate::i18n::settings::settings_text(locale).ocr_saved_ok.to_string(),
                 ))
             }
         })
-        .await?
+        .await
+        .map_err(crate::error::PresenterError::internal)?
+    }
+
+    /// [CORE MANDATORY FEATURE — DO NOT REMOVE] Save or test intranet SMTP email relay config.
+    pub async fn save_or_test_email_async(
+        &self,
+        mut cfg: EmailRelayConfig,
+        test_only: bool,
+    ) -> crate::error::PresenterResult<(EmailRelayConfig, String)> {
+        let locale = crate::i18n::Locale::from_tag(&self.presenter.snapshot().language);
+        let mgr = Arc::clone(self.presenter.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            let stored = mgr.load_email_relay_config().await.unwrap_or_default();
+            cfg.resolve_password_with_stored(&stored.password);
+            if test_only {
+                cfg.validate_connection_fields().map_err(|e| {
+                    crate::error::PresenterError::validation_detail(
+                        crate::i18n::errors::ErrorMessageKey::InvalidInput,
+                        e,
+                    )
+                })?;
+                let msg = EmailService::test_connection(&cfg, None).await.map_err(|e| {
+                    crate::error::PresenterError::validation_detail(
+                        crate::i18n::errors::ErrorMessageKey::EmailTestFailed,
+                        e,
+                    )
+                })?;
+                Ok((cfg.masked_for_client(), msg))
+            } else {
+                cfg.validate().map_err(|e| {
+                    crate::error::PresenterError::validation_detail(
+                        crate::i18n::errors::ErrorMessageKey::InvalidInput,
+                        e,
+                    )
+                })?;
+                mgr.save_email_relay_config(&cfg).await.map_err(|e| {
+                    crate::error::PresenterError::validation_detail(
+                        crate::i18n::errors::ErrorMessageKey::EmailConfigSaveFailed,
+                        e,
+                    )
+                })?;
+                Ok((
+                    cfg.masked_for_client(),
+                    crate::i18n::email::email_text(locale).saved_config.to_string(),
+                ))
+            }
+        })
+        .await
+        .map_err(crate::error::PresenterError::internal)?
     }
 
     pub async fn save_or_test_collector_async(
         &self,
         req: CollectorSaveRequest,
         test_only: bool,
-    ) -> Result<(CollectorSettingsDto, String), String> {
+    ) -> crate::error::PresenterResult<(CollectorSettingsDto, String)> {
+        let locale = crate::i18n::Locale::from_tag(&self.presenter.snapshot().language);
         let mgr = Arc::clone(self.presenter.manager());
         qollect_core::async_rt::run_on_tokio(async move {
             let mut cfg = mgr.load_collector_config().await.unwrap_or_default();
@@ -517,31 +636,44 @@ impl SettingsPresenter {
                 && !cfg.endpoint.is_empty()
                 && !qollect_core::collector::is_allowed_collector_endpoint(&cfg.endpoint)
             {
-                return Err("远程 Collector 端点必须使用 HTTPS（仅本机允许 HTTP）".to_string());
+                return Err(crate::error::PresenterError::validation(
+                    crate::i18n::errors::ErrorMessageKey::CollectorHttpsRequired,
+                    None,
+                ));
             }
             if test_only {
-                qollect_core::collector::test_connection(&cfg).await?;
+                qollect_core::collector::test_connection(&cfg)
+                    .await
+                    .map_err(crate::error::PresenterError::network)?;
                 Ok((
                     CollectorSettingsDto::from_core(&cfg),
-                    "Collector 端点连通性测试通过".to_string(),
+                    crate::i18n::settings::settings_text(locale).col_test_ok.to_string(),
                 ))
             } else {
                 mgr.save_collector_config(&cfg)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(crate::error::PresenterError::storage)?;
                 Ok((
                     CollectorSettingsDto::from_core(&cfg),
-                    "自托管分析收集配置已保存".to_string(),
+                    crate::i18n::settings::settings_text(locale).col_saved_ok.to_string(),
                 ))
             }
         })
-        .await?
+        .await
+        .map_err(crate::error::PresenterError::internal)?
     }
 
-    pub async fn sync_collector_now_async(&self) -> Result<CollectorSyncSummary, String> {
+    pub async fn sync_collector_now_async(
+        &self,
+    ) -> crate::error::PresenterResult<CollectorSyncSummary> {
         let mgr = Arc::clone(self.presenter.manager());
-        let res = qollect_core::async_rt::run_on_tokio(async move { mgr.sync_collector_items().await })
-            .await??;
+        let res = qollect_core::async_rt::run_on_tokio(async move {
+            mgr.sync_collector_items()
+                .await
+                .map_err(crate::error::PresenterError::network)
+        })
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(CollectorSyncSummary {
             uploaded: res.uploaded,
             today_uploaded: res.today_uploaded,
@@ -549,14 +681,19 @@ impl SettingsPresenter {
         })
     }
 
-    pub async fn compact_database_async(&self) -> Result<StorageSummaryDto, String> {
+    pub async fn compact_database_async(
+        &self,
+    ) -> crate::error::PresenterResult<StorageSummaryDto> {
         let mgr = Arc::clone(self.presenter.manager());
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
         let (active_count, db_bytes) = qollect_core::async_rt::run_on_tokio(async move {
-            mgr.compact_database().await?;
-            Ok::<_, String>(mgr.get_storage_summary().await)
+            mgr.compact_database()
+                .await
+                .map_err(crate::error::PresenterError::storage)?;
+            Ok::<_, crate::error::PresenterError>(mgr.get_storage_summary().await)
         })
-        .await??;
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(StorageSummaryDto {
             active_count,
             db_bytes,
@@ -564,20 +701,24 @@ impl SettingsPresenter {
         })
     }
 
-    pub fn open_data_folder_sync(&self) -> Result<(), String> {
+    pub fn open_data_folder_sync(&self) -> crate::error::PresenterResult<()> {
         let dir = self.presenter.manager().data_dir();
         qollect_core::core::safe_open::open_directory_safely(dir)
+            .map_err(crate::error::PresenterError::internal)
     }
 
     pub async fn export_json_backup_async(
         &self,
         dest_path: PathBuf,
-    ) -> Result<BackupExportSummary, String> {
+    ) -> crate::error::PresenterResult<BackupExportSummary> {
         let mgr = Arc::clone(self.presenter.manager());
         let stats = qollect_core::async_rt::run_on_tokio(async move {
-            mgr.export_json_backup(&dest_path).await
+            mgr.export_json_backup(&dest_path)
+                .await
+                .map_err(crate::error::PresenterError::storage)
         })
-        .await??;
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(BackupExportSummary {
             exported_count: stats.exported_count,
             skipped_binary_count: stats.skipped_binary_count,
@@ -587,17 +728,21 @@ impl SettingsPresenter {
     pub async fn import_json_backup_async(
         &self,
         src_path: PathBuf,
-    ) -> Result<BackupImportSummary, String> {
+    ) -> crate::error::PresenterResult<BackupImportSummary> {
         let mgr = Arc::clone(self.presenter.manager());
         let presenter = Arc::clone(&self.presenter);
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
         let (stats, active_count, db_bytes) = qollect_core::async_rt::run_on_tokio(async move {
-            let stats = mgr.import_json_backup(&src_path).await?;
+            let stats = mgr
+                .import_json_backup(&src_path)
+                .await
+                .map_err(crate::error::PresenterError::storage)?;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
             let (count, bytes) = mgr.get_storage_summary().await;
-            Ok::<_, String>((stats, count, bytes))
+            Ok::<_, crate::error::PresenterError>((stats, count, bytes))
         })
-        .await??;
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(BackupImportSummary {
             imported_count: stats.imported_count,
             merged_count: stats.merged_count,
@@ -610,13 +755,17 @@ impl SettingsPresenter {
         })
     }
 
-    pub async fn clear_all_data_async(&self) -> Result<StorageSummaryDto, String> {
+    pub async fn clear_all_data_async(
+        &self,
+    ) -> crate::error::PresenterResult<StorageSummaryDto> {
         let mgr = Arc::clone(self.presenter.manager());
         let presenter = Arc::clone(&self.presenter);
         let data_dir = mgr.data_dir().to_path_buf();
         let data_dir_display = data_dir.to_string_lossy().to_string();
         let (active_count, db_bytes) = qollect_core::async_rt::run_on_tokio(async move {
-            mgr.clear_all_data().await?;
+            mgr.clear_all_data()
+                .await
+                .map_err(crate::error::PresenterError::storage)?;
             let dir_for_scrub = data_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 crate::model::update_ui_layout_prefs(&dir_for_scrub, |prefs| {
@@ -628,9 +777,10 @@ impl SettingsPresenter {
             .await;
             presenter.clear_ephemeral_ui_state().await;
             let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
-            Ok::<_, String>(mgr.get_storage_summary().await)
+            Ok::<_, crate::error::PresenterError>(mgr.get_storage_summary().await)
         })
-        .await??;
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(StorageSummaryDto {
             active_count,
             db_bytes,
@@ -641,11 +791,14 @@ impl SettingsPresenter {
     pub async fn check_for_update_async(
         &self,
         current_version: String,
-    ) -> Result<UpdateCheckResult, String> {
+    ) -> crate::error::PresenterResult<UpdateCheckResult> {
         let outcome = qollect_core::async_rt::run_on_tokio(async move {
-            qollect_core::updater::check_for_update(&current_version).await
+            qollect_core::updater::check_for_update(&current_version)
+                .await
+                .map_err(crate::error::PresenterError::network)
         })
-        .await??;
+        .await
+        .map_err(crate::error::PresenterError::internal)??;
         Ok(match outcome {
             UpdateCheckOutcome::Available(manifest) => {
                 UpdateCheckResult::Available(UpdateManifestDto::from(manifest))
@@ -658,7 +811,7 @@ impl SettingsPresenter {
         &self,
         manifest: UpdateManifestDto,
         on_progress: impl Fn(UpdateDownloadProgress) + Send + Sync + 'static,
-    ) -> Result<PathBuf, String> {
+    ) -> crate::error::PresenterResult<PathBuf> {
         let dest_dir = self.presenter.manager().data_dir().join("updates");
         let core_manifest = UpdateManifest::from(&manifest);
         qollect_core::async_rt::run_on_tokio(async move {
@@ -673,8 +826,10 @@ impl SettingsPresenter {
                 },
             )
             .await
+            .map_err(crate::error::PresenterError::network)
         })
-        .await?
+        .await
+        .map_err(crate::error::PresenterError::internal)?
     }
 }
 
@@ -751,7 +906,7 @@ mod tests {
             let config_repo = Arc::new(ConfigRepository::new(repo.pool().clone()));
             config_repo.init_table().await.unwrap();
             let bridge = crate::presenter::PresenterEventBridge::new();
-            let mgr = Arc::new(ClipboardManager::new(
+            let mgr = Arc::new(qollect_core::core::clipboard_manager::ClipboardManager::new(
                 Arc::new(DummyClipboard),
                 repo,
                 config_repo,
@@ -876,7 +1031,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(err.contains("HTTPS"));
+            assert!(err.localized(crate::i18n::Locale::EnUs).contains("HTTPS"));
 
             let (saved, _) = settings
                 .save_or_test_collector_async(
@@ -983,6 +1138,124 @@ mod tests {
             assert_eq!(imp.storage.active_count, 1);
             assert_eq!(rig.presenter.snapshot().cards.len(), 1);
             assert!(rig.presenter.snapshot().cards[0].is_collection_favorite);
+        });
+    }
+
+    #[test]
+    fn ocr_ai_vision_config_persists_and_refreshes_when_ai_config_updates() {
+        let rig = build_rig();
+        let rt = ensure_rt();
+        let settings = rig.presenter.settings();
+
+        rt.block_on(async {
+            // Save AI credentials first so AiVision OCR can reuse them.
+            let _ = settings
+                .save_or_test_ai_async(
+                    AiSaveRequest {
+                        enabled: true,
+                        provider: AiProviderKind::OpenAI,
+                        custom_base_url: String::new(),
+                        api_key_input: "sk-initial".to_string(),
+                        model_input: "gpt-4o-mini".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+
+            let (saved_ocr, _) = settings
+                .save_or_test_ocr_async(
+                    OcrSettingsDto {
+                        enabled: true,
+                        engine: OcrEngineKind::AiVision,
+                        ai_vision_model: "gpt-4o".to_string(),
+                        auto_ocr: true,
+                        language: "chi_sim+eng".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved_ocr.engine, OcrEngineKind::AiVision);
+            assert_eq!(saved_ocr.ai_vision_model, "gpt-4o");
+        });
+
+        let reloaded = settings.load_snapshot_sync().ocr;
+        assert_eq!(reloaded.engine, OcrEngineKind::AiVision);
+        assert_eq!(reloaded.ai_vision_model, "gpt-4o");
+
+        rt.block_on(async {
+            // Updating AI config rebuilds the cached AI Vision OCR service cleanly.
+            let _ = settings
+                .save_or_test_ai_async(
+                    AiSaveRequest {
+                        enabled: true,
+                        provider: AiProviderKind::OpenAI,
+                        custom_base_url: String::new(),
+                        api_key_input: "sk-rotated".to_string(),
+                        model_input: "gpt-4o-mini".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            let stored_ai = rig.presenter.manager().load_ai_config().await.unwrap();
+            assert_eq!(stored_ai.get_current_api_key(), "sk-rotated");
+            let stored_ocr = rig.presenter.manager().load_ocr_config().await.unwrap();
+            assert_eq!(stored_ocr.engine, OcrEngineMode::AiVision);
+        });
+    }
+
+    #[test]
+    fn email_relay_settings_mask_password_preserve_secret_and_validate_encryption() {
+        let rig = build_rig();
+        let rt = ensure_rt();
+        let settings = rig.presenter.settings();
+
+        rt.block_on(async {
+            let mut cfg = EmailRelayConfig::default();
+            cfg.enabled = true;
+            cfg.smtp_host = "smtp.intranet.local".to_string();
+            cfg.smtp_port = 465;
+            cfg.encryption = "tls".to_string();
+            cfg.allow_insecure_certs = true;
+            cfg.from_address = "me@intranet.local".to_string();
+            cfg.password = "smtp-secret-123".to_string();
+            cfg.default_recipients = vec!["self@intranet.local".to_string()];
+
+            let (masked, _) = settings.save_or_test_email_async(cfg, false).await.unwrap();
+            assert_eq!(
+                masked.password,
+                qollect_core::email::MASKED_EMAIL_PASSWORD
+            );
+
+            // Re-saving with masked password keeps the stored secret intact.
+            let mut updated = masked;
+            updated.smtp_port = 587;
+            updated.encryption = "starttls".to_string();
+            let (masked2, _) = settings
+                .save_or_test_email_async(updated, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                masked2.password,
+                qollect_core::email::MASKED_EMAIL_PASSWORD
+            );
+
+            let stored = rig
+                .presenter
+                .manager()
+                .load_email_relay_config()
+                .await
+                .unwrap();
+            assert_eq!(stored.password, "smtp-secret-123");
+            assert_eq!(stored.smtp_port, 587);
+            assert!(stored.allow_insecure_certs);
+
+            // Invalid encryption mode rejected.
+            let mut bad = stored;
+            bad.encryption = "bogus".to_string();
+            assert!(settings.save_or_test_email_async(bad, false).await.is_err());
         });
     }
 }

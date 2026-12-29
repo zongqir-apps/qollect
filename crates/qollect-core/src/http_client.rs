@@ -11,7 +11,7 @@ pub fn shared_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Qollect/1.2")
+            .user_agent(concat!("Qollect/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("build shared reqwest client")
     })

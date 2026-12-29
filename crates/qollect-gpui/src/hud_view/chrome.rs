@@ -2,9 +2,12 @@ use super::*;
 
 impl QollectHudView {
     pub(super) fn render_top_bar(&self, is_mini: bool, palette: &MacHudPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale();
+        let h = hud_text(loc);
         let is_collection = self.snapshot.surface_mode == SurfaceMode::Collection;
         let is_always_on_top = self.shell_host.is_always_on_top();
         let has_type_filter = self.snapshot.active_filter.type_filter != ContentTypeFilter::All;
+        let has_manual_tags = self.snapshot.tag_facets.iter().any(|f| !f.is_ai_only);
         let update_badge = self.settings_handles.as_ref().and_then(|h| h.available_update());
 
         let title_h = if is_mini { 28.0 } else { 34.0 };
@@ -16,10 +19,11 @@ impl QollectHudView {
         let ctrl_r = if is_mini { 7.0 } else { 9.0 };
         let ctrl_icon = if is_mini { 11.5 } else { 13.0 };
 
+        let calm = |el: gpui_kit::AnyElement, keep_bright: bool| if keep_bright { el } else { div().opacity(if is_mini { 0.58 } else { 0.78 }).group_hover("hud-titlebar-group", |s| s.opacity(1.0)).child(el).into_any_element() };
         v_flex()
             .w_full()
             .child(
-                h_flex().w_full().h(px(title_h)).px(px(title_px)).items_center().justify_between()
+                h_flex().group("hud-titlebar-group").w_full().h(px(title_h)).px(px(title_px)).items_center().justify_between()
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                         let dy = match event.delta {
                             ScrollDelta::Lines(d) => d.y,
@@ -34,13 +38,13 @@ impl QollectHudView {
                                     prefs.glass_opacity = Some(next);
                                 });
                                 let pct = (next * 100.0).round() as i32;
-                                this.show_toast(format!("窗口透明度 {pct}%"), window, cx);
+                                this.show_toast(qollect_presenter::i18n::hud::opacity_toast(this.locale(), pct), window, cx);
                             }
                         }
                     }))
-                    .child(self.render_icon_btn_sized(
+                    .child(calm(self.render_icon_btn_sized(
                         "btn-density-toggle", if is_mini { "expand" } else { "minimize-2" },
-                        if is_mini { "放大至 480×560 (Ctrl+M)" } else { "缩小至 320×450 (Ctrl+M)" },
+                        if is_mini { h.tip_expand_normal } else { h.tip_shrink_mini },
                         false, palette.icon_muted, is_mini, palette,
                         cx.listener(|this, _, window, cx| {
                             let target = match this.snapshot.density {
@@ -49,21 +53,21 @@ impl QollectHudView {
                             };
                             this.dispatch_intent(PresenterAction::SetWindowDensity(target), window, cx);
                         }),
-                    ))
+                    ), false))
                     .child(div().id("hud-titlebar-drag-area").flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(
                         h_flex().items_center().gap(px(if is_mini { 1. } else { 2. }))
-                            .child(self.render_icon_btn_sized(
-                                "btn-quick-note-create", "square-pen", "快捷记录笔记", self.quick_note_modal.is_some(),
+                            .child(calm(self.render_icon_btn_sized(
+                                "btn-quick-note-create", "square-pen", h.tip_quick_note, self.quick_note_modal.is_some(),
                                 palette.icon_muted, is_mini, palette,
                                 cx.listener(|this, _, window, cx| this.open_quick_note_modal(window, cx)),
-                            ))
+                            ), self.quick_note_modal.is_some()))
                             .when(self.settings_handles.is_some(), |row| {
                                 let tip = match update_badge.as_ref() {
-                                    Some(u) => format!("设置 (Ctrl+,) · 发现新版 v{}", u.version),
-                                    None => "设置 (Ctrl+,)".to_string(),
+                                    Some(u) => qollect_presenter::i18n::hud::settings_update_tooltip(loc, &u.version),
+                                    None => h.tip_settings.to_string(),
                                 };
-                                row.child(
+                                row.child(calm(
                                     div().relative()
                                         .child(self.render_icon_btn_sized(
                                             "btn-open-settings", "settings", tip, false, palette.icon_muted, is_mini, palette,
@@ -75,25 +79,26 @@ impl QollectHudView {
                                         ))
                                         .when(update_badge.is_some(), |w| {
                                             w.child(div().id("hud-update-dot").absolute().top(px(3.)).right(px(3.)).w(px(6.)).h(px(6.)).rounded(px(99.)).bg(palette.accent))
-                                        }),
-                                )
+                                        }).into_any_element(),
+                                    update_badge.is_some(),
+                                ))
                             })
-                            .child(self.render_icon_btn_sized(
-                                "btn-always-on-top", "pin", if is_always_on_top { "取消置顶（失焦自动隐藏）" } else { "置顶固定窗口" }, is_always_on_top,
+                            .child(calm(self.render_icon_btn_sized(
+                                "btn-always-on-top", "pin", if is_always_on_top { h.tip_unpin } else { h.tip_pin }, is_always_on_top,
                                 if is_always_on_top { palette.accent } else { palette.icon_muted }, is_mini, palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.shell_host.is_always_on_top();
                                     this.shell_host.set_always_on_top(next);
                                     cx.notify();
                                 }),
-                            ))
-                            .child(self.render_icon_btn_sized(
-                                "btn-hide-to-tray", "x", "隐藏到托盘 (Esc)", false, palette.icon_muted, is_mini, palette,
+                            ), is_always_on_top))
+                            .child(calm(self.render_icon_btn_sized(
+                                "btn-hide-to-tray", "x", h.tip_hide_tray, false, palette.icon_muted, is_mini, palette,
                                 cx.listener(|this, _, window, cx| {
                                     this.shell_host.on_hide_window();
                                     this.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx);
                                 }),
-                            )),
+                            ), false)),
                     ),
             )
             .child(
@@ -110,19 +115,19 @@ impl QollectHudView {
                     )
                     .child(
                         div().id("tab-collection").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                            .border_1().border_color(if is_collection { palette.favorite_gold } else { palette.input_border })
-                            .bg(if is_collection { palette.favorite_soft_bg } else { rgba_alpha(0x000000, 0.0) })
-                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(if is_collection { "返回历史流 (Tab)" } else { "查看收藏夹 (Tab)" })).hover(|s| s.bg(palette.hover_pill_bg))
+                            .when(is_collection, |d| d.border_1().border_color(palette.favorite_gold))
+                            .bg(if is_collection { palette.favorite_soft_bg } else { palette.chip_bg })
+                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(if is_collection { h.tip_back_history } else { h.tip_open_collection })).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::ToggleSurfaceMode, window, cx)))
                             .child(lucide_icon("star", ctrl_icon, if is_collection { palette.favorite_gold } else { palette.icon_muted })),
                     )
-                    .when(!self.snapshot.tag_facets.is_empty() || !self.snapshot.active_filter.selected_tags.is_empty(), |row| {
+                    .when(has_manual_tags || !self.snapshot.active_filter.selected_tags.is_empty(), |row| {
                         let tag_on = self.tag_filter_open || !self.snapshot.active_filter.selected_tags.is_empty();
                         row.child(
                             div().id("btn-tag-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                                .border_1().border_color(if tag_on { palette.accent } else { palette.input_border })
-                                .bg(if tag_on { palette.accent_soft_bg } else { rgba_alpha(0x000000, 0.0) })
-                                .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip("按标签筛选")).hover(|s| s.bg(palette.hover_pill_bg))
+                                .when(tag_on, |d| d.border_1().border_color(palette.accent))
+                                .bg(if tag_on { palette.accent_soft_bg } else { palette.chip_bg })
+                                .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_tag)).hover(|s| s.bg(palette.hover_pill_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.tag_filter_open = !this.tag_filter_open;
                                     if this.tag_filter_open { this.type_filter_open = false; }
@@ -133,9 +138,9 @@ impl QollectHudView {
                     })
                     .child(
                         div().id("btn-type-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                            .border_1().border_color(if has_type_filter || self.type_filter_open { palette.accent } else { palette.input_border })
-                            .bg(if has_type_filter || self.type_filter_open { palette.accent_soft_bg } else { rgba_alpha(0x000000, 0.0) })
-                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip("按内容类型筛选")).hover(|s| s.bg(palette.hover_pill_bg))
+                            .when(has_type_filter || self.type_filter_open, |d| d.border_1().border_color(palette.accent))
+                            .bg(if has_type_filter || self.type_filter_open { palette.accent_soft_bg } else { palette.chip_bg })
+                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_type)).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.type_filter_open = !this.type_filter_open;
                                 if this.type_filter_open { this.tag_filter_open = false; }
@@ -152,7 +157,7 @@ impl QollectHudView {
                 .map(str::to_lowercase),
                 |col, prefix| {
                     let matches: Vec<_> = self.snapshot.tag_facets.iter()
-                        .filter(|f| prefix.is_empty() || f.tag.to_lowercase().contains(&prefix))
+                        .filter(|f| !f.is_ai_only && (prefix.is_empty() || f.tag.to_lowercase().contains(&prefix)))
                         .take(8)
                         .cloned()
                         .collect();
@@ -210,7 +215,7 @@ impl QollectHudView {
                                     .text_size(px(10.5)).text_color(palette.text_tertiary).cursor_pointer().hover(|s| s.bg(palette.hover_pill_bg))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::ClearRecentSearches, w, cx)))
-                                    .child("清空"),
+                                    .child(h.btn_clear),
                             ),
                     )
                 },
@@ -222,7 +227,7 @@ impl QollectHudView {
                 )
             })
             .when(
-                (!self.tag_filter_open || self.snapshot.tag_facets.is_empty())
+                (!self.tag_filter_open || !has_manual_tags)
                     && !self.snapshot.active_filter.selected_tags.is_empty(),
                 |col| {
                     let match_all = self.snapshot.active_filter.tag_match_all;
@@ -247,7 +252,7 @@ impl QollectHudView {
                 },
             )
             .when(
-                self.tag_filter_open && !self.snapshot.tag_facets.is_empty(),
+                self.tag_filter_open && has_manual_tags,
                 |col| {
                     col.child(
                         div().child(render_tag_filter_panel(
@@ -265,41 +270,18 @@ impl QollectHudView {
             )
             .when(self.tray_pin_hint_visible, |col| {
                 col.child(
-                    h_flex()
-                        .id("hud-tray-pin-hint")
-                        .test_support()
-                        .w_full()
-                        .px(px(if is_mini { 8. } else { 12. }))
-                        .py(px(4.))
-                        .gap(px(6.))
-                        .items_center()
-                        .justify_between()
-                        .bg(palette.accent_soft_bg)
-                        .border_t_1()
-                        .border_color(palette.hairline)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(10.5))
-                                .text_color(palette.text_secondary)
-                                .child("想鼠标一点就开？点右下角 ^ 把 Qollect 图标拖到任务栏即可（或随时按当前热键）"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-dismiss-tray-hint")
-                                .test_support()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tray_pin_hint_visible = false;
-                                    this.presenter.update_ui_prefs_async(|prefs| {
-                                        prefs.tray_pin_hint_dismissed = true;
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon("x", 11.0, palette.text_tertiary)),
-                        ),
+                    h_flex().id("hud-tray-pin-hint").test_support().w_full()
+                        .px(px(if is_mini { 8. } else { 12. })).py(px(4.)).gap(px(6.))
+                        .items_center().justify_between().bg(palette.accent_soft_bg)
+                        .border_t_1().border_color(palette.hairline)
+                        .child(div().flex_1().min_w_0().text_size(px(10.5)).text_color(palette.text_secondary).child(h.tray_pin_hint))
+                        .child(div().id("btn-dismiss-tray-hint").test_support().flex_shrink_0().cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tray_pin_hint_visible = false;
+                                this.presenter.update_ui_prefs_async(|prefs| { prefs.tray_pin_hint_dismissed = true; });
+                                cx.notify();
+                            }))
+                            .child(lucide_icon("x", 11.0, palette.text_tertiary))),
                 )
             })
             .child(div().w_full().h(px(1.)).bg(palette.hairline))
@@ -307,13 +289,14 @@ impl QollectHudView {
 
     pub(super) fn render_type_filter_strip(&self, palette: &MacHudPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let active_type = self.snapshot.active_filter.type_filter;
+        let h = hud_text(self.locale());
         let specs = [
-            ("filter-type-all", "layout-grid", "全部类型", ContentTypeFilter::All),
-            ("filter-type-text", "type", "文本", ContentTypeFilter::Text),
-            ("filter-type-image", "image", "图片", ContentTypeFilter::Image),
-            ("filter-type-link", "link", "链接", ContentTypeFilter::Link),
-            ("filter-type-file", "file", "文件", ContentTypeFilter::File),
-            ("filter-type-code", "code", "代码", ContentTypeFilter::Code),
+            ("filter-type-all", "layout-grid", h.filter_all, ContentTypeFilter::All),
+            ("filter-type-text", "type", h.filter_text, ContentTypeFilter::Text),
+            ("filter-type-image", "image", h.filter_image, ContentTypeFilter::Image),
+            ("filter-type-link", "link", h.filter_link, ContentTypeFilter::Link),
+            ("filter-type-file", "file", h.filter_file, ContentTypeFilter::File),
+            ("filter-type-code", "code", h.filter_code, ContentTypeFilter::Code),
         ];
         h_flex().w_full().px(px(12.)).pb(px(6.)).items_center().gap(px(4.))
             .children(specs.into_iter().map(|(id, icon, tip, filter_val)| {

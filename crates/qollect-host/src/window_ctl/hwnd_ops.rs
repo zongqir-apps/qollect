@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 use super::geometry::{
-    choose_window_position_near_cursor_scaled, compute_clamped_physical_popup_size,
+    choose_window_position_near_cursor_scaled, compute_clamped_physical_popup_size, overlap_area,
 };
 #[cfg(target_os = "windows")]
 use super::wndproc_guard::{cancel_and_detach_win32_ime, drain_pending_char_and_ime_messages};
@@ -45,6 +45,80 @@ pub fn is_win32_hwnd_foreground(_raw_hwnd: usize) -> bool {
     false
 }
 
+/// True only when the HWND exists, is visible, and is not minimized (returns `false` for unbound HWND).
+#[cfg(target_os = "windows")]
+pub fn is_win32_hwnd_visible_not_iconic(raw_hwnd: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_win32_hwnd_visible_not_iconic(_raw_hwnd: usize) -> bool {
+    false
+}
+
+/// True when another foreground window sits above `raw_hwnd` in z-order AND visually overlaps its rect.
+#[cfg(target_os = "windows")]
+pub fn is_win32_hwnd_occluded_by_foreground(raw_hwnd: usize) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindow, GetWindowRect, GW_HWNDPREV,
+    };
+
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == hwnd {
+            return false;
+        }
+        let mut fg_above = false;
+        let mut cur = hwnd;
+        for _ in 0..64 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.is_invalid() || prev == cur {
+                break;
+            }
+            if prev == fg {
+                fg_above = true;
+                break;
+            }
+            cur = prev;
+        }
+        if !fg_above {
+            return false;
+        }
+        let mut wr = RECT::default();
+        let mut fg_r = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() || GetWindowRect(fg, &mut fg_r).is_err() {
+            return false;
+        }
+        let a = (wr.left, wr.top, (wr.right - wr.left).max(0), (wr.bottom - wr.top).max(0));
+        let b = (
+            fg_r.left,
+            fg_r.top,
+            (fg_r.right - fg_r.left).max(0),
+            (fg_r.bottom - fg_r.top).max(0),
+        );
+        overlap_area(a, b) > 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_win32_hwnd_occluded_by_foreground(_raw_hwnd: usize) -> bool {
+    false
+}
+
 /// Convert logical DIP dimensions to physical pixels for the monitor nearest `cursor`,
 /// position the HUD near the cursor within that monitor's work area, and bring it to foreground.
 #[cfg(target_os = "windows")]
@@ -56,9 +130,11 @@ pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i
         MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+        BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     };
 
     if raw_hwnd == 0 {
@@ -149,6 +225,21 @@ pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.is_invalid() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
     }
 }
 
@@ -166,7 +257,7 @@ pub fn clamp_win32_hwnd_to_work_area(raw_hwnd: usize, logical_w: i32, logical_h:
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
     };
 
     if raw_hwnd == 0 {
@@ -187,21 +278,25 @@ pub fn clamp_win32_hwnd_to_work_area(raw_hwnd: usize, logical_w: i32, logical_h:
             return;
         }
         let scale = (GetDpiForWindow(hwnd).max(96) as f32 / 96.0).clamp(1.0, 4.0);
-        let phys_w = ((logical_w.max(240) as f32) * scale).round() as i32;
-        let phys_h = ((logical_h.max(240) as f32) * scale).round() as i32;
+        let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
+        let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+        let (phys_w, phys_h) =
+            compute_clamped_physical_popup_size(logical_w, logical_h, scale, work_w, work_h);
         let max_x = (mi.rcWork.right - phys_w).max(mi.rcWork.left);
         let max_y = (mi.rcWork.bottom - phys_h).max(mi.rcWork.top);
         let clamped_x = wr.left.clamp(mi.rcWork.left, max_x);
         let clamped_y = wr.top.clamp(mi.rcWork.top, max_y);
-        if clamped_x != wr.left || clamped_y != wr.top {
+        let cur_w = wr.right - wr.left;
+        let cur_h = wr.bottom - wr.top;
+        if clamped_x != wr.left || clamped_y != wr.top || cur_w != phys_w || cur_h != phys_h {
             let _ = SetWindowPos(
                 hwnd,
                 None,
                 clamped_x,
                 clamped_y,
-                0,
-                0,
-                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+                phys_w,
+                phys_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }
@@ -240,6 +335,9 @@ pub fn set_win32_hwnd_always_on_top(raw_hwnd: usize, always_on_top: bool) {
         SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
 
+    if raw_hwnd != 0 && raw_hwnd == super::registered_hud_hwnd() {
+        super::HUD_ALWAYS_ON_TOP.store(always_on_top, std::sync::atomic::Ordering::SeqCst);
+    }
     if raw_hwnd == 0 {
         return;
     }

@@ -14,6 +14,8 @@ use qollect_core::repository::clipboard_repo::ClipboardRepository;
 use qollect_core::repository::config_repo::ConfigRepository;
 
 use crate::actions::PresenterAction;
+use crate::error::{PresenterError, PresenterResult};
+use crate::i18n::errors::ErrorMessageKey;
 use crate::presenter::{PresenterEventBridge, QollectPresenter};
 
 /// Minimal startup settings snapshot needed by a desktop shell before opening windows.
@@ -36,7 +38,7 @@ pub struct AppRuntime {
 
 impl AppRuntime {
     /// Boot `qollect-core` + `qollect-presenter` on a dedicated multi-thread Tokio runtime.
-    pub fn start(app_dir: PathBuf, initial_visible: bool) -> Result<Self, String> {
+    pub fn start(app_dir: PathBuf, initial_visible: bool) -> PresenterResult<Self> {
         qollect_core::crash_log::install_panic_hook();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -44,12 +46,21 @@ impl AppRuntime {
             .enable_all()
             .thread_name("qollect-core-rt")
             .build()
-            .map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
+            .map_err(|e| {
+                PresenterError::validation_detail(
+                    ErrorMessageKey::StartupInitFailed,
+                    format!("Tokio runtime: {e}"),
+                )
+            })?;
 
         qollect_core::async_rt::init_runtime_handle(runtime.handle().clone());
 
-        std::fs::create_dir_all(&app_dir)
-            .map_err(|e| format!("Failed to create app data dir {app_dir:?}: {e}"))?;
+        std::fs::create_dir_all(&app_dir).map_err(|e| {
+            PresenterError::validation_detail(
+                ErrorMessageKey::StartupInitFailed,
+                format!("data dir {app_dir:?}: {e}"),
+            )
+        })?;
 
         qollect_core::config::secure_store::init_secure_store(&app_dir);
         qollect_core::crash_log::refresh_log_paths();
@@ -81,7 +92,7 @@ impl AppRuntime {
 async fn init_core_and_presenter(
     app_dir: &Path,
     initial_visible: bool,
-) -> Result<(Arc<QollectPresenter>, StartupConfigSnapshot), String> {
+) -> PresenterResult<(Arc<QollectPresenter>, StartupConfigSnapshot)> {
     let db_path = app_dir.join("qollect.db");
     if let Err(err) = qollect_core::repository::restore_legacy_obfuscated_sqlite_header(&db_path) {
         eprintln!("[qollect-presenter] Legacy DB header recovery warning: {err}");
@@ -106,17 +117,18 @@ async fn init_core_and_presenter(
             }
         }
     }
-    let repository =
-        repo_opt.ok_or_else(|| format!("Failed to open SQLite database {db_path:?}: {last_err}"))?;
+    let repository = repo_opt.ok_or_else(|| {
+        PresenterError::storage(format!("open SQLite database {db_path:?}: {last_err}"))
+    })?;
 
     let config_repo = Arc::new(ConfigRepository::new(repository.pool().clone()));
     config_repo
         .init_table()
         .await
-        .map_err(|e| format!("Failed to initialize config table: {e}"))?;
+        .map_err(|e| PresenterError::storage(format!("init config table: {e}")))?;
 
     let platform = qollect_core::platform::create_platform()
-        .map_err(|e| format!("Failed to initialize OS clipboard backend: {e}"))?;
+        .map_err(|e| PresenterError::clipboard(format!("init OS clipboard backend: {e}")))?;
 
     let ai_cfg = config_repo
         .load_ai_config()
@@ -130,7 +142,7 @@ async fn init_core_and_presenter(
         .ok()
         .flatten()
         .filter(|cfg| cfg.enabled)
-        .and_then(|cfg| OcrService::new(cfg).ok());
+        .and_then(|cfg| OcrService::new_with_ai(cfg, Some(&ai_cfg)).ok());
     let general_cfg = config_repo
         .load_general_config()
         .await

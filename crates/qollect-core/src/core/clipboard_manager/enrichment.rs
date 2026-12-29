@@ -32,6 +32,7 @@ impl ClipboardManager {
                         let ocr_service_opt = match crate::ocr::ensure_ocr_service_ready(
                             &ocr_config_clone,
                             &config_repo_clone,
+                            &ai_config_clone,
                             true,
                         )
                         .await
@@ -353,7 +354,8 @@ impl ClipboardManager {
             Some(existing) => existing,
             None => {
                 let ocr_cfg = self.load_ocr_config().await.unwrap_or_default();
-                crate::ocr::OcrService::new(ocr_cfg)
+                let ai_cfg = self.load_ai_config().await.unwrap_or_default();
+                crate::ocr::OcrService::new_with_ai(ocr_cfg, Some(&ai_cfg))
                     .map_err(|e| format!("OCR 引擎初始化失败（请先在设置中配置 OCR）: {e}"))?
             }
         };
@@ -378,6 +380,25 @@ impl ClipboardManager {
         let _svc = crate::ocr::OcrService::new(config.clone())
             .map_err(|e| format!("OCR 配置校验失败: {e}"))?;
         Ok(format!("本地 OCR 引擎就绪 ({})", config.language))
+    }
+
+    /// Validate either offline native OCR or AI Vision OCR using the saved main AI credentials.
+    pub async fn test_ocr_config_async(
+        &self,
+        config: &crate::ocr::OcrConfig,
+    ) -> Result<String, String> {
+        match config.engine {
+            crate::ocr::OcrEngineMode::Native => Self::test_ocr_config(config),
+            crate::ocr::OcrEngineMode::AiVision => {
+                let ai_cfg = self.load_ai_config().await.unwrap_or_default();
+                let svc = crate::ocr::OcrService::new_with_ai(config.clone(), Some(&ai_cfg))
+                    .map_err(|e| format!("AI 视觉 OCR 配置失败: {e}"))?;
+                svc.test_connection()
+                    .await
+                    .map_err(|e| format!("AI 视觉 OCR 测试失败: {e}"))?;
+                Ok(format!("AI 视觉 OCR 连通性测试通过（{}）", svc.provider_name()))
+            }
+        }
     }
 
     /// Manually trigger AI semantic tag + title generation for an item and persist to SQLite.

@@ -9,10 +9,10 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, Entity, MouseButton, Subscription, Window,
     div, ease_out_quint, px,
 };
-use qollect_presenter::TagFacet;
+use qollect_presenter::{Locale, TagFacet, hud_text};
 
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HUD_TAG_FILTER_CONTEXT, HudSaveQuickNote, HudSmartEscape};
-use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha, text_tooltip};
+use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
 
 /// Split raw DB tag (`"AI:沟通技巧"` or `"工作"`) into `(clean_label, is_ai)`.
 pub fn parse_display_tag(raw: &str) -> (&str, bool) {
@@ -37,6 +37,7 @@ impl TagPickerState {
     pub fn new<V: 'static>(
         item_ids: Vec<String>,
         raw_existing_tags: &[String],
+        locale: Locale,
         window: &mut Window,
         cx: &mut Context<V>,
         on_enter: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -55,7 +56,8 @@ impl TagPickerState {
             }
             ai_candidates.retain(|ai| !selected_tags.iter().any(|u| u.eq_ignore_ascii_case(ai)));
         }
-        let ph = if is_batch_mode { "输入要追加的标签（保留原有标签）..." } else { "输入或点选标签，Enter 添加..." };
+        let h = hud_text(locale);
+        let ph = if is_batch_mode { h.ph_tag_batch } else { h.ph_tag_single };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
         let sub = cx.subscribe_in(&input, window, move |view, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => cx.notify(),
@@ -110,20 +112,26 @@ pub enum TagPickerEvent { Close, ToggleTag(String), PromoteAiTag(String), Trigge
 pub enum TagFilterEvent { ToggleTag(String), ToggleMatchMode, ClearTags }
 
 pub fn render_tag_picker_modal<V: 'static, F>(
-    picker: &TagPickerState, facets: &[TagFacet], corner_r: f32, palette: &MacHudPalette, cx: &mut Context<V>, on_event: F,
+    picker: &TagPickerState, facets: &[TagFacet], locale: Locale, corner_r: f32, palette: &MacHudPalette, cx: &mut Context<V>, on_event: F,
 ) -> AnyElement
 where
     F: Fn(&mut V, TagPickerEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
+    let h = hud_text(locale);
     let q = picker.input.read(cx).value().trim().to_lowercase();
     let can_ai = !picker.is_batch_mode;
-    let title = if picker.is_batch_mode { format!("批量追加标签 ({} 条)", picker.item_ids.len()) } else { "标签".to_string() };
-    let suggested: Vec<&TagFacet> = facets.iter().filter(|f| q.is_empty() || f.tag.to_lowercase().contains(&q)).take(36).collect();
+    let title = if picker.is_batch_mode { qollect_presenter::i18n::hud::batch_tag_title(locale, picker.item_ids.len()) } else { h.tag_title_single.to_string() };
+    let suggested_cap = if q.is_empty() { 16 } else { 36 };
+    let suggested: Vec<&TagFacet> = facets
+        .iter()
+        .filter(|f| !f.is_ai_only && (q.is_empty() || f.tag.to_lowercase().contains(&q)))
+        .take(suggested_cap)
+        .collect();
     let (on_bg, on_esc, on_ctrl_enter, on_x, on_ai, on_save) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
 
     div().id("hud-quick-overlay").key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full()
         .rounded(px(corner_r))
-        .bg(rgba_alpha(0x000000, if palette.is_dark { 0.36 } else { 0.16 }))
+        .bg(palette.modal_scrim())
         .flex().items_center().justify_center().px(px(14.))
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, TagPickerEvent::Close, w, cx); }))
         .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| { cx.stop_propagation(); on_ctrl_enter(v, TagPickerEvent::Save, w, cx); }))
@@ -136,7 +144,7 @@ where
                 .child(
                     h_flex().w_full().items_center().justify_between()
                         .child(h_flex().items_center().gap(px(5.)).child(lucide_icon("tag", 12.5, palette.accent)).child(div().text_size(px(12.)).font_medium().text_color(palette.text_primary).child(title)))
-                        .child(div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(99.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip("关闭 (Esc)"))
+                        .child(div().id("btn-overlay-cancel").test_support().w(px(22.)).h(px(22.)).rounded(px(99.)).bg(palette.chip_bg).flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_close_esc))
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, TagPickerEvent::Close, w, cx); }))
                             .child(lucide_icon("x", 11.5, palette.text_secondary))),
                 )
@@ -150,7 +158,7 @@ where
                     })))
                 })
                 .child(div().w_full().h(px(30.)).px(px(8.)).rounded(px(7.)).bg(palette.input_bg).border_1().border_color(palette.input_border).flex().items_center()
-                    .child(Input::new(&picker.input).id("hud-overlay-input").aria_label("标签").appearance(false).bordered(false).w_full()))
+                    .child(Input::new(&picker.input).id("hud-overlay-input").aria_label(h.tag_title_single).appearance(false).bordered(false).w_full()))
                 .when(!picker.ai_candidates.is_empty(), |col| {
                     col.child(h_flex().w_full().flex_wrap().items_center().gap(px(4.)).child(lucide_icon("sparkles", 11.0, palette.accent))
                         .children(picker.ai_candidates.iter().enumerate().map(|(ix, ai)| {
@@ -202,7 +210,12 @@ where
     F: Fn(&mut V, TagFilterEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
     let q = search_input.read(cx).value().trim().to_lowercase();
-    let visible: Vec<&TagFacet> = facets.iter().filter(|f| q.is_empty() || f.tag.to_lowercase().contains(&q)).take(32).collect();
+    let visible_cap = if q.is_empty() { 16 } else { 32 };
+    let visible: Vec<&TagFacet> = facets
+        .iter()
+        .filter(|f| !f.is_ai_only && (q.is_empty() || f.tag.to_lowercase().contains(&q)))
+        .take(visible_cap)
+        .collect();
     let (on_mode, on_clear) = (on_event.clone(), on_event.clone());
 
     v_flex().id("hud-tag-filter-panel").key_context(HUD_TAG_FILTER_CONTEXT).w_full().px(px(12.)).pb(px(7.)).gap(px(5.))

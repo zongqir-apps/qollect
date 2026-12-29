@@ -6,10 +6,11 @@ pub mod window_ctl;
 pub use mimalloc::MiMalloc;
 
 pub use hotkey::{
-    is_reserved_system_shortcut, parse_global_hotkey, resolve_startup_hotkey,
-    HotkeySuppressionState, ParsedGlobalHotkey, DEFAULT_TOGGLE_SHORTCUT, HOTKEY_POST_KEYUP_DRAIN_MS,
-    HOTKEY_SUPPRESS_MAX_MS, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT, WIN32_MOD_SHIFT,
-    WIN32_MOD_WIN,
+    decide_hotkey_toggle, is_reserved_system_shortcut, parse_global_hotkey, resolve_startup_hotkey,
+    HotkeySuppressionState, HotkeyToggleDecision, ParsedGlobalHotkey, DEFAULT_TOGGLE_SHORTCUT,
+    HOTKEY_POST_KEYUP_DRAIN_MS, HOTKEY_RECENT_SHOW_GRACE_MS, HOTKEY_SUPPRESS_MAX_MS,
+    HOTKEY_TOGGLE_DEBOUNCE_MS, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT,
+    WIN32_MOD_SHIFT, WIN32_MOD_WIN,
 };
 pub use tray_daemon::{
     build_tray_menu_labels, build_tray_tooltip, render_tray_icon_dib, resolve_tray_visual_state,
@@ -27,12 +28,12 @@ pub use window_ctl::{
     choose_window_position_near_cursor, choose_window_position_near_cursor_scaled,
     clamp_win32_hwnd_to_work_area, compute_clamped_physical_popup_size,
     ensure_win32_user_font_installed, hide_win32_hwnd, hud_window_corner_radius_px,
-    is_win32_autostart_enabled, is_win32_hwnd_foreground, is_win32_hwnd_visible_or_unbound,
-    is_win32_vk_pressed, launch_silent_windows_installer, register_hud_hwnd_and_install_guard,
-    registered_hud_hwnd,
-    resolve_default_app_data_dir, set_win32_autostart, set_win32_hwnd_always_on_top,
-    should_enable_win11_acrylic, should_start_minimized_from_args, show_win32_hwnd_near_cursor,
-    trim_process_heap, trim_win32_working_set, SingleInstanceGuard, WIN11_22H2_MIN_BUILD,
+    is_hud_always_on_top, is_win32_autostart_enabled, is_win32_hwnd_foreground,
+    is_win32_hwnd_occluded_by_foreground, is_win32_hwnd_visible_not_iconic,
+    is_win32_hwnd_visible_or_unbound, is_win32_vk_pressed, launch_silent_windows_installer,
+    register_hud_hwnd_and_install_guard, registered_hud_hwnd, resolve_default_app_data_dir,
+    set_win32_autostart, set_win32_hwnd_always_on_top, should_start_minimized_from_args,
+    show_win32_hwnd_near_cursor, trim_process_heap, trim_win32_working_set, SingleInstanceGuard,
 };
 
 #[cfg(test)]
@@ -167,7 +168,6 @@ mod tests {
             hotkey_label: Some("Alt+X".to_string()),
             is_hud_visible: false,
             is_paused: true,
-            is_mini_density: false,
             today_count: 5,
             has_update: true,
             just_copied: true,
@@ -179,7 +179,6 @@ mod tests {
         let labels = build_tray_menu_labels(&tray_snap);
         assert_eq!(labels.toggle_hud, "显示主面板\tAlt+X");
         assert_eq!(labels.toggle_pause, "继续剪贴板记录");
-        assert_eq!(labels.toggle_density, "切换极简悬浮视图");
 
         let daemon = TrayDaemonHandle::headless_for_test(Some(alt_x), tray_snap);
         assert!(daemon.is_hotkey_registered());
@@ -189,6 +188,53 @@ mod tests {
         assert!(!daemon.is_hotkey_registered());
         daemon.shutdown();
         assert!(daemon.is_stopped());
+    }
+
+    #[test]
+    fn oversized_popup_dimensions_clamp_strictly_within_work_area() {
+        let (pw, ph) = crate::compute_clamped_physical_popup_size(1280, 1080, 1.5, 1920, 1040);
+        assert_eq!(pw, 1920);
+        assert_eq!(ph, 1040);
+    }
+
+    #[test]
+    fn decide_hotkey_toggle_covers_all_seven_branches() {
+        use crate::{decide_hotkey_toggle, HotkeyToggleDecision};
+        // 1. Hidden -> Show
+        assert_eq!(
+            decide_hotkey_toggle(1000, 0, 0, false, false, false, false),
+            HotkeyToggleDecision::ShowHud
+        );
+        // 2. Foreground visible -> Hide
+        assert_eq!(
+            decide_hotkey_toggle(1000, 500, 0, true, true, false, false),
+            HotkeyToggleDecision::HideHud
+        );
+        // 3. Visible, SetForegroundWindow failed, not occluded -> Hide
+        assert_eq!(
+            decide_hotkey_toggle(1000, 500, 0, true, false, false, false),
+            HotkeyToggleDecision::HideHud
+        );
+        // 4. Rapid second press inside 450ms show grace (even if temporarily occluded) -> Hide
+        assert_eq!(
+            decide_hotkey_toggle(1300, 1000, 1000, true, false, false, true),
+            HotkeyToggleDecision::HideHud
+        );
+        // 5. Pinned (always on top) non-foreground -> Hide
+        assert_eq!(
+            decide_hotkey_toggle(2000, 1000, 0, true, false, true, true),
+            HotkeyToggleDecision::HideHud
+        );
+        // 6. Non-pinned, visible, occluded by another foreground window, outside grace -> Show
+        assert_eq!(
+            decide_hotkey_toggle(2000, 1000, 1000, true, false, false, true),
+            HotkeyToggleDecision::ShowHud
+        );
+        // 7. Bounce inside 120ms debounce window -> IgnoreDebounce
+        assert_eq!(
+            decide_hotkey_toggle(1080, 1000, 1000, true, true, false, false),
+            HotkeyToggleDecision::IgnoreDebounce
+        );
     }
 
     #[test]
@@ -352,18 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn win11_acrylic_gate_requires_opt_in_and_build_22621_or_newer() {
-        use crate::window_ctl::{should_enable_win11_acrylic, WIN11_22H2_MIN_BUILD};
-
-        assert_eq!(WIN11_22H2_MIN_BUILD, 22621);
-        assert!(!should_enable_win11_acrylic(19045, true));
-        assert!(!should_enable_win11_acrylic(22000, true));
-        assert!(!should_enable_win11_acrylic(22621, false));
-        assert!(should_enable_win11_acrylic(22621, true));
-        assert!(should_enable_win11_acrylic(26100, true));
-    }
-
-    #[test]
     fn tray_icons_and_tooltips_cover_all_four_states_and_both_taskbar_themes() {
         use crate::tray_daemon::{
             render_tray_icon_dib, resolve_tray_visual_state, TrayIconTheme, TrayIconVisualState,
@@ -430,6 +464,41 @@ mod tests {
         for i in 0..rendered.len() {
             for j in (i + 1)..rendered.len() {
                 assert_ne!(rendered[i], rendered[j], "icons {i} and {j} must differ");
+            }
+        }
+    }
+
+    #[test]
+    fn english_tray_tooltips_and_menu_labels_contain_zero_cjk_across_all_states() {
+        let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let states = [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ];
+        for (is_hud_visible, is_paused, has_update, just_copied) in states {
+            let snap = TrayMenuSnapshot {
+                language: "en-US".to_string(),
+                hotkey_label: Some("Alt+X".to_string()),
+                is_hud_visible,
+                is_paused,
+                today_count: 7,
+                has_update,
+                just_copied,
+            };
+            let tip = build_tray_tooltip(&snap);
+            let labels = build_tray_menu_labels(&snap);
+            assert!(!has_cjk(&tip), "CJK leaked into EN tray tooltip: {tip}");
+            for lbl in [
+                &labels.toggle_hud,
+                &labels.toggle_pause,
+                &labels.open_settings,
+                &labels.quit_app,
+            ] {
+                assert!(!has_cjk(lbl), "CJK leaked into EN tray label: {lbl}");
+                assert!(!lbl.trim().is_empty());
             }
         }
     }

@@ -41,7 +41,6 @@ pub enum TrayDaemonEvent {
     ToggleHud,
     ShowHud,
     HideHud,
-    ToggleDensity,
     TogglePauseRecording,
     OpenSettings,
     QuitApp,
@@ -54,7 +53,6 @@ pub struct TrayMenuSnapshot {
     pub hotkey_label: Option<String>,
     pub is_hud_visible: bool,
     pub is_paused: bool,
-    pub is_mini_density: bool,
     pub today_count: usize,
     pub has_update: bool,
     pub just_copied: bool,
@@ -67,7 +65,6 @@ impl Default for TrayMenuSnapshot {
             hotkey_label: Some("Alt+X".to_string()),
             is_hud_visible: false,
             is_paused: false,
-            is_mini_density: false,
             today_count: 0,
             has_update: false,
             just_copied: false,
@@ -92,7 +89,6 @@ pub fn resolve_tray_visual_state(state: &TrayMenuSnapshot) -> TrayIconVisualStat
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuLabels {
     pub toggle_hud: String,
-    pub toggle_density: String,
     pub toggle_pause: String,
     pub open_settings: String,
     pub quit_app: String,
@@ -137,13 +133,6 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
         _ => base_toggle.to_string(),
     };
 
-    let toggle_density = match (is_zh, state.is_mini_density) {
-        (true, true) => "切换双栏预览视图".to_string(),
-        (true, false) => "切换极简悬浮视图".to_string(),
-        (false, true) => "Switch to Split Preview".to_string(),
-        (false, false) => "Switch to Mini HUD".to_string(),
-    };
-
     let toggle_pause = match (is_zh, state.is_paused) {
         (true, true) => "继续剪贴板记录".to_string(),
         (true, false) => "暂停剪贴板记录".to_string(),
@@ -165,7 +154,6 @@ pub fn build_tray_menu_labels(state: &TrayMenuSnapshot) -> TrayMenuLabels {
 
     TrayMenuLabels {
         toggle_hud,
-        toggle_density,
         toggle_pause,
         open_settings,
         quit_app,
@@ -401,7 +389,18 @@ impl TrayDaemonHandle {
                     }
                 }
                 let result = reply.take().unwrap_or_else(|| {
-                    Err("快捷键应用超时，请关闭托盘菜单后重试".to_string())
+                    let is_zh = self
+                        .inner
+                        .menu_snapshot
+                        .lock()
+                        .language
+                        .to_ascii_lowercase()
+                        .starts_with("zh");
+                    Err(if is_zh {
+                        "快捷键应用超时，请关闭托盘菜单后重试".to_string()
+                    } else {
+                        "Shortcut update timed out. Close the tray menu and retry.".to_string()
+                    })
                 });
                 self.inner.event_notify.notify_one();
                 return result;

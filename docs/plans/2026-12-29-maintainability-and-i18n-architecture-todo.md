@@ -6,24 +6,20 @@
 
 ## 一、长期可维护性与可扩展性清单
 
-- [ ] **K0-1 版本号收敛为唯一真源（`Cargo.toml`）**
-  - **现状**：实查存在多处版本漂移——`Cargo.toml` 为 `1.2.1`；`crates/qollect-gpui/assets/qollect-gpui.rc:15,19` 仍为 `1.2.0.0` / `1.2.0`；`packaging/windows/qollect-gpui.iss:6` 与 `.github/workflows/release-gpui.yml:49` 兜底值仍为 `1.1.0`；`crates/qollect-core/src/http_client.rs:14` 的 `user_agent` 写死为 `Qollect/1.2`。
-  - **方案**：以 `[workspace.package].version` 为唯一真源；`build.rs` / 发版工作流动态注入 `.rc` 版本与 `User-Agent`，移除 `iss` 和 workflow 中过时的硬编码兜底版本；可补一条测试断言发版元数据与 `CARGO_PKG_VERSION` 一致。
+- [x] **K0-1 版本号收敛为唯一真源（`Cargo.toml`）**
+  - **已落地（Wave 1）**：`crates/qollect-core/src/http_client.rs` 改用 `concat!("Qollect/", env!("CARGO_PKG_VERSION"))`；删除过时的 `crates/qollect-gpui/assets/qollect-gpui.rc` 及 `build.rs` 中的 `rerun-if-changed`；`packaging/windows/qollect-gpui.iss` 移除 `"1.1.0"` 兜底并改为 `#error` 强校验；`.github/workflows/release-gpui.yml` 在空输入时动态解析 `Cargo.toml`；新增 `enforces_single_source_version_metadata` 自动化防火墙测试。
 
-- [ ] **K1-1 逐步用强类型 `PresenterError` 替代 `Result<T, String>`**
-  - **现状**：`qollect-presenter` 对外接口几乎全返回 `Result<..., String>`（`qollect-core` + `qollect-presenter` 错误/unwrap 匹配达 344 处），且用户提示文案直接硬编码拼在 `core` / `presenter` 层。
-  - **方案**：不搞一次性大爆炸重写，从新接口与高改动路径开始引入极简枚举（`NotFound` / `Validation` / `Storage` / `Network` / `Cancelled` / `PermissionDenied`），**后端只返回错误码与结构化参数，展示文案统一由 UI 层通过 i18n 目录翻译**。
-  - **收益**：UI 可按错误语义精准决策（如条目已删静默跳过、网络超时提供重试按钮），且彻底解除后端对中文文案的耦合。
+- [x] **K1-1 逐步用强类型 `PresenterError` 替代 `Result<T, String>`**（已于 `v1.3.2` 全量收敛）
+  - **已落地**：`crates/qollect-presenter/src/error.rs` 与 `i18n/errors.rs` 覆盖全部 28 种错误变体，存量 29 处 `Result<T, String>` 公开签名全部迁至 `PresenterResult<T>`，UI 调用端统一经 `show_err` 本地化展示。
 
-- [ ] **K1-2 隔离 pre-1.0 的 `gpui-kit` 升级爆炸半径**
+- **K1-2 隔离 pre-1.0 的 `gpui-kit` 升级爆炸半径**（长期约定）
   - **现状**：`crates/qollect-gpui/Cargo.toml` 锁定 `gpui-kit = "1.1.0"` 与 `"gpui-pre"`，视图代码多处直接调用上游组件 API。
   - **约定**：保持高频复用原语（按钮、图标、tooltip、边框/阴影 token、动效时长）收敛在 `theme.rs` 与少量共享 helper；升级 `gpui-kit` 始终单开分支验证，不与业务功能混提。
 
-- [ ] **K2-1 SQLite Schema 降级 / 回滚保护**
-  - **背景**：个人 dogfooding 允许激进试新版本，回滚老版本安装包是常见逃生路径。
-  - **方案**：确保迁移前自动备份（沿用现有 `backup_database_before_migration`）；若旧版程序打开了更高 `schema_version` 的数据库，明确报错拒绝覆盖写入，保护新数据不被老代码破坏。
+- [x] **K2-1 SQLite Schema 降级 / 回滚保护**
+  - **已落地（Wave 1）**：`migrations.rs` 在 `db_version > CURRENT_SCHEMA_VERSION` 时记录 `ERROR` 并直接返回 `Err(sqlx::Error::Protocol(...))` 拒绝打开写入，已补回归单测 `refuses_to_open_database_with_newer_schema_version`。
 
-- [ ] **K2-2 守住克制的 Trait 边界**
+- **K2-2 守住克制的 Trait 边界**（长期约定）
   - **现状**：全仓仅 4 个核心 `pub trait`（`PlatformClipboard`、`OcrProvider`、`HudShellHost`、`CoreEventSink`），抽象极为干净。
   - **约定**：严禁为“未来可能”提前引入插件注册表或空转抽象层，坚持真实需求驱动。
 
@@ -68,13 +64,10 @@ flowchart LR
 
 ### 2.4 分阶段实施路径（防止一次性大改炸掉主线）
 
-- **Phase 0（基线与边界）**：先确认现役 `language` 字段的唯一真源（`general_cfg.language`），建好 `i18n/` 模块框架（按模块拆小，严守单文件 `< 800` 行）和 `enforces_no_hardcoded_cjk` 存量棘轮（先锁定允许文件计数，只减不增！）。
-- **Phase 1（后端与错误解耦）**：配合 `K1-1` 把 `presenter` / `settings` 的中文错误 Toast 与 `transforms.rs`、`format.rs` 相对时间文案迁入 `i18n/`。
-- **Phase 2（托盘与核心视图迁移）**：迁移 `tray_daemon.rs` 菜单/Tooltip、`hud_view/`、`preview/`、`modals/`、`settings/panels.rs` 与 `context_menu.rs`。
-- **Phase 3（严苛防火墙收口 + 英文版宽度验收）**：
-  - 将 `enforces_no_hardcoded_cjk` 棘轮阈值收紧至 **0**，并开启语言切换实时生效测试（无需重启即可切换托盘/HUD/设置页）。
-  - **英文文本膨胀验收（必做！）**：英文标签通常比中文长 `20%~40%`——必须在 **`Mini (320×450)`**、`Normal (480×560)` 及窄窗设置页（`375×667`、`560×700`）下逐页核对按钮不竖排挤压、不截断、不重叠。
-  - **单测补齐**：在 `qollect-gpui` 增加 `#[gpui_kit::test]` 覆盖中/英切换后四处视图（历史流/收藏区/预览抽屉/设置页）实时刷新且无遗留旧语言字符串。
+- [x] **Phase 0（基线与边界）**：已落地 `crates/qollect-presenter/src/i18n/`（`Locale`、`errors`、`time`、`transforms`、`toasts`，无 `_ =>` 通配符）、目录非空/无 `{}` 残余校验单测，以及 `enforces_presenter_i18n_and_cjk_ratchet_firewall`（`<= 4` 文件）与 `enforces_ui_cjk_ratchet_firewall`（`<= 18` 文件）双棘轮防火墙。
+- [x] **Phase 1（后端与错误解耦）**：配合 `K1-1` 已将 `transforms.rs`、`format.rs` 相对时间、`presenter/mod.rs`、`dispatch_items.rs`、`dispatch_paste.rs` 的错误与 Toast 文案全部迁入 `i18n/`，上述 5 个生产文件实现零裸写 CJK（`settings.rs` 等存量后续按需迁移）。
+- [x] **Phase 2（托盘与核心视图迁移）**：已于 `v1.3.2` 全量迁移 `qollect-host` 托盘提示/错误、`qollect-presenter` 全域词表（`i18n/{patterns,hud,settings,time,email,errors}.rs`），以及 `qollect-gpui` 全部 18 个视图/弹窗/设置文件（`theme.rs`、`hud_view/`、`preview/`、`modals/`、`settings/`）。
+- [x] **Phase 3（严苛防火墙收口 + 双语切换测试）**：已于 `v1.3.2` 完成——`enforces_presenter_i18n_and_cjk_ratchet_firewall` 与 `enforces_ui_cjk_ratchet_firewall` 双棘轮均收紧至 **0**；新增 `switches_locale_live_across_hud_preview_modals_and_mini` 无头 GPUI 测试与 `english_tray_tooltips_and_menu_labels_contain_zero_cjk_across_all_states` 托盘测试（Windows 实机多 DPI 英文宽度复核仍待 Windows 硬件手动核验）。
 
 ### 2.5 明确不做（防过度设计）
 

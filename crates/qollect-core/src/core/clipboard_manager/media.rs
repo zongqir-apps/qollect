@@ -132,44 +132,27 @@ impl ClipboardManager {
             return Ok(None);
         };
 
-        let (content_hash, normalized_png) = if let Some(rgba) = decoded.as_rgba8() {
-            let hash = ClipboardItem::calculate_rgba_hash(
-                decoded.width(),
-                decoded.height(),
-                rgba.as_raw(),
-            );
-            let mut png = Vec::new();
-            use image::codecs::png::PngEncoder;
-            use image::ImageEncoder;
-            PngEncoder::new(&mut png)
-                .write_image(
-                    rgba.as_raw(),
-                    decoded.width(),
-                    decoded.height(),
-                    image::ColorType::Rgba8.into(),
-                )
-                .map_err(|e| format!("Failed to encode promoted image as png: {}", e))?;
-            (hash, png)
-        } else {
-            let rgba = decoded.to_rgba8();
-            let hash = ClipboardItem::calculate_rgba_hash(
-                decoded.width(),
-                decoded.height(),
-                rgba.as_raw(),
-            );
-            let mut png = Vec::new();
-            use image::codecs::png::PngEncoder;
-            use image::ImageEncoder;
-            PngEncoder::new(&mut png)
-                .write_image(
-                    rgba.as_raw(),
-                    decoded.width(),
-                    decoded.height(),
-                    image::ColorType::Rgba8.into(),
-                )
-                .map_err(|e| format!("Failed to encode promoted image as png: {}", e))?;
-            (hash, png)
+        let owned_rgba;
+        let rgba = match decoded.as_rgba8() {
+            Some(buf) => buf,
+            None => {
+                owned_rgba = decoded.to_rgba8();
+                &owned_rgba
+            }
         };
+        let content_hash =
+            ClipboardItem::calculate_rgba_hash(decoded.width(), decoded.height(), rgba.as_raw());
+        let mut normalized_png = Vec::new();
+        use image::codecs::png::PngEncoder;
+        use image::ImageEncoder;
+        PngEncoder::new(&mut normalized_png)
+            .write_image(
+                rgba.as_raw(),
+                decoded.width(),
+                decoded.height(),
+                image::ColorType::Rgba8.into(),
+            )
+            .map_err(|e| format!("Failed to encode promoted image as png: {}", e))?;
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?

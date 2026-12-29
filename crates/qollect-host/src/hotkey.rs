@@ -10,6 +10,42 @@ pub const WIN32_MOD_NOREPEAT: u32 = 0x4000;
 pub const DEFAULT_TOGGLE_SHORTCUT: &str = "alt+x";
 pub const HOTKEY_SUPPRESS_MAX_MS: u64 = 450;
 pub const HOTKEY_POST_KEYUP_DRAIN_MS: u64 = 60;
+pub const HOTKEY_TOGGLE_DEBOUNCE_MS: u64 = 120;
+pub const HOTKEY_RECENT_SHOW_GRACE_MS: u64 = 450;
+
+/// Deterministic decision returned on global `WM_HOTKEY` toggle presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyToggleDecision {
+    IgnoreDebounce,
+    HideHud,
+    ShowHud,
+}
+
+/// Resolve whether a global hotkey press should debounce, hide, or show the HUD.
+/// Prevents `Alt+X` from stalling when Windows foreground-lock silently rejects `SetForegroundWindow`
+/// or when a second press arrives before the UI thread finishes activating the newly shown window.
+pub fn decide_hotkey_toggle(
+    now_ms: u64,
+    last_accepted_ms: u64,
+    last_show_dispatched_ms: u64,
+    is_visible_not_iconic: bool,
+    is_foreground: bool,
+    is_always_on_top: bool,
+    is_occluded_by_foreground: bool,
+) -> HotkeyToggleDecision {
+    if last_accepted_ms != 0 && now_ms.saturating_sub(last_accepted_ms) < HOTKEY_TOGGLE_DEBOUNCE_MS {
+        return HotkeyToggleDecision::IgnoreDebounce;
+    }
+    let recently_shown = last_show_dispatched_ms != 0
+        && now_ms.saturating_sub(last_show_dispatched_ms) <= HOTKEY_RECENT_SHOW_GRACE_MS;
+    if is_visible_not_iconic
+        && (is_foreground || is_always_on_top || !is_occluded_by_foreground || recently_shown)
+    {
+        HotkeyToggleDecision::HideHud
+    } else {
+        HotkeyToggleDecision::ShowHud
+    }
+}
 
 /// Parsed global hotkey specification ready for Win32 `RegisterHotKey` and tray UI display.
 #[derive(Debug, Clone, PartialEq, Eq)]

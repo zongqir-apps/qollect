@@ -26,11 +26,16 @@ use crate::transforms::TransformRuleId;
 #[derive(Default)]
 struct RecordingPlatformClipboard {
     written_texts: Mutex<Vec<String>>,
+    fail_next_set_content: Mutex<Option<String>>,
 }
 
 impl RecordingPlatformClipboard {
     fn take_written(&self) -> Vec<String> {
         std::mem::take(&mut *self.written_texts.lock())
+    }
+
+    fn fail_next_set_with(&self, msg: impl Into<String>) {
+        *self.fail_next_set_content.lock() = Some(msg.into());
     }
 }
 
@@ -45,6 +50,9 @@ impl PlatformClipboard for RecordingPlatformClipboard {
     }
 
     async fn set_content(&self, content: ClipboardContent) -> Result<(), ClipboardError> {
+        if let Some(msg) = self.fail_next_set_content.lock().take() {
+            return Err(ClipboardError::AccessError(msg));
+        }
         self.written_texts.lock().push(content.to_string());
         Ok(())
     }
@@ -359,7 +367,7 @@ async fn isolates_history_and_collection_filters_and_pin_vs_favorite_semantics()
     assert_eq!(snap.cards.len(), 3);
     // Verify semantic surface: pin_only item is NOT treated as collection favorite
     assert!(!snap.cards[0].is_collection_favorite);
-    assert_eq!(snap.cards[0].id, id_pin_only);
+    assert_eq!(snap.cards[0].id.as_ref(), id_pin_only.as_str());
 
     // Apply tag filter `dev` in History mode -> matches 2 items
     harness
@@ -388,7 +396,7 @@ async fn isolates_history_and_collection_filters_and_pin_vs_favorite_semantics()
     assert_eq!(coll_snap.surface_mode, SurfaceMode::Collection);
     assert!(coll_snap.active_filter.selected_tags.is_empty());
     assert_eq!(coll_snap.cards.len(), 1);
-    assert_eq!(coll_snap.cards[0].id, id_fav);
+    assert_eq!(coll_snap.cards[0].id.as_ref(), id_fav.as_str());
     assert!(coll_snap.cards[0].is_collection_favorite);
 
     // Switch back to History -> `dev` tag filter is still intact!
@@ -417,10 +425,10 @@ async fn isolates_history_and_collection_filters_and_pin_vs_favorite_semantics()
         .unwrap();
 
     let updated = harness.presenter.snapshot();
-    let card_plain = updated.cards.iter().find(|c| c.id == id_plain).unwrap();
+    let card_plain = updated.cards.iter().find(|c| c.id.as_ref() == id_plain.as_str()).unwrap();
     assert!(card_plain.is_collection_favorite);
 
-    let card_fav = updated.cards.iter().find(|c| c.id == id_fav).unwrap();
+    let card_fav = updated.cards.iter().find(|c| c.id.as_ref() == id_fav.as_str()).unwrap();
     assert!(card_fav.is_collection_favorite);
 }
 
@@ -472,7 +480,7 @@ async fn keyboard_navigation_timeline_jumps_and_three_stage_escape() {
     let snap = harness.presenter.snapshot();
     assert!(snap.is_panel_visible);
     assert_eq!(snap.focused_index, Some(0));
-    assert_eq!(snap.cards[0].id, today_id);
+    assert_eq!(snap.cards[0].id.as_ref(), today_id.as_str());
     // Verify color swatch automatically projected onto both card & detail preview
     assert_eq!(
         snap.cards[0].color_swatch.as_ref().unwrap().hex,
@@ -490,7 +498,7 @@ async fn keyboard_navigation_timeline_jumps_and_three_stage_escape() {
         .await
         .unwrap();
     assert_eq!(eff_down, vec![ShellEffect::ScrollToCardIndex(1)]);
-    assert_eq!(harness.presenter.snapshot().cards[1].id, yesterday_id);
+    assert_eq!(harness.presenter.snapshot().cards[1].id.as_ref(), yesterday_id.as_str());
 
     // Jump directly to Last7Days via Alt+3 timeline bucket
     let eff_jump = harness
@@ -691,11 +699,11 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
     // Verify 1-based FIFO queue badges on cards
     let snap_fifo = harness.presenter.snapshot();
     assert_eq!(
-        snap_fifo.cards.iter().find(|c| c.id == id1).unwrap().queue_badge,
+        snap_fifo.cards.iter().find(|c| c.id.as_ref() == id1.as_str()).unwrap().queue_badge,
         Some(1)
     );
     assert_eq!(
-        snap_fifo.cards.iter().find(|c| c.id == id3).unwrap().queue_badge,
+        snap_fifo.cards.iter().find(|c| c.id.as_ref() == id3.as_str()).unwrap().queue_badge,
         Some(3)
     );
 
@@ -758,7 +766,7 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
             .snapshot()
             .cards
             .iter()
-            .find(|c| c.id == id2)
+            .find(|c| c.id.as_ref() == id2.as_str())
             .unwrap()
             .queue_badge,
         Some(1)
@@ -864,7 +872,7 @@ async fn notes_tags_type_filters_pagination_and_live_core_event_refresh() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if rx.borrow().cards.iter().any(|c| c.id == live_id) {
+            if rx.borrow().cards.iter().any(|c| c.id.as_ref() == live_id.as_str()) {
                 break;
             }
             rx.changed().await.expect("watch channel open");
@@ -950,7 +958,7 @@ async fn notes_tags_type_filters_pagination_and_live_core_event_refresh() {
         .await
         .unwrap();
     assert_eq!(harness.presenter.snapshot().cards.len(), 1);
-    assert_eq!(harness.presenter.snapshot().cards[0].id, live_id);
+    assert_eq!(harness.presenter.snapshot().cards[0].id.as_ref(), live_id.as_str());
 }
 
 #[tokio::test]
@@ -994,7 +1002,7 @@ async fn hydrates_truncated_large_item_in_preview_and_supports_load_more_paginat
     let page1 = harness.presenter.snapshot();
     assert_eq!(page1.cards.len(), 60);
     assert!(page1.has_more);
-    assert_eq!(page1.cards[0].id, large_id);
+    assert_eq!(page1.cards[0].id.as_ref(), large_id.as_str());
     // `get_recent_light` truncates card projection, while focused `PreviewViewModel` hydrates full 20KB text!
     let preview = page1.preview.as_ref().expect("Normal mode hydrates preview");
     assert_eq!(preview.id, large_id);
@@ -1302,7 +1310,7 @@ async fn batch_add_tags_preserves_existing_and_ai_tags_and_collection_unfav_stay
     harness.presenter.dispatch(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_b.clone()) }).await.unwrap();
     let coll_snap = harness.presenter.snapshot();
     assert_eq!(coll_snap.cards.len(), 2);
-    assert!(!coll_snap.cards.iter().find(|c| c.id == id_b).unwrap().is_collection_favorite);
+    assert!(!coll_snap.cards.iter().find(|c| c.id.as_ref() == id_b.as_str()).unwrap().is_collection_favorite);
 
     // Switching away and back clears session-unfavorited items
     harness.presenter.dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::History)).await.unwrap();
@@ -1592,7 +1600,7 @@ async fn soft_delete_and_unfavorite_emit_undo_toast_and_restore_cleanly() {
         .unwrap();
     let snap = harness.presenter.snapshot();
     assert_eq!(snap.cards.len(), 1);
-    assert_eq!(snap.cards[0].id, item_id);
+    assert_eq!(snap.cards[0].id.as_ref(), item_id.as_str());
     assert_eq!(snap.focused_index, Some(0));
 
     // Restored item is searchable via FTS again.
@@ -1602,4 +1610,299 @@ async fn soft_delete_and_unfavorite_emit_undo_toast_and_restore_cleanly() {
         .await
         .unwrap();
     assert_eq!(harness.presenter.snapshot().cards.len(), 1);
+}
+
+#[tokio::test]
+async fn share_item_reports_clipboard_write_failure_instead_of_claiming_copy_succeeded() {
+    let fixed_now = 1_775_100_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let id = insert_timed_text(
+        &harness.manager,
+        "https://qollect.app/share-fail",
+        fixed_now,
+        false,
+        &[],
+    )
+    .await;
+
+    harness.clipboard.fail_next_set_with("clipboard busy");
+    let effects = harness
+        .presenter
+        .dispatch(PresenterAction::ShareItem { item_id: id })
+        .await
+        .expect("ShareItem should still report generated QR even if copy fails");
+
+    let msg = effects
+        .iter()
+        .find_map(|fx| match fx {
+            ShellEffect::ToastFeedback { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("expected ToastFeedback");
+    assert!(
+        msg.contains("复制文本失败") && msg.contains("clipboard busy"),
+        "expected failure toast, got: {msg}"
+    );
+    assert!(
+        !msg.contains("并复制文本"),
+        "must not claim clipboard copy succeeded: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn projects_200_realistic_items_within_budget_and_truncates_hidden_raw_items() {
+    let fixed_now = 1_775_120_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let meta = test_meta("VSCode");
+
+    for idx in 0..200i64 {
+        let mut item = match idx % 4 {
+            0 => ClipboardItem::new_text(
+                format!("【通知】项目部署第 {idx} 轮完成，验证码 {:06}，详情 ops@example.com", 100000 + idx),
+                meta.clone(),
+            ),
+            1 => ClipboardItem::new_text(
+                format!("https://docs.example.com/guide/section-{idx}?ref=clipboard"),
+                meta.clone(),
+            ),
+            2 => {
+                let mut code = ClipboardItem::new_text(
+                    format!("fn compute_{idx}(x: i32) -> i32 {{\n    x.saturating_mul(2) + {idx}\n}}"),
+                    meta.clone(),
+                );
+                code.code_language = Some("rust".to_string());
+                code
+            }
+            _ => {
+                let mut img = ClipboardItem::new_image(
+                    format!("raw_{idx}.png"),
+                    format!("thumb_{idx}.png"),
+                    meta.clone(),
+                );
+                img.ocr_text = Some(format!("截图 OCR 文本编号 {idx} 会议号 881 234 5678"));
+                img
+            }
+        };
+        item.created_at = fixed_now - idx * 30;
+        item.updated_at = item.created_at;
+        item.tags = Some(serde_json::json!([format!("tag-{}", idx % 5), "AI:归档"]).to_string());
+        if idx % 10 == 0 {
+            item.is_favorite = true;
+            item.user_note = Some(format!("重点备注 {idx}"));
+        }
+        harness.manager.insert_item(&item).await.unwrap();
+    }
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    for _ in 0..10 {
+        if !harness.presenter.snapshot().has_more {
+            break;
+        }
+        harness.presenter.dispatch(PresenterAction::LoadMore).await.unwrap();
+    }
+    assert_eq!(harness.presenter.snapshot().cards.len(), 200);
+
+    let started = std::time::Instant::now();
+    harness.presenter.dispatch(PresenterAction::RefreshFromCore).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(harness.presenter.snapshot().cards.len(), 200);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "200-item reload+projection exceeded 500ms budget: {elapsed:?}"
+    );
+
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(false)).await.unwrap();
+    let retained_raw = harness.presenter.raw_item_count().await;
+    assert!(
+        retained_raw <= crate::presenter::HIDDEN_RETAINED_ITEMS,
+        "hidden raw_items must stay <= 16, got {retained_raw}"
+    );
+    assert!(harness.presenter.snapshot().cards.len() <= crate::presenter::HIDDEN_RETAINED_ITEMS);
+}
+
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn has_prod_cjk_line(path: &std::path::Path) -> bool {
+    let raw = std::fs::read_to_string(path).expect("read rust source");
+    let non_test = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    non_test.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with("//") && trimmed.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    })
+}
+
+#[test]
+fn enforces_presenter_i18n_and_cjk_ratchet_firewall() {
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+
+    let zero_cjk_required = [
+        "transforms.rs",
+        "error.rs",
+        "presenter/mod.rs",
+        "presenter/dispatch_items.rs",
+        "presenter/dispatch_paste.rs",
+    ];
+    for rel in &zero_cjk_required {
+        let full = src_dir.join(rel);
+        assert!(
+            !has_prod_cjk_line(&full),
+            "Migrated presenter file must have zero hardcoded production CJK: {}",
+            full.display()
+        );
+    }
+
+    let mut remaining_cjk_files = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .expect("strip prefix")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("i18n/") || rel == "tests.rs" {
+            continue;
+        }
+        if has_prod_cjk_line(&path) {
+            remaining_cjk_files.push(rel);
+        }
+    }
+    assert!(
+        remaining_cjk_files.is_empty(),
+        "Presenter CJK ratchet requires 0 hardcoded CJK files outside i18n/ & tests.rs, found {}: {:?}",
+        remaining_cjk_files.len(),
+        remaining_cjk_files
+    );
+}
+
+#[test]
+fn split_search_highlight_spans_handles_case_cjk_emoji_and_skips_filter_tokens() {
+    use crate::format::split_search_highlight_spans;
+
+    assert_eq!(split_search_highlight_spans("Hello Rust world", ""), vec![("Hello Rust world", false)]);
+    assert_eq!(
+        split_search_highlight_spans("Hello Rust world", "#工作 rust"),
+        vec![("Hello ", false), ("Rust", true), (" world", false)]
+    );
+    assert_eq!(
+        split_search_highlight_spans("中文搜索😀测试词", "搜索 测试"),
+        vec![("中文", false), ("搜索", true), ("😀", false), ("测试", true), ("词", false)]
+    );
+    assert_eq!(
+        split_search_highlight_spans("Alpha source:Chrome", "source:Chrome type:text"),
+        vec![("Alpha source:Chrome", false)]
+    );
+    assert_eq!(
+        split_search_highlight_spans("Alpha 来源:微信", "来源:微信 类型:文本"),
+        vec![("Alpha 来源:微信", false)]
+    );
+    assert_eq!(
+        split_search_highlight_spans("aaa", "aa"),
+        vec![("aa", true), ("a", false)]
+    );
+    assert_eq!(
+        split_search_highlight_spans("no hit here", "missing"),
+        vec![("no hit here", false)]
+    );
+}
+
+#[tokio::test]
+async fn presenter_error_and_english_locale_dispatch_paths() {
+    use crate::error::PresenterError;
+    use crate::i18n::Locale;
+    use crate::i18n::errors::ErrorMessageKey;
+
+    let img_dir = std::env::temp_dir().join("qollect-reveal-test-dir");
+    assert_eq!(
+        QollectPresenter::resolve_reveal_target_path("image", None, None, &img_dir),
+        Err(PresenterError::Validation {
+            key: ErrorMessageKey::ImagePathMissing,
+            detail: None,
+        })
+    );
+    assert_eq!(
+        QollectPresenter::resolve_reveal_target_path("file", None, Some("   \n "), &img_dir),
+        Err(PresenterError::Validation {
+            key: ErrorMessageKey::FilePathEmpty,
+            detail: None,
+        })
+    );
+    assert_eq!(
+        QollectPresenter::resolve_reveal_target_path("text", None, Some("hello"), &img_dir),
+        Err(PresenterError::Validation {
+            key: ErrorMessageKey::RevealUnsupportedType,
+            detail: None,
+        })
+    );
+
+    let err = PresenterError::NotFound {
+        item_id: "abc".to_string(),
+    };
+    let zh = err.localized(Locale::ZhCn);
+    let en = err.localized(Locale::EnUs);
+    assert_ne!(zh, en);
+    assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+    assert!(en.contains("abc") && zh.contains("abc"));
+
+    let harness = setup_harness_at_clock(1_775_120_000).await;
+    harness.presenter.state.lock().await.language = "en-US".to_string();
+    let id = insert_timed_text(
+        &harness.manager,
+        "hello english world",
+        1_775_119_990,
+        false,
+        &[],
+    )
+    .await;
+    harness
+        .presenter
+        .dispatch(PresenterAction::Initialize)
+        .await
+        .unwrap();
+
+    let share_fx = harness
+        .presenter
+        .dispatch(PresenterAction::ShareItem {
+            item_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let share_msg = share_fx
+        .iter()
+        .find_map(|fx| match fx {
+            ShellEffect::ToastFeedback { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("share toast");
+    assert!(
+        !share_msg.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        "expected English share toast, got: {share_msg}"
+    );
+
+    let del_fx = harness
+        .presenter
+        .dispatch(PresenterAction::DeleteItem { item_id: id })
+        .await
+        .unwrap();
+    let del_msg = del_fx
+        .iter()
+        .find_map(|fx| match fx {
+            ShellEffect::UndoToast { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("delete undo toast");
+    assert_eq!(del_msg, "Deleted");
+
+    let label = TransformRuleId::JsonPretty.label("en-US");
+    assert_eq!(label, "Format JSON");
 }

@@ -4,7 +4,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Window, div, px};
-use qollect_presenter::{FileEntryPreview, file_icon_for_ext};
+use qollect_presenter::{FileEntryPreview, Locale, file_icon_for_ext, hud_text};
 
 use crate::theme::{MacHudPalette, lucide_icon, text_tooltip};
 
@@ -29,6 +29,7 @@ fn fmt_file_size(bytes: u64) -> String {
 
 pub fn render_file_preview_stage<V: 'static, F>(
     entries: &[FileEntryPreview],
+    locale: Locale,
     palette: &MacHudPalette,
     cx: &mut Context<V>,
     on_action: F,
@@ -36,6 +37,7 @@ pub fn render_file_preview_stage<V: 'static, F>(
 where
     F: Fn(&mut V, FilePreviewAction, &mut Window, &mut Context<V>) + Clone + 'static,
 {
+    let h = hud_text(locale);
     let snippet_opt = entries
         .first()
         .filter(|_| entries.len() == 1)
@@ -49,9 +51,9 @@ where
             let ext = entry.name.rsplit_once('.').map(|(_, e)| e);
             let icon = file_icon_for_ext(ext, entry.is_dir);
             let meta_line = if !entry.exists {
-                "文件不存在或已移动".to_string()
+                h.fp_missing.to_string()
             } else if entry.is_dir {
-                format!("文件夹 · {}", entry.parent_dir)
+                qollect_presenter::i18n::hud::folder_meta(locale, &entry.parent_dir)
             } else {
                 format!("{} · {}", fmt_file_size(entry.size_bytes), entry.parent_dir)
             };
@@ -70,16 +72,16 @@ where
                 .child(
                     h_flex().flex_shrink_0().gap(px(4.))
                         .when(entry.exists, |row| {
-                            row.child(mini_btn(("fp-open", ix), "external-link", "打开文件", palette, cx, move |v, w, cx| on_o(v, FilePreviewAction::Open(p_open.clone()), w, cx)))
-                                .child(mini_btn(("fp-rev", ix), "folder-open", "在文件夹中显示", palette, cx, move |v, w, cx| on_r(v, FilePreviewAction::Reveal(p_rev.clone()), w, cx)))
+                            row.child(mini_btn(("fp-open", ix), "external-link", h.tip_open_file, palette, cx, move |v, w, cx| on_o(v, FilePreviewAction::Open(p_open.clone()), w, cx)))
+                                .child(mini_btn(("fp-rev", ix), "folder-open", h.tip_reveal_folder, palette, cx, move |v, w, cx| on_r(v, FilePreviewAction::Reveal(p_rev.clone()), w, cx)))
                         })
-                        .child(mini_btn(("fp-cp", ix), "copy", "复制路径", palette, cx, move |v, w, cx| on_c(v, FilePreviewAction::CopyPath(p_copy.clone()), w, cx))),
+                        .child(mini_btn(("fp-cp", ix), "copy", h.fp_copy_path, palette, cx, move |v, w, cx| on_c(v, FilePreviewAction::CopyPath(p_copy.clone()), w, cx))),
                 )
         }))
         .when_some(snippet_opt, |col, text| {
             col.child(
                 v_flex().w_full().p(px(10.)).gap(px(4.)).rounded(px(8.)).bg(palette.input_bg).border_1().border_color(palette.hairline)
-                    .child(div().text_size(px(10.5)).text_color(palette.accent).child("文本速览（前 4KB）"))
+                    .child(div().text_size(px(10.5)).text_color(palette.accent).child(h.fp_text_preview_hdr))
                     .child(
                         div().id("file-preview-snippet").w_full().max_h(px(200.)).overflow_y_scroll()
                             .text_size(px(11.5)).line_height(px(17.)).text_color(palette.text_primary).child(text),

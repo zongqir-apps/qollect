@@ -13,7 +13,7 @@ use gpui_kit::{
     SharedString, Window, div, ease_out_quint, img, px,
 };
 
-use crate::theme::{MacHudPalette, lucide_icon, pill_button, rgba_alpha};
+use crate::theme::{MacHudPalette, lucide_icon, pill_button};
 
 #[derive(Clone)]
 pub enum ShareModalPhase {
@@ -58,6 +58,7 @@ pub enum ShareModalEvent {
 
 pub fn render_share_modal<V: 'static, F>(
     modal: &ShareModalState,
+    locale: qollect_presenter::Locale,
     corner_r: f32,
     palette: &MacHudPalette,
     cx: &mut Context<V>,
@@ -66,6 +67,7 @@ pub fn render_share_modal<V: 'static, F>(
 where
     F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
+    let h = qollect_presenter::hud_text(locale);
     let on_bg_close = on_event.clone();
     let on_x_close = on_event.clone();
 
@@ -80,7 +82,7 @@ where
                 div()
                     .text_size(px(12.5))
                     .text_color(palette.text_secondary)
-                    .child("正在生成离线二维码..."),
+                    .child(h.share_generating),
             )
             .into_any_element(),
 
@@ -97,7 +99,7 @@ where
                         .h(px(176.))
                         .p(px(10.))
                         .rounded(px(12.))
-                        .bg(rgba_alpha(0xFFFFFF, 1.0))
+                        .bg(palette.qr_surface_bg())
                         .border_1()
                         .border_color(palette.hairline)
                         .flex()
@@ -128,7 +130,7 @@ where
                     div()
                         .text_size(px(11.))
                         .text_color(palette.text_tertiary)
-                        .child("纯本地离线生成，内容不经过任何服务器"),
+                        .child(h.share_offline_hint),
                 )
                 .child(
                     h_flex()
@@ -136,7 +138,7 @@ where
                         .justify_end()
                         .gap(px(8.))
                         .child(
-                            pill_button("btn-share-copy-text", "复制文本", true)
+                            pill_button("btn-share-copy-text", h.share_copy_text, true)
                                 .px(px(14.))
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     cx.stop_propagation();
@@ -170,7 +172,7 @@ where
         .inset_0()
         .size_full()
         .rounded(px(corner_r))
-        .bg(rgba_alpha(0x000000, if palette.is_dark { 0.42 } else { 0.20 }))
+        .bg(palette.modal_scrim())
         .flex()
         .items_center()
         .justify_center()
@@ -211,7 +213,7 @@ where
                                         .text_size(px(13.))
                                         .font_medium()
                                         .text_color(palette.text_primary)
-                                        .child("离线二维码分享"),
+                                        .child(h.share_title),
                                 ),
                         )
                         .child(

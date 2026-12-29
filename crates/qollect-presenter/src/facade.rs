@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::actions::{PresenterAction, ShellEffect};
+use crate::error::{PresenterError, PresenterResult};
+use crate::i18n::errors::ErrorMessageKey;
 use crate::model::{UiLayoutPrefs, ViewSnapshot, load_ui_layout_prefs, update_ui_layout_prefs};
 use crate::presenter::{PreparedShareModal, QollectPresenter};
 use crate::settings::SettingsPresenter;
@@ -26,45 +28,49 @@ impl QollectPresenter {
     pub async fn dispatch_async(
         self: &Arc<Self>,
         action: PresenterAction,
-    ) -> Result<(Arc<ViewSnapshot>, Vec<ShellEffect>), String> {
+    ) -> PresenterResult<(Arc<ViewSnapshot>, Vec<ShellEffect>)> {
         let presenter = Arc::clone(self);
         qollect_core::async_rt::run_on_tokio(async move {
             let effects = presenter.dispatch(action).await?;
-            Ok((presenter.snapshot(), effects))
+            Ok::<_, PresenterError>((presenter.snapshot(), effects))
         })
-        .await?
+        .await
+        .map_err(PresenterError::internal)?
     }
 
     pub async fn load_full_item_content_async(
         self: &Arc<Self>,
         item_id: String,
-    ) -> Result<String, String> {
+    ) -> PresenterResult<String> {
         let presenter = Arc::clone(self);
         qollect_core::async_rt::run_on_tokio(async move {
             presenter.load_full_item_content(&item_id).await
         })
-        .await?
+        .await
+        .map_err(PresenterError::internal)?
     }
 
     pub async fn prepare_share_modal_async(
         self: &Arc<Self>,
         item_id: String,
-    ) -> Result<PreparedShareModal, String> {
+    ) -> PresenterResult<PreparedShareModal> {
         let presenter = Arc::clone(self);
         qollect_core::async_rt::run_on_tokio(
             async move { presenter.prepare_share_modal(&item_id).await },
         )
-        .await?
+        .await
+        .map_err(PresenterError::internal)?
     }
 
-    pub async fn copy_plain_text_async(self: &Arc<Self>, text: String) -> Result<(), String> {
+    pub async fn copy_plain_text_async(self: &Arc<Self>, text: String) -> PresenterResult<()> {
         let mgr = Arc::clone(self.manager());
         qollect_core::async_rt::run_on_tokio(async move {
             mgr.copy_plain_text(&text)
                 .await
-                .map_err(|e| format!("复制失败: {e}"))
+                .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::CopyFailed, e))
         })
-        .await?
+        .await
+        .map_err(PresenterError::internal)?
     }
 
     pub async fn run_ai_assistant_async(
@@ -72,28 +78,51 @@ impl QollectPresenter {
         source: String,
         preset: &'static str,
         custom_prompt: Option<String>,
-    ) -> Result<String, String> {
+    ) -> PresenterResult<String> {
         let mgr = Arc::clone(self.manager());
         qollect_core::async_rt::run_on_tokio(async move {
             mgr.run_ai_assistant_action(&source, preset, custom_prompt.as_deref())
                 .await
+                .map_err(PresenterError::network)
         })
-        .await?
+        .await
+        .map_err(PresenterError::internal)?
     }
 
     pub async fn generate_ai_tags_async(
         self: &Arc<Self>,
         item_id: String,
-    ) -> Result<Vec<String>, String> {
+    ) -> PresenterResult<Vec<String>> {
         let mgr = Arc::clone(self.manager());
-        qollect_core::async_rt::run_on_tokio(
-            async move { mgr.generate_ai_tags_for_item(&item_id).await },
-        )
-        .await?
+        qollect_core::async_rt::run_on_tokio(async move {
+            mgr.generate_ai_tags_for_item(&item_id)
+                .await
+                .map_err(PresenterError::network)
+        })
+        .await
+        .map_err(PresenterError::internal)?
     }
 
-    pub fn save_image_copy_and_reveal_sync(&self, image_path: &str) -> Result<String, String> {
-        let dst = self.manager().save_image_copy_to_downloads(image_path)?;
+    /// [CORE MANDATORY FEATURE — DO NOT REMOVE] Load masked SMTP email relay config for thin UI shells.
+    pub async fn load_email_relay_config_masked_async(
+        self: &Arc<Self>,
+    ) -> qollect_core::email::EmailRelayConfig {
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            mgr.load_email_relay_config()
+                .await
+                .unwrap_or_default()
+                .masked_for_client()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub fn save_image_copy_and_reveal_sync(&self, image_path: &str) -> PresenterResult<String> {
+        let dst = self
+            .manager()
+            .save_image_copy_to_downloads(image_path)
+            .map_err(PresenterError::storage)?;
         let _ = qollect_core::core::safe_open::reveal_path_in_explorer(&dst);
         Ok(dst
             .file_name()
@@ -102,16 +131,18 @@ impl QollectPresenter {
             .to_string())
     }
 
-    pub fn open_local_file_sync(&self, path: &str) -> Result<(), String> {
+    pub fn open_local_file_sync(&self, path: &str) -> PresenterResult<()> {
         qollect_core::core::safe_open::open_local_file_safely(path)
+            .map_err(PresenterError::internal)
     }
 
-    pub fn open_external_url_sync(&self, url: &str) -> Result<(), String> {
-        qollect_core::core::safe_open::open_http_url(url)
+    pub fn open_external_url_sync(&self, url: &str) -> PresenterResult<()> {
+        qollect_core::core::safe_open::open_http_url(url).map_err(PresenterError::internal)
     }
 
-    pub fn reveal_local_path_sync(&self, path: &str) -> Result<(), String> {
+    pub fn reveal_local_path_sync(&self, path: &str) -> PresenterResult<()> {
         qollect_core::core::safe_open::reveal_path_in_explorer(Path::new(path))
+            .map_err(PresenterError::internal)
     }
 
     pub fn load_ui_prefs(&self) -> UiLayoutPrefs {

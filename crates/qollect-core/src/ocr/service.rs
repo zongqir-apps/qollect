@@ -1,8 +1,10 @@
+use super::ai_vision::AiVisionOcr;
 use super::native::NativeOcr;
-use super::{provider::OcrProvider, OcrConfig, OcrError, OcrResult};
+use super::{provider::OcrProvider, OcrConfig, OcrEngineMode, OcrError, OcrResult};
+use crate::ai::AIConfig;
 use std::sync::Arc;
 
-/// Offline native OS OCR service (`Windows.Media.Ocr` on Windows, `Vision` on macOS).
+/// OCR service supporting offline native OS OCR and OpenAI-compatible AI Vision OCR.
 #[derive(Clone)]
 pub struct OcrService {
     config: OcrConfig,
@@ -11,7 +13,33 @@ pub struct OcrService {
 
 impl OcrService {
     pub fn new(config: OcrConfig) -> Result<Self, OcrError> {
-        Ok(Self::with_provider(config, Arc::new(NativeOcr::new())))
+        Self::new_with_ai(config, None)
+    }
+
+    pub fn new_with_ai(config: OcrConfig, ai_config: Option<&AIConfig>) -> Result<Self, OcrError> {
+        let provider: Arc<dyn OcrProvider> = match config.engine {
+            OcrEngineMode::Native => Arc::new(NativeOcr::new()),
+            OcrEngineMode::AiVision => {
+                let ai = ai_config.ok_or_else(|| {
+                    OcrError::ConfigError("请先在上方 AI 配置中填入 API Key".to_string())
+                })?;
+                let model = config
+                    .ai_vision_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| ai.get_current_model());
+                let label = format!("AI 视觉 ({model})");
+                Arc::new(AiVisionOcr::new(
+                    ai.get_current_api_key(),
+                    ai.current_provider.base_url().to_string(),
+                    model,
+                    label,
+                )?)
+            }
+        };
+        Ok(Self::with_provider(config, provider))
     }
 
     pub fn with_provider(config: OcrConfig, provider: Arc<dyn OcrProvider>) -> Self {

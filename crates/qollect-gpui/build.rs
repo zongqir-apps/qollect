@@ -1,6 +1,5 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=QOLLECT_BUILD_VERSION");
-    println!("cargo:rerun-if-changed=assets/qollect-gpui.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
     let raw_ver = std::env::var("QOLLECT_BUILD_VERSION")

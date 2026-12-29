@@ -50,7 +50,7 @@
 
 ### P2：高平台耦合、需真机验证后再定夺
 
-- [x] **P2-1 Windows 11 22H2+ 可选真毛玻璃实验项**（已完成原型与门控：无条件同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`；`DwmExtendFrameIntoClientArea` + `DWMSBT_TRANSIENTWINDOW` 仅在 Build >= 22621 且显式设置 `QOLLECT_EXPERIMENTAL_ACRYLIC=1` 时启用；设置页用户开关仍待 Win11 真机验收后再放开）
+- [x] **P2-1 Windows 11 22H2+ 可选真毛玻璃实验项**（已于 `v1.3.2` 决定退役并删净 `QOLLECT_EXPERIMENTAL_ACRYLIC` 实验原型及 Win32 死分支，路线 C `Transparent + inset 1px` 玻璃高光边框作为唯一正式方案）
   - **准入门控**：必须同时满足第二节全部约束（仅 Build >= 22621、做成可选开关、同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`、补 `DwmExtendFrameIntoClientArea`、解决或接受失焦退化灰底、Win10 强制降级纯半透明）。未过真机验收前不默认开启。
 
 ---
@@ -263,3 +263,34 @@ flowchart TD
   - **明确暂缓/降级项**：独立 Pin 小窗、真磨砂玻璃（见第二节）、HTML/RTF 富文本原样保留、向量搜索/插件接口。
   - **已完成清理（2026-12-29）**：`.tmp/`、`.lh/`、`SSD/`（4 份旧 `ClipBox` 设计稿对清后已移除）、重复 `hex_nibble`（合并至 `format.rs` 的 `pub(crate) fn hex_nibble`）、遗留 Tauri 注释（`events.rs`、`async_rt.rs`、`platform/windows/mod.rs`）。
   - **仍保留的兼容逻辑与未拍板项**：老库迁移逻辑（`restore_legacy_obfuscated_sqlite_header`、`config.master.key` / `qollect-sealed-v1`、`AIConfig::from_legacy`）、“编辑原文前保留最初备份（后悔药）”、色彩解析/会议号验证码快捷实体是否保留、macOS 预留平台文件去留。
+
+---
+
+## 六、精致度（Craft）二次精修备忘 To-do（2026-12-29 实查补充）
+
+> **定位**：聚焦“功能之外一眼能看出贵不贵”的 5 项视觉细节缺口（零新依赖、不改业务架构），按 ROI 排序；配合 [`2026-12-29-winc-discipline-audit-todo.md`](./2026-12-29-winc-discipline-audit-todo.md) 中的 `W-P2-4`（29 处生产硬编码 `rgba_alpha` 清零）一并收口。
+
+- [x] **C0-1 浅色模式补齐 3 层明度阶梯**（已于 `v1.3.2` 落地：`window_bg=#F6F6F8` 画布、纯白 `#FFFFFF` 抽屉/输入/收藏卡，校准 `row_focused_bg`、`hairline` 与 `window_border`，并补 `light_theme_has_three_layer_luminance_and_calm_accent_selection` 单测）
+  - **现状证据**：`crates/qollect-gpui/src/theme.rs:368-375` 中深色模式已做 3 层（`#1E1E22` 画布 → `#28282E` 抽屉 → `#2A2A2F` 输入），但浅色模式 `window_bg` 与 `drawer_bg` 全为纯白 `#FFFFFF`，`row_focused_bg` 仅 `4.2%` 蓝、`hairline` 仅 `4.5%` 黑，白贴白显平。
+  - **改法**：将浅色 `window_bg` 微调为极浅中性灰（如 `#F6F6F8`），让抽屉、收藏卡、输入框保持纯白浮出；同步微校 `row_focused_bg`、`hairline` 与 `window_border` 对比度。
+  - **验收标准**：`Mini (320×450)` 与 `Normal (480×560)` 浅色四视图层次分明，无发灰或发糊感，0.40/0.98 透明度下均清晰。
+
+- [x] **C0-2 Mini 态元数据字号降级，拉开正文与时间层级**（已于 `v1.3.2` 落地：`render_history_row` 时间戳与 `source_app` 降至 `10.5px` / `11.0px`，`render_collection_card` 时间戳降至 `11.0px`）
+  - **现状证据**：`crates/qollect-gpui/src/hud_view/stream.rs:281` 行头时间戳写死 `12px`，而 Mini 紧凑态正文同样为 `12px`（`stream.rs:326`），视觉主次糊成一片。
+  - **改法**：时间戳与 `source_app` 统一下调至 `10.5px` 或 `11px` 并弱化对比度；收敛为 3 级字号体系（正文 `13px/12px`、辅助 `11.5px/11px`、角标与提示 `10.5px`），尽量配合等宽数字对齐。
+  - **验收标准**：`320×450` Mini 模式下扫读时正文第一眼最突出，时间与来源明显退后一级。
+
+- [x] **C0-3 收敛多选高亮色 `#83D84A` 与类型角标饱和度**（已于 `v1.3.2` 落地：`row_selected_bg` 收敛回强调蓝浅底，下调 `type_badge_colors` 饱和度，单测锁定色相）
+  - **现状证据**：`crates/qollect-gpui/src/theme.rs:341, 372` 的 `row_selected_bg` 使用荧光草绿 `#83D84A`，叠加类型角标 4 色（紫/蓝/绿/橙）+ 收藏金 + 强调蓝，320px 小窗内色彩略杂。
+  - **改法**：将 `row_selected_bg` 统一收回到 `accent` 同色系浅底（或极中性石墨灰），适度降低类型角标饱和度，全窗坚持“单一强调色 + 收藏金克制点缀”。
+  - **验收标准**：多选态与聚焦态区分明确但色相统一，浅/深色下均无刺眼跳色。
+
+- [x] **C1-1 Mini 顶栏去“框套框”降噪（向 Omnibox 命令面板演进）**（已于 `v1.3.2` 落地：低频顶栏图标默认压淡并在悬停标题栏时提亮，搜索栏右侧未激活按钮移除硬描边改用 `chip_bg` 轻填充）
+  - **现状证据**：`crates/qollect-gpui/src/hud_view/chrome.rs:22-150` 在 `320px` 宽度内顶栏常驻 5 个图标按钮、搜索栏右侧又并排 2~3 个描边小方块，略偏缩小版工具栏。
+  - **改法**：低频顶栏图标默认压淡（hover 窗顶区域提亮），搜索栏旁按钮去掉多余硬描边改极浅填充微底；后续可按需将 `#tag` / `@type` 演进为输入框内联可退格 Chip。
+  - **验收标准**：`320×450` 首眼视觉聚焦在“搜索框 + 首批内容行”，不显拥挤且所有入口仍一键可达。
+
+- [x] **C2-1 搜索命中词高亮、日期分组锚点与 6 张视觉基准图**（代码与无头 GPUI 测试已于 `v1.3.2` 落地：历史流按 `timeline_offsets` 渲染 `hud-date-group` 分组头，搜索命中词施加 `card-search-hit` 高亮底色；6 张 Windows 实机对比截图仍待 Windows 硬件手动采样）
+  - **现状证据**：`crates/qollect-gpui/src/hud_view/stream.rs` 当前仅过滤不标亮命中词，无“今天 / 昨天 / 更早”极细分组分隔线；`docs/visual-regression-baseline.md` 尚未固化完整对比截图。
+  - **改法**：搜索态为正文匹配片段施加极轻主色底或加粗高亮；按天插入极细弱化分组头；锁死 6 张固定状态基准图（浅/深 × Mini/Normal + 搜索态 + 空态）用于每次 UI 改版验收，并顺带校验未来英文 i18n 文案膨胀不爆框。
+  - **验收标准**：搜索态 0.3 秒定位命中位置；历史流跨天节奏清晰；UI 改版有固定对照基线。

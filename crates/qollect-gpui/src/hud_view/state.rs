@@ -1,6 +1,17 @@
 use super::*;
 
 impl QollectHudView {
+    #[inline]
+    pub(crate) fn locale(&self) -> qollect_presenter::Locale {
+        qollect_presenter::Locale::from_tag(&self.snapshot.language)
+    }
+
+    #[inline]
+    pub(crate) fn show_err(&mut self, err: qollect_presenter::PresenterError, window: &mut Window, cx: &mut Context<Self>) {
+        let msg = err.localized(self.locale());
+        self.show_toast(msg, window, cx);
+    }
+
     pub fn dispatch_intent(
         &mut self,
         action: PresenterAction,
@@ -18,7 +29,7 @@ impl QollectHudView {
                 PresenterAction::CopyItemOnly { item_id, .. } => Some(item_id.clone()),
                 _ => self.snapshot.focused_index
                     .and_then(|i| self.snapshot.cards.get(i))
-                    .map(|c| c.id.clone()),
+                    .map(|c| c.id.to_string()),
             };
             if let Some(id) = target_id {
                 self.flash_copied_item(id, window, cx);
@@ -38,7 +49,7 @@ impl QollectHudView {
                 }
                 Err(err) => {
                     view.auto_load_pending_for_len = None;
-                    view.show_toast(err, window, cx);
+                    view.show_err(err, window, cx);
                 }
             });
         })
@@ -55,6 +66,7 @@ impl QollectHudView {
             return;
         }
         let was_visible = self.snapshot.is_panel_visible;
+        let language_changed = next_snapshot.language != self.snapshot.language;
         let surface_changed = next_snapshot.surface_mode != self.snapshot.surface_mode;
         let density_changed = next_snapshot.density != self.snapshot.density;
         let expected_input = next_snapshot.active_filter.input_query.clone();
@@ -64,13 +76,15 @@ impl QollectHudView {
         self.snapshot = next_snapshot;
 
         if density_changed {
-            if self.snapshot.density == WindowDensity::Mini {
+            if was_visible && self.snapshot.is_panel_visible && self.snapshot.density == WindowDensity::Mini {
                 let vp = window.viewport_size();
                 let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-                if w >= 360.0 && h >= 400.0 {
+                if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
+                    let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
+                    let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
                     self.presenter.update_ui_prefs_async(move |prefs| {
-                        prefs.normal_width = Some(w);
-                        prefs.normal_height = Some(h);
+                        prefs.normal_width = Some(cw);
+                        prefs.normal_height = Some(ch);
                     });
                 }
             }
@@ -78,14 +92,15 @@ impl QollectHudView {
                 WindowDensity::Normal => {
                     let prefs = self.presenter.load_ui_prefs();
                     (
-                        prefs.normal_width.unwrap_or(480.0).clamp(360.0, 1280.0),
-                        prefs.normal_height.unwrap_or(560.0).clamp(400.0, 1080.0),
+                        prefs.normal_width.unwrap_or(480.0).clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX),
+                        prefs.normal_height.unwrap_or(560.0).clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX),
                     )
                 }
                 WindowDensity::Mini => crate::host::window_size_for_density(WindowDensity::Mini),
             };
             window.resize(size(px(win_w), px(win_h)));
             self.shell_host.clamp_to_work_area(win_w, win_h);
+            self.last_shown_at = Instant::now();
             self.preview_drawer_open = self.snapshot.density == WindowDensity::Normal;
             if self.preview_drawer_open {
                 self.preview_open_seq = self.preview_open_seq.wrapping_add(1);
@@ -123,7 +138,7 @@ impl QollectHudView {
         if self.snapshot.latest_capture_seq != self.last_capture_seq {
             self.last_capture_seq = self.snapshot.latest_capture_seq;
             if self.snapshot.is_panel_visible && self.last_capture_seq != 0 {
-                if let Some(top_id) = self.snapshot.cards.first().map(|c| c.id.clone()) {
+                if let Some(top_id) = self.snapshot.cards.first().map(|c| c.id.to_string()) {
                     self.new_card_flash_seq = self.new_card_flash_seq.wrapping_add(1);
                     let seq = self.new_card_flash_seq;
                     self.new_card_flash = Some((top_id, seq));
@@ -141,10 +156,12 @@ impl QollectHudView {
             if self.snapshot.density == WindowDensity::Normal {
                 let vp = window.viewport_size();
                 let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-                if w >= 360.0 && h >= 400.0 {
+                if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
+                    let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
+                    let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
                     self.presenter.update_ui_prefs_async(move |prefs| {
-                        prefs.normal_width = Some(w);
-                        prefs.normal_height = Some(h);
+                        prefs.normal_width = Some(cw);
+                        prefs.normal_height = Some(ch);
                     });
                 }
             }
@@ -155,24 +172,23 @@ impl QollectHudView {
             self.shortcut_help_open = false;
             self.lightbox = None;
             self.share_modal = None;
+            self.email_modal = None;
             self.ai_modal = None;
             self.focus_root(window, cx);
         }
 
-        let should_evict_images = !self.snapshot.is_panel_visible
-            || self.image_cache.read(cx).len() > MAX_HUD_CACHED_IMAGES;
-        if should_evict_images {
+        if !self.snapshot.is_panel_visible {
             self.image_cache.update(cx, |cache, cx| {
-                if !cache.is_empty() {
+                if !cache.is_empty(cx) {
                     cache.clear(window, cx);
                 }
             });
         }
 
+        let loc = self.locale();
         let current_box_val = self.search_input.read(cx).value().to_string();
-        if surface_changed || current_box_val != expected_input {
-            let placeholder =
-                search_placeholder(self.snapshot.surface_mode, &self.snapshot.language);
+        if surface_changed || language_changed || current_box_val != expected_input {
+            let placeholder = search_placeholder(self.snapshot.surface_mode, loc);
             self.suppress_search_change = true;
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx);
@@ -182,13 +198,17 @@ impl QollectHudView {
             });
             self.suppress_search_change = false;
         }
+        if language_changed {
+            let tag_ph = hud_text(loc).ph_tag_filter_search;
+            self.tag_filter_search.update(cx, |i, cx| i.set_placeholder(tag_ph, window, cx));
+        }
 
         let next_preview_id = self.snapshot.preview.as_ref().map(|p| p.id.clone());
         let next_preview_text = self
             .snapshot
             .preview
             .as_ref()
-            .map(resolve_preview_display_text)
+            .map(|p| resolve_preview_display_text(p, loc))
             .unwrap_or_default();
         // Reset expanded state when switching item OR when underlying content / active transform changed
         // (fixes stuck preview text after smart transform, Edit Raw, or AI Replace Original).
@@ -237,16 +257,17 @@ impl QollectHudView {
                     }).detach();
                 }
                 ShellEffect::OpenQuickNoteOverlay { item_id } => {
-                    let existing = self.snapshot.cards.iter().find(|c| c.id == item_id)
+                    let existing = self.snapshot.cards.iter().find(|c| c.id.as_ref() == item_id.as_str())
                         .and_then(|c| c.user_note.clone()).unwrap_or_default();
                     self.open_note_overlay(item_id, existing, window, cx);
                 }
                 ShellEffect::OpenQuickTagOverlay { item_ids } => {
                     let existing_tags = item_ids.first()
-                        .and_then(|id| self.snapshot.cards.iter().find(|c| &c.id == id))
+                        .and_then(|id| self.snapshot.cards.iter().find(|c| c.id.as_ref() == id.as_str()))
                         .map(|c| c.tags.clone()).unwrap_or_default();
                     self.overlay_editor = None;
-                    self.tag_picker = Some(TagPickerState::new(item_ids, &existing_tags, window, cx, |view, w, cx| {
+                    let loc = self.locale();
+                    self.tag_picker = Some(TagPickerState::new(item_ids, &existing_tags, loc, window, cx, |view, w, cx| {
                         let added = view.tag_picker.as_mut().map(|p| p.add_draft_tokens(w, cx)).unwrap_or(false);
                         if added { cx.notify(); } else { view.handle_tag_picker_event(TagPickerEvent::Save, w, cx); }
                     }));
@@ -300,7 +321,7 @@ impl QollectHudView {
         let closed_lightbox = self.lightbox.take().is_some();
         if closed_lightbox {
             self.image_cache.update(cx, |cache, cx| {
-                if !cache.is_empty() {
+                if !cache.is_empty(cx) {
                     cache.clear(window, cx);
                 }
             });
@@ -310,6 +331,7 @@ impl QollectHudView {
             || self.context_menu.take().is_some()
             || self.ai_modal.take().is_some()
             || self.share_modal.take().is_some()
+            || self.email_modal.take().is_some()
             || self.quick_note_modal.take().is_some()
             || self.tag_picker.take().is_some()
             || self.overlay_editor.take().is_some()

@@ -428,3 +428,71 @@
             let _ = std::fs::remove_file(PathBuf::from(p));
         }
     }
+
+    #[tokio::test]
+    async fn cancel_deferred_quick_check_resolves_immediately_without_waiting_delay() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_repo_cancel_qc_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = std::sync::Arc::new(ClipboardRepository::new(db_path.clone()).await.unwrap());
+        let start = std::time::Instant::now();
+        let handle = repo.spawn_deferred_quick_check_with_delay(Duration::from_secs(30));
+        repo.cancel_deferred_quick_check();
+        let ran = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("quick_check task should cancel immediately")
+            .expect("join handle should succeed");
+        assert!(!ran, "cancelled quick_check must not execute");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_to_open_database_with_newer_schema_version() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_repo_future_schema_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL, applied_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO schema_version (version, applied_at) VALUES (999, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let err = ClipboardRepository::new(db_path.clone())
+            .await
+            .err()
+            .expect("newer schema_version must be rejected");
+        assert!(
+            err.to_string().contains("999"),
+            "unexpected error message: {err}"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }

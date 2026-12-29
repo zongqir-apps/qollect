@@ -11,7 +11,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{Animation, AnimationExt as _, Context, MouseButton, div, ease_out_quint, px};
-use qollect_presenter::{PresenterAction, PreviewViewModel, TransformRuleId};
+use qollect_presenter::{PresenterAction, PreviewViewModel, TransformRuleId, hud_text};
 
 use self::overlays::render_swatch_chip;
 use self::toolbar::DrawerToolbarParams;
@@ -37,8 +37,10 @@ impl QollectHudView {
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let loc = self.locale();
+        let h = hud_text(loc);
         let (item_id, copy_id, del_id) = (preview.id.clone(), preview.id.clone(), preview.id.clone());
-        let type_label = MacHudPalette::type_display_label(&preview.item_type, preview.code_language.as_deref());
+        let type_label = MacHudPalette::type_display_label(&preview.item_type, preview.code_language.as_deref(), loc);
         let img_path_opt = preview.raw_image_path.clone().or_else(|| preview.thumbnail_path.clone()).filter(|p| !p.trim().is_empty());
         let is_text = matches!(preview.item_type.as_str(), "text" | "link" | "code");
         let can_ai_text = preview.item_type != "file";
@@ -49,8 +51,7 @@ impl QollectHudView {
         let (top_px, indent_px) = if is_compact { (28.0, 28.0) } else { (34.0, 58.0) };
         let inline_tf_cap = if is_compact { 2usize } else { 4usize };
         let overflow_tfs: Vec<_> = preview.available_transforms.iter().skip(inline_tf_cap).cloned().collect();
-        let has_overflow_menu = !overflow_tfs.is_empty()
-            || (is_compact && (can_ai_text || can_open || can_reveal || img_path_opt.is_some()));
+        let has_overflow_menu = !overflow_tfs.is_empty() || is_compact;
         let img_menu = img_path_opt.clone();
 
         v_flex().id("hud-preview-pane").test_support().occlude().absolute()
@@ -64,7 +65,7 @@ impl QollectHudView {
                     .child(
                         h_flex().min_w_0().flex_1().items_center().gap(px(8.)).overflow_hidden()
                             .child(self.render_icon_btn_tip(
-                                "btn-preview-back", "arrow-left", "收起预览 (Esc)", false, palette.icon_muted, palette,
+                                "btn-preview-back", "arrow-left", h.tip_preview_back, false, palette.icon_muted, palette,
                                 cx.listener(|this, _, window, cx| {
                                     this.preview_drawer_open = false;
                                     this.more_actions_open = false;
@@ -90,7 +91,7 @@ impl QollectHudView {
                             .when_some(img_path_opt.clone(), |row, p| {
                                 let lb_id = preview.id.clone();
                                 row.child(self.render_icon_btn_tip(
-                                    "btn-preview-lightbox", "maximize-2", "全屏查看大图", false, palette.icon_muted, palette,
+                                    "btn-preview-lightbox", "maximize-2", h.tip_preview_lightbox, false, palette.icon_muted, palette,
                                     cx.listener(move |t, _, w, cx| {
                                         t.lightbox = Some(LightboxState::new(lb_id.clone(), p.clone()));
                                         t.focus_root(w, cx);
@@ -99,14 +100,14 @@ impl QollectHudView {
                                 ))
                             })
                             .child(self.render_icon_btn_tip(
-                                "btn-preview-paste", "copy", "复制（不关窗）", false, palette.icon_muted, palette,
+                                "btn-preview-paste", "copy", h.tip_preview_copy, false, palette.icon_muted, palette,
                                 cx.listener(move |this, _, window, cx| {
                                     this.dispatch_intent(PresenterAction::CopyItemOnly { item_id: copy_id.clone(), plain_text_only: false }, window, cx);
                                 }),
                             ))
                             .child(self.render_icon_btn_tip(
                                 "btn-preview-fav", "star",
-                                if preview.is_collection_favorite { "取消收藏 (Alt+F)" } else { "加入收藏 (Alt+F)" },
+                                if preview.is_collection_favorite { h.tip_preview_unfav } else { h.tip_preview_fav },
                                 preview.is_collection_favorite,
                                 if preview.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted },
                                 palette,
@@ -117,7 +118,7 @@ impl QollectHudView {
                             .child(
                                 div().id("btn-preview-delete").test_support().w(px(26.)).h(px(26.)).rounded(px(8.))
                                     .flex().items_center().justify_center().cursor_pointer()
-                                    .tooltip(text_tooltip(if delete_armed { "再点一次确认删除" } else { "删除此条记录" }))
+                                    .tooltip(text_tooltip(if delete_armed { h.tip_preview_del_confirm } else { h.tip_preview_del }))
                                     .when(delete_armed, |d| d.bg(palette.danger_hover_bg))
                                     .hover(|s| s.bg(palette.danger_hover_bg))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -166,7 +167,7 @@ impl QollectHudView {
                             })),
                     )
                     .child(self.render_icon_btn_tip(
-                        "btn-preview-tag", "plus", "管理标签 (T)", false, palette.icon_muted, palette,
+                        "btn-preview-tag", "plus", h.tip_preview_tag, false, palette.icon_muted, palette,
                         cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickTag, window, cx)),
                     )),
             )
@@ -194,7 +195,7 @@ impl QollectHudView {
                     col.child(
                         h_flex().id("hud-preview-note-banner").mx(px(14.)).mb(px(4.)).px(px(9.)).py(px(5.)).gap(px(6.))
                             .items_center().rounded(px(8.)).bg(palette.accent_soft_bg).cursor_pointer()
-                            .tooltip(text_tooltip("点击编辑备注 (F2)"))
+                            .tooltip(text_tooltip(h.tip_preview_edit_note))
                             .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::RequestQuickNote, w, cx)))
                             .child(lucide_icon("sticky-note", 11.5, palette.accent))
                             .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(palette.text_primary).child(note)),
@@ -207,7 +208,7 @@ impl QollectHudView {
                     .or_else(|| url.strip_prefix("http://"))
                     .and_then(|s| s.split('/').next())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("来源网页")
+                    .unwrap_or(h.label_source_webpage)
                     .to_string();
                 let click_url = url.clone();
                 col.child(
@@ -223,7 +224,7 @@ impl QollectHudView {
                         .rounded(px(7.))
                         .bg(palette.chip_bg)
                         .cursor_pointer()
-                        .tooltip(text_tooltip(format!("打开来源页面：{url}")))
+                        .tooltip(text_tooltip(qollect_presenter::i18n::hud::open_source_tooltip(loc, &url)))
                         .hover(|s| s.bg(palette.accent_soft_bg))
                         .on_click(cx.listener(move |t, _, w, cx| {
                             let presenter = std::sync::Arc::clone(&t.presenter);
@@ -234,7 +235,7 @@ impl QollectHudView {
                                 async move { presenter.open_external_url_sync(&target) },
                                 |v, res, w, cx| {
                                     if let Err(err) = res {
-                                        v.show_toast(err, w, cx);
+                                        v.show_err(err, w, cx);
                                     }
                                 },
                             );
@@ -246,7 +247,7 @@ impl QollectHudView {
                                 .truncate()
                                 .text_size(px(11.))
                                 .text_color(palette.text_secondary)
-                                .child(format!("来源：{host_label}")),
+                                .child(qollect_presenter::i18n::hud::source_preview_label(loc, &host_label)),
                         ),
                 )
             })
@@ -256,8 +257,8 @@ impl QollectHudView {
                     h_flex().id("btn-preview-reset-transform").test_support().mx(px(14.)).mb(px(4.)).px(px(9.)).py(px(3.))
                         .items_center().justify_between().rounded(px(7.)).bg(palette.accent_soft_bg).cursor_pointer()
                         .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::TogglePreviewTransform { rule_id: None }, w, cx)))
-                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(format!("已转换预览：{lbl}")))
-                        .child(div().text_size(px(10.5)).text_color(palette.accent).child("切回原文")),
+                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(qollect_presenter::i18n::hud::transform_preview_label(loc, lbl)))
+                        .child(div().text_size(px(10.5)).text_color(palette.accent).child(h.btn_back_original)),
                 )
             })
             .when_some(preview.color_swatch.as_ref(), |col, swatch| {
@@ -269,7 +270,7 @@ impl QollectHudView {
                             let click_val = val.clone();
                             div().id(id).test_support().px(px(7.)).py(px(2.)).rounded(px(99.))
                                 .bg(palette.chip_bg).text_size(px(11.5)).text_color(palette.text_secondary)
-                                .cursor_pointer().tooltip(text_tooltip("点击复制色值"))
+                                .cursor_pointer().tooltip(text_tooltip(h.tip_copy_swatch))
                                 .hover(|s| s.bg(palette.accent_soft_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.dispatch_intent(PresenterAction::PasteQuickEntity { value: click_val.clone() }, window, cx);

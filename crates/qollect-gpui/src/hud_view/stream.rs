@@ -8,18 +8,19 @@ impl QollectHudView {
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let h = hud_text(self.locale());
         let card_count = self.snapshot.cards.len();
         if card_count == 0 {
             let has_filters = self.snapshot.active_filter.has_user_applied_filters();
             let err_opt = self.snapshot.last_error.clone();
             let (empty_msg, empty_hint) = if err_opt.is_some() {
-                ("加载记录失败", "请稍后重试或检查数据库状态")
+                (h.empty_err_title, h.empty_err_hint)
             } else if has_filters {
-                ("无匹配记录", "尝试缩短关键词、清除筛选或按 Esc 重置")
+                (h.empty_filter_title, h.empty_filter_hint)
             } else if self.snapshot.surface_mode == SurfaceMode::Collection {
-                ("收藏夹暂无条目", "点击卡片星标或按 Alt+F 即可收藏")
+                (h.empty_coll_title, h.empty_coll_hint)
             } else {
-                ("暂无剪贴板记录", "复制任意文本、图片或链接后将自动收录")
+                (h.empty_hist_title, h.empty_hist_hint)
             };
             let badge_sz = if is_compact { 40.0 } else { 44.0 };
             return v_flex()
@@ -47,7 +48,7 @@ impl QollectHudView {
                         div().id("btn-empty-clear-filters").mt(px(2.)).px(px(12.)).py(px(5.)).rounded(px(99.))
                             .bg(palette.accent_soft_bg).text_size(px(12.)).text_color(palette.accent).cursor_pointer()
                             .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::ClearActiveFilters, w, cx)))
-                            .child("清除全部筛选"),
+                            .child(h.btn_clear_filters),
                     )
                 })
                 .into_any_element();
@@ -55,13 +56,15 @@ impl QollectHudView {
 
         let is_collection = self.snapshot.surface_mode == SurfaceMode::Collection;
         let picker_id = self.color_picker_item_id.as_deref();
+        let offsets = &self.snapshot.timeline_offsets;
         let item_sizes: Rc<Vec<_>> = Rc::new(
             self.snapshot
                 .cards
                 .iter()
-                .map(|c| {
-                    let h = estimate_row_height_px(c, is_collection, picker_id == Some(c.id.as_str()));
-                    size(px(340.), px(h))
+                .enumerate()
+                .map(|(ix, c)| {
+                    let hdr = if !is_collection && timeline_bucket_at(ix, offsets).is_some() { DATE_GROUP_HEADER_PX } else { 0.0 };
+                    size(px(340.), px(estimate_row_height_px(c, is_collection, picker_id == Some(c.id.as_ref())) + hdr))
                 })
                 .collect(),
         );
@@ -86,15 +89,21 @@ impl QollectHudView {
                             view.scrolled_past_top = past_top;
                             cx.notify();
                         }
+                        let snapshot = Arc::clone(&view.snapshot);
                         let pal = MacHudPalette::resolve(cx.theme().is_dark(), view.glass_opacity);
-                        let is_coll = view.snapshot.surface_mode == SurfaceMode::Collection;
+                        let is_coll = snapshot.surface_mode == SurfaceMode::Collection;
                         let mut rows = Vec::with_capacity(visible_range.len());
                         for ix in visible_range {
-                            if let Some(card) = view.snapshot.cards.get(ix).cloned() {
+                            if let Some(card) = snapshot.cards.get(ix) {
                                 if is_coll {
-                                    rows.push(view.render_collection_card(ix, &card, &pal, cx));
+                                    rows.push(view.render_collection_card(ix, card, &pal, cx));
                                 } else {
-                                    rows.push(view.render_history_row(ix, &card, is_compact, &pal, cx));
+                                    let row = view.render_history_row(ix, card, is_compact, &pal, cx);
+                                    if let Some(b) = timeline_bucket_at(ix, &snapshot.timeline_offsets) {
+                                        rows.push(v_flex().w_full().child(render_date_group_header(ix, b, view.locale(), &pal)).child(row).into_any_element());
+                                    } else {
+                                        rows.push(row);
+                                    }
                                 }
                             }
                         }
@@ -110,10 +119,9 @@ impl QollectHudView {
     pub(super) fn render_history_row(
         &self, ix: usize, card: &CardViewModel, is_compact: bool, palette: &MacHudPalette, cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let (id_fav, id_sel, id_chk, id_paste, id_col, id_rev, id_open) = (
-            card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(),
-        );
-        let color_picker_open = self.color_picker_item_id.as_deref() == Some(card.id.as_str());
+        let card_id = &card.id;
+        let (id_fav, id_sel, id_chk, id_paste, id_col, id_rev, id_open) = (Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id));
+        let color_picker_open = self.color_picker_item_id.as_deref() == Some(card.id.as_ref());
         let row_height = estimate_row_height_px(card, false, color_picker_open);
         let type_icon = MacHudPalette::type_icon_name(&card.item_type, card.code_language.as_deref());
         let group_name = SharedString::from(format!("hud-row-group-{ix}"));
@@ -123,47 +131,47 @@ impl QollectHudView {
         let snippet_line = collapse_whitespace_snippet(&card.snippet, 76);
         let has_extra = card.user_note.is_some() || !card.tags.is_empty() || (!is_image_row && !card.quick_entities.is_empty());
         let custom_tint = palette.card_bg_tint(card.card_background.as_deref());
-        let card_for_ctx = card.clone();
-        let bg = if card.is_selected { palette.row_selected_bg } else if let Some(t) = custom_tint { t } else if card.is_collection_favorite { palette.favorite_row_bg } else if card.is_focused { palette.row_focused_bg } else { rgba_alpha(0x000000, 0.0) };
+        let bg = if card.is_selected { palette.row_selected_bg } else if let Some(t) = custom_tint { t } else if card.is_collection_favorite { palette.favorite_row_bg } else if card.is_focused { palette.row_focused_bg } else { palette.transparent_bg() };
         let row_border = if card.is_collection_favorite && custom_tint.is_none() { palette.favorite_row_border } else { palette.hairline };
+        let h = hud_text(self.locale());
         let headline = card.ai_title.as_deref()
             .or_else(|| card.link_summary.as_ref().map(|l| l.domain.as_str()))
             .or_else(|| card.file_summary.as_ref().map(|f| f.primary_name.as_str()))
-            .unwrap_or(if is_image_row { "[图片]" } else { card.snippet.as_str() });
+            .unwrap_or(if is_image_row { h.placeholder_image } else { card.snippet.as_str() });
 
         let mut pill = h_flex().flex_shrink_0().h(px(23.)).px(px(2.5)).items_center().gap(px(1.5)).rounded(px(9.)).bg(palette.drawer_bg).border_1().border_color(palette.input_border);
-        pill = pill.child(self.render_hover_pill_btn(("btn-card-paste", ix), "clipboard-paste", "快速粘贴", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+        pill = pill.child(self.render_hover_pill_btn(("btn-card-paste", ix), "clipboard-paste", h.tip_quick_paste, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
             cx.stop_propagation();
-            t.dispatch_intent(PresenterAction::QuickPasteById { item_id: id_paste.clone(), plain_text_only: false }, w, cx);
+            t.dispatch_intent(PresenterAction::QuickPasteById { item_id: id_paste.to_string(), plain_text_only: false }, w, cx);
         })));
         if can_open {
-            pill = pill.child(self.render_hover_pill_btn(("btn-card-open", ix), "external-link", if card.item_type == "link" { "打开链接" } else { "打开文件" }, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+            pill = pill.child(self.render_hover_pill_btn(("btn-card-open", ix), "external-link", if card.item_type == "link" { h.tip_open_link } else { h.tip_open_file }, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
                 cx.stop_propagation();
-                t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: id_open.clone() }, w, cx);
+                t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: id_open.to_string() }, w, cx);
             })));
         }
         if can_reveal {
-            pill = pill.child(self.render_hover_pill_btn(("btn-card-reveal", ix), "folder-open", "在文件夹中显示", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+            pill = pill.child(self.render_hover_pill_btn(("btn-card-reveal", ix), "folder-open", h.tip_reveal_folder, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
                 cx.stop_propagation();
-                t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: id_rev.clone() }, w, cx);
+                t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: id_rev.to_string() }, w, cx);
             })));
         }
         pill = pill
-            .child(self.render_hover_pill_btn(("btn-card-color", ix), "palette", "设置卡片颜色", color_picker_open || custom_tint.is_some(), if color_picker_open { palette.accent } else { palette.icon_muted }, palette, cx.listener(move |t, _, _, cx| {
+            .child(self.render_hover_pill_btn(("btn-card-color", ix), "palette", h.tip_card_color, color_picker_open || custom_tint.is_some(), if color_picker_open { palette.accent } else { palette.icon_muted }, palette, cx.listener(move |t, _, _, cx| {
                 cx.stop_propagation();
-                t.color_picker_item_id = if t.color_picker_item_id.as_deref() == Some(id_col.as_str()) { None } else { Some(id_col.clone()) };
+                t.color_picker_item_id = if t.color_picker_item_id.as_deref() == Some(id_col.as_ref()) { None } else { Some(id_col.to_string()) };
                 cx.notify();
             })))
-            .child(self.render_hover_pill_btn(("btn-card-fav", ix), "star", if card.is_collection_favorite { "取消收藏" } else { "加入收藏" }, card.is_collection_favorite, if card.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted }, palette, cx.listener(move |t, _, w, cx| {
+            .child(self.render_hover_pill_btn(("btn-card-fav", ix), "star", if card.is_collection_favorite { h.tip_unfavorite } else { h.tip_add_favorite }, card.is_collection_favorite, if card.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted }, palette, cx.listener(move |t, _, w, cx| {
                 cx.stop_propagation();
-                t.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_fav.clone()) }, w, cx);
+                t.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_fav.to_string()) }, w, cx);
             })));
 
         let card_id_for_select = id_sel;
-        let (mid_id_down, mid_id_up) = (card.id.clone(), card.id.clone());
+        let (mid_id_down, mid_id_up) = (Arc::clone(card_id), Arc::clone(card_id));
         let (badge_bg, badge_fg) = palette.type_badge_colors(&card.item_type, card.code_language.as_deref());
-        let flash_seq = self.copy_flash.as_ref().filter(|(id, _)| id == &card.id).map(|(_, s)| *s);
-        let new_flash_seq = self.new_card_flash.as_ref().filter(|(id, _)| id == &card.id).map(|(_, s)| *s);
+        let flash_seq = self.copy_flash.as_ref().filter(|(id, _)| id.as_str() == card.id.as_ref()).map(|(_, s)| *s);
+        let new_flash_seq = self.new_card_flash.as_ref().filter(|(id, _)| id.as_str() == card.id.as_ref()).map(|(_, s)| *s);
         let row_el = v_flex()
             .id(("hud-card", ix))
             .group(group_name.clone())
@@ -185,15 +193,15 @@ impl QollectHudView {
             .hover(move |s| s.bg(custom_tint.unwrap_or(if card.is_collection_favorite { palette.favorite_row_bg } else { palette.row_hover_bg })))
             .overflow_hidden()
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
-                this.middle_down = Some((mid_id_down.clone(), ev.position));
+                this.middle_down = Some((mid_id_down.to_string(), ev.position));
             }))
             .on_mouse_up(MouseButton::Middle, cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
                 if let Some((down_id, pos)) = this.middle_down.take() {
                     let dx = f32::from(ev.position.x - pos.x);
                     let dy = f32::from(ev.position.y - pos.y);
-                    if down_id == mid_id_up && dx * dx + dy * dy <= 36.0 {
+                    if down_id == mid_id_up.as_ref() && dx * dx + dy * dy <= 36.0 {
                         cx.stop_propagation();
-                        this.dispatch_intent(PresenterAction::QuickPasteById { item_id: mid_id_up.clone(), plain_text_only: true }, window, cx);
+                        this.dispatch_intent(PresenterAction::QuickPasteById { item_id: mid_id_up.to_string(), plain_text_only: true }, window, cx);
                     }
                 }
             }))
@@ -206,21 +214,22 @@ impl QollectHudView {
                 if this.snapshot.focused_index != Some(ix) {
                     this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
                 }
-                let is_sel = this.snapshot.selected_ids.contains(&card_for_ctx.id);
-                let tfs = quick_transforms_for_card(&card_for_ctx, &this.snapshot.language);
-                this.context_menu = Some(CardContextMenuState::from_card(ix, &card_for_ctx, is_sel, tfs, ev.position));
+                let Some(card) = this.snapshot.cards.get(ix) else { return; };
+                let is_sel = this.snapshot.selected_ids.iter().any(|id| id.as_str() == card.id.as_ref());
+                let tfs = quick_transforms_for_card(card, &this.snapshot.language);
+                this.context_menu = Some(CardContextMenuState::from_card(ix, card, is_sel, tfs, ev.position));
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus_root(window, cx);
                 if event.modifiers().shift {
-                    this.dispatch_intent(PresenterAction::SelectRangeTo { item_id: card_id_for_select.clone() }, window, cx);
+                    this.dispatch_intent(PresenterAction::SelectRangeTo { item_id: card_id_for_select.to_string() }, window, cx);
                 } else if event.modifiers().control || event.modifiers().alt {
-                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_select.clone()), window, cx);
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_select.to_string()), window, cx);
                 } else if event.click_count() >= 2 {
-                    this.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_select.clone(), plain_text_only: false }, window, cx);
+                    this.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_select.to_string(), plain_text_only: false }, window, cx);
                 } else if !this.snapshot.selected_ids.is_empty() {
-                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_select.clone()), window, cx);
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_select.to_string()), window, cx);
                 } else {
                     this.open_preview_drawer();
                     this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
@@ -247,12 +256,12 @@ impl QollectHudView {
                                         .id(("card-select-chk", ix))
                                         .flex_shrink_0().w(px(16.)).h(px(16.)).rounded(px(4.))
                                         .border_1().border_color(if card.is_selected { palette.accent } else { palette.input_border })
-                                        .bg(if card.is_selected { palette.accent } else { rgba_alpha(0x000000, 0.0) })
+                                        .bg(if card.is_selected { palette.accent } else { palette.transparent_bg() })
                                         .flex().items_center().justify_center().cursor_pointer()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(move |t, _, w, cx| {
                                             cx.stop_propagation();
-                                            t.dispatch_intent(PresenterAction::ToggleSelectItem(id_chk.clone()), w, cx);
+                                            t.dispatch_intent(PresenterAction::ToggleSelectItem(id_chk.to_string()), w, cx);
                                         }))
                                         .child(if let Some(q) = card.queue_badge {
                                             div().text_size(px(10.5)).font_medium().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
@@ -278,7 +287,7 @@ impl QollectHudView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(px(if is_compact { 10.5 } else { 11.0 }))
                                     .text_color(palette.text_tertiary)
                                     .child(card.time_label.clone()),
                             )
@@ -301,7 +310,7 @@ impl QollectHudView {
                                         div()
                                             .max_w(px(if is_compact { 58. } else { 96. }))
                                             .truncate()
-                                            .text_size(px(12.))
+                                            .text_size(px(if is_compact { 10.5 } else { 11.0 }))
                                             .text_color(palette.text_tertiary)
                                             .child(format!("· {}", card.source_app)),
                                     )
@@ -323,7 +332,7 @@ impl QollectHudView {
                 self.render_card_thumbnail(ix, thumb_path, palette)
             } else {
                 let body_px = if is_compact { 12.0 } else { 13.0 };
-                render_rich_card_body(card, &snippet_line, body_px, palette, cx)
+                render_rich_card_body(ix, card, &snippet_line, self.snapshot.active_filter.committed_query.as_str(), body_px, self.locale(), palette, cx)
             })
             .when(has_extra, |col| {
                 let mut quick_btns = Vec::new();
@@ -336,7 +345,7 @@ impl QollectHudView {
                         cx,
                     ));
                 }
-                let card_id_for_note = card.id.clone();
+                let card_id_for_note = Arc::clone(card_id);
                 col.child(
                     h_flex()
                         .w_full()
@@ -354,7 +363,7 @@ impl QollectHudView {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         cx.stop_propagation();
-                                        t.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id: card_id_for_note.clone() }, w, cx);
+                                        t.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id: card_id_for_note.to_string() }, w, cx);
                                     }))
                                     .child(note),
                             )
@@ -430,10 +439,8 @@ impl QollectHudView {
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let (card_id_for_fav, card_id_for_coll_paste, card_id_for_chk, card_id_for_color, card_id_for_note, card_id_for_quick, card_id_for_open, card_id_for_rev) = (
-            card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(),
-            card.id.clone(), card.id.clone(), card.id.clone(), card.id.clone(),
-        );
+        let card_id = &card.id;
+        let (card_id_for_fav, card_id_for_coll_paste, card_id_for_chk, card_id_for_color, card_id_for_note, card_id_for_quick, card_id_for_open, card_id_for_rev) = (Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id));
         let type_icon =
             MacHudPalette::type_icon_name(&card.item_type, card.code_language.as_deref());
         let is_image = card.item_type == "image" && card.thumbnail_path.is_some();
@@ -448,25 +455,25 @@ impl QollectHudView {
         let card_bg = palette
             .card_bg_tint(card.card_background.as_deref())
             .unwrap_or(if card.is_focused { palette.row_focused_bg } else { palette.collection_card_bg });
-        let card_for_ctx = card.clone();
-        let color_picker_open = self.color_picker_item_id.as_deref() == Some(card.id.as_str());
+        let color_picker_open = self.color_picker_item_id.as_deref() == Some(card.id.as_ref());
         let group_name = SharedString::from(format!("coll-card-group-{ix}"));
         let fav_color = if card.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted };
-        let (mid_coll_down, mid_coll_up) = (card.id.clone(), card.id.clone());
+        let (mid_coll_down, mid_coll_up) = (Arc::clone(card_id), Arc::clone(card_id));
+        let h = hud_text(self.locale());
         div()
             .id(("hud-card", ix)).group(group_name.clone()).test_support()
-            .aria_label(SharedString::from(if two_line.is_empty() { "[图片]".to_string() } else { two_line.clone() }))
+            .aria_label(SharedString::from(if two_line.is_empty() { h.placeholder_image.to_string() } else { two_line.clone() }))
             .w_full().h(px(COLLECTION_CARD_HEIGHT_PX + if color_picker_open { COLOR_PICKER_STRIP_PX } else { 0.0 })).px(px(10.)).py(px(4.))
             .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
-                this.middle_down = Some((mid_coll_down.clone(), ev.position));
+                this.middle_down = Some((mid_coll_down.to_string(), ev.position));
             }))
             .on_mouse_up(MouseButton::Middle, cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
                 if let Some((down_id, pos)) = this.middle_down.take() {
                     let dx = f32::from(ev.position.x - pos.x);
                     let dy = f32::from(ev.position.y - pos.y);
-                    if down_id == mid_coll_up && dx * dx + dy * dy <= 36.0 {
+                    if down_id == mid_coll_up.as_ref() && dx * dx + dy * dy <= 36.0 {
                         cx.stop_propagation();
-                        this.dispatch_intent(PresenterAction::QuickPasteById { item_id: mid_coll_up.clone(), plain_text_only: true }, window, cx);
+                        this.dispatch_intent(PresenterAction::QuickPasteById { item_id: mid_coll_up.to_string(), plain_text_only: true }, window, cx);
                     }
                 }
             }))
@@ -478,21 +485,22 @@ impl QollectHudView {
                 if this.snapshot.focused_index != Some(ix) {
                     this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
                 }
-                let is_sel = this.snapshot.selected_ids.contains(&card_for_ctx.id);
-                let tfs = quick_transforms_for_card(&card_for_ctx, &this.snapshot.language);
-                this.context_menu = Some(CardContextMenuState::from_card(ix, &card_for_ctx, is_sel, tfs, ev.position));
+                let Some(card) = this.snapshot.cards.get(ix) else { return; };
+                let is_sel = this.snapshot.selected_ids.iter().any(|id| id.as_str() == card.id.as_ref());
+                let tfs = quick_transforms_for_card(card, &this.snapshot.language);
+                this.context_menu = Some(CardContextMenuState::from_card(ix, card, is_sel, tfs, ev.position));
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus_root(window, cx);
                 if event.modifiers().shift {
-                    this.dispatch_intent(PresenterAction::SelectRangeTo { item_id: card_id_for_coll_paste.clone() }, window, cx);
+                    this.dispatch_intent(PresenterAction::SelectRangeTo { item_id: card_id_for_coll_paste.to_string() }, window, cx);
                 } else if event.modifiers().control || event.modifiers().alt {
-                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_coll_paste.clone()), window, cx);
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_coll_paste.to_string()), window, cx);
                 } else if event.click_count() >= 2 {
-                    this.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_coll_paste.clone(), plain_text_only: false }, window, cx);
+                    this.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_coll_paste.to_string(), plain_text_only: false }, window, cx);
                 } else if !this.snapshot.selected_ids.is_empty() {
-                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_coll_paste.clone()), window, cx);
+                    this.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_coll_paste.to_string()), window, cx);
                 } else {
                     this.open_preview_drawer();
                     this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
@@ -513,12 +521,12 @@ impl QollectHudView {
                                                 .id(("coll-select-chk", ix))
                                                 .flex_shrink_0().w(px(16.)).h(px(16.)).rounded(px(4.))
                                                 .border_1().border_color(if card.is_selected { palette.accent } else { palette.input_border })
-                                                .bg(if card.is_selected { palette.accent } else { rgba_alpha(0x000000, 0.0) })
+                                                .bg(if card.is_selected { palette.accent } else { palette.transparent_bg() })
                                                 .flex().items_center().justify_center().cursor_pointer()
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .on_click(cx.listener(move |t, _, w, cx| {
                                                     cx.stop_propagation();
-                                                    t.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_chk.clone()), w, cx);
+                                                    t.dispatch_intent(PresenterAction::ToggleSelectItem(card_id_for_chk.to_string()), w, cx);
                                                 }))
                                                 .child(if let Some(q) = card.queue_badge {
                                                     div().text_size(px(10.5)).font_medium().text_color(palette.text_on_accent).child(q.to_string()).into_any_element()
@@ -530,7 +538,7 @@ impl QollectHudView {
                                         )
                                     })
                                     .child(lucide_icon(type_icon, 11.0, fav_color))
-                                    .child(div().flex_shrink_0().text_size(px(12.)).text_color(palette.text_tertiary).child(card.time_label.clone()))
+                                    .child(div().flex_shrink_0().text_size(px(11.)).text_color(palette.text_tertiary).child(card.time_label.clone()))
                                     .when_some(card.user_note.clone(), |r, note| {
                                         r.child(
                                             div().id(("coll-note-pill", ix)).max_w(px(90.)).truncate().px(px(5.)).py(px(1.)).rounded(px(99.))
@@ -538,7 +546,7 @@ impl QollectHudView {
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                 .on_click(cx.listener(move |t, _, w, cx| {
                                                     cx.stop_propagation();
-                                                    t.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id: card_id_for_note.clone() }, w, cx);
+                                                    t.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id: card_id_for_note.to_string() }, w, cx);
                                                 }))
                                                 .child(note),
                                         )
@@ -562,39 +570,39 @@ impl QollectHudView {
                                     })
                                     .child(
                                         h_flex().items_center().gap(px(2.)).opacity(if color_picker_open { 1.0 } else { 0.0 }).group_hover(group_name, |s| s.opacity(1.0))
-                                            .child(self.render_hover_pill_btn(("btn-coll-paste", ix), "clipboard-paste", "快速粘贴", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                                            .child(self.render_hover_pill_btn(("btn-coll-paste", ix), "clipboard-paste", h.tip_quick_paste, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
                                                 cx.stop_propagation();
-                                                t.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_quick.clone(), plain_text_only: false }, w, cx);
+                                                t.dispatch_intent(PresenterAction::QuickPasteById { item_id: card_id_for_quick.to_string(), plain_text_only: false }, w, cx);
                                             })))
                                             .when(can_open, |r| {
-                                                r.child(self.render_hover_pill_btn(("btn-coll-open", ix), "external-link", if card.item_type == "link" { "打开链接" } else { "打开文件" }, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                                                r.child(self.render_hover_pill_btn(("btn-coll-open", ix), "external-link", if card.item_type == "link" { h.tip_open_link } else { h.tip_open_file }, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
                                                     cx.stop_propagation();
-                                                    t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: card_id_for_open.clone() }, w, cx);
+                                                    t.dispatch_intent(PresenterAction::OpenItemTarget { item_id: card_id_for_open.to_string() }, w, cx);
                                                 })))
                                             })
                                             .when(can_reveal, |r| {
-                                                r.child(self.render_hover_pill_btn(("btn-coll-rev", ix), "folder-open", "在文件夹中显示", false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
+                                                r.child(self.render_hover_pill_btn(("btn-coll-rev", ix), "folder-open", h.tip_reveal_folder, false, palette.icon_muted, palette, cx.listener(move |t, _, w, cx| {
                                                     cx.stop_propagation();
-                                                    t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: card_id_for_rev.clone() }, w, cx);
+                                                    t.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: card_id_for_rev.to_string() }, w, cx);
                                                 })))
                                             })
-                                            .child(self.render_hover_pill_btn(("btn-coll-color", ix), "palette", "设置卡片颜色", color_picker_open, if color_picker_open { palette.accent } else { palette.icon_muted }, palette, cx.listener(move |t, _, _, cx| {
+                                            .child(self.render_hover_pill_btn(("btn-coll-color", ix), "palette", h.tip_card_color, color_picker_open, if color_picker_open { palette.accent } else { palette.icon_muted }, palette, cx.listener(move |t, _, _, cx| {
                                                 cx.stop_propagation();
-                                                t.color_picker_item_id = if t.color_picker_item_id.as_deref() == Some(card_id_for_color.as_str()) { None } else { Some(card_id_for_color.clone()) };
+                                                t.color_picker_item_id = if t.color_picker_item_id.as_deref() == Some(card_id_for_color.as_ref()) { None } else { Some(card_id_for_color.to_string()) };
                                                 cx.notify();
                                             }))),
                                     )
                                     .child(
-                                        div().id(("btn-card-fav", ix)).test_support().cursor_pointer().tooltip(text_tooltip(if card.is_collection_favorite { "取消收藏" } else { "恢复收藏" }))
+                                        div().id(("btn-card-fav", ix)).test_support().cursor_pointer().tooltip(text_tooltip(if card.is_collection_favorite { h.tip_unfavorite } else { h.tip_restore_favorite }))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                this.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(card_id_for_fav.clone()) }, window, cx);
+                                                this.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(card_id_for_fav.to_string()) }, window, cx);
                                             }))
                                             .child(lucide_icon("star", 11.5, fav_color)),
                                     ),
                             ),
                     )
-                    .when(color_picker_open, |col| col.child(self.render_card_color_strip(ix, &card.id, card.card_background.as_deref(), palette, cx)))
+                    .when(color_picker_open, |col| col.child(self.render_card_color_strip(ix, card.id.as_ref(), card.card_background.as_deref(), palette, cx)))
                     .child(if let Some(thumb) = card.thumbnail_path.as_deref().filter(|_| card.item_type == "image") {
                         h_flex().flex_1().w_full().min_w_0().gap(px(8.)).items_center().overflow_hidden()
                             .child(
@@ -606,17 +614,17 @@ impl QollectHudView {
                             .when(!two_line.is_empty(), |r| r.child(div().flex_1().min_w_0().max_h(px(36.)).overflow_hidden().text_size(px(12.)).line_height(px(18.)).text_color(palette.text_secondary).child(two_line)))
                             .into_any_element()
                     } else if card.link_summary.is_some() || card.file_summary.is_some() {
-                        render_rich_card_body(card, &two_line, 12.5, palette, cx)
+                        render_rich_card_body(ix, card, &two_line, self.snapshot.active_filter.committed_query.as_str(), 12.5, self.locale(), palette, cx)
                     } else {
                         let is_code = card.code_language.is_some();
+                        let query = self.snapshot.active_filter.committed_query.as_str();
                         h_flex().flex_1().w_full().min_w_0().items_start().gap(px(6.)).overflow_hidden()
                             .when_some(card.color_swatch.as_ref(), |row, swatch| row.child(render_swatch_chip(swatch, cx)))
-                            .child(
-                                div().flex_1().min_w_0().max_h(px(36.)).overflow_hidden().text_size(px(12.5)).line_height(px(18.))
-                                    .when(is_code, |d| d.font_family(cx.theme().mono_font_family.clone()))
-                                    .text_color(if two_line.is_empty() { palette.text_tertiary } else { palette.text_primary })
-                                    .child(if two_line.is_empty() { "（空白记录）".to_string() } else { two_line }),
-                            )
+                            .child(if two_line.is_empty() {
+                                div().flex_1().min_w_0().max_h(px(36.)).overflow_hidden().text_size(px(12.5)).line_height(px(18.)).text_color(palette.text_tertiary).child(h.placeholder_blank_record.to_string()).into_any_element()
+                            } else {
+                                render_highlighted_text(ix, &two_line, query, 12.5, is_code, true, palette, cx)
+                            })
                             .when_some(card.code_language.clone(), |r, lang| {
                                 r.child(div().flex_shrink_0().px(px(4.5)).py(px(0.5)).rounded(px(99.)).bg(palette.chip_bg).text_size(px(10.5)).text_color(palette.text_tertiary).child(lang.to_uppercase()))
                             })
@@ -693,6 +701,10 @@ impl QollectHudView {
 
 }
 
+
+fn timeline_bucket_at(ix: usize, o: &qollect_presenter::TimelineGroupOffsets) -> Option<TimelineBucket> {
+    if o.today == Some(ix) { Some(TimelineBucket::Today) } else if o.yesterday == Some(ix) { Some(TimelineBucket::Yesterday) } else if o.last_7_days == Some(ix) { Some(TimelineBucket::Last7Days) } else if o.older == Some(ix) { Some(TimelineBucket::Older) } else { None }
+}
 
 fn estimate_row_height_px(card: &CardViewModel, is_collection: bool, color_picker_open: bool) -> f32 {
     let extra = if color_picker_open { COLOR_PICKER_STRIP_PX } else { 0.0 };

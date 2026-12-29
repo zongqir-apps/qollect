@@ -1,4 +1,6 @@
 use crate::actions::{PresenterAction, ShellEffect};
+use crate::error::{PresenterError, PresenterResult};
+use crate::i18n::{self, Locale};
 use crate::model::PasteQueueMode;
 use crate::transforms::{apply_transform, TransformContext};
 
@@ -11,7 +13,7 @@ impl QollectPresenter {
         state: &mut PresenterState,
         effects: &mut Vec<ShellEffect>,
         action: PresenterAction,
-    ) -> Result<(), String> {
+    ) -> PresenterResult<()> {
         match action {
             PresenterAction::ToggleSelectItem(item_id) => {
                 if state.raw_items.iter().any(|item| item.id == item_id) {
@@ -184,7 +186,7 @@ impl QollectPresenter {
                         self.manager
                             .copy_plain_text(&merged)
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(PresenterError::clipboard)?;
                         state.selected_ids.clear();
                         reset_on_panel_hidden(state);
                         effects.push(ShellEffect::HideWindow);
@@ -194,7 +196,9 @@ impl QollectPresenter {
                         self.publish_snapshot(state).await;
                     } else {
                         effects.push(ShellEffect::ToastFeedback {
-                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                            message: i18n::toasts::no_mergeable_content(Locale::from_tag(
+                                &state.language,
+                            )),
                         });
                     }
                 }
@@ -218,14 +222,19 @@ impl QollectPresenter {
                         self.manager
                             .copy_plain_text(&merged)
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(PresenterError::clipboard)?;
                         effects.push(ShellEffect::ToastFeedback {
-                            message: format!("已合并复制 {count} 条内容"),
+                            message: i18n::toasts::merged_copied(
+                                Locale::from_tag(&state.language),
+                                count,
+                            ),
                         });
                         self.publish_snapshot(state).await;
                     } else {
                         effects.push(ShellEffect::ToastFeedback {
-                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                            message: i18n::toasts::no_mergeable_content(Locale::from_tag(
+                                &state.language,
+                            )),
                         });
                     }
                 }
@@ -247,21 +256,28 @@ impl QollectPresenter {
                         self.manager
                             .copy_plain_text(&pieces.join("\n\n"))
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(PresenterError::clipboard)?;
                         effects.push(ShellEffect::ToastFeedback {
-                            message: format!("已合并复制 {count} 条内容"),
+                            message: i18n::toasts::merged_copied(
+                                Locale::from_tag(&state.language),
+                                count,
+                            ),
                         });
                         self.publish_snapshot(state).await;
                     } else {
                         effects.push(ShellEffect::ToastFeedback {
-                            message: "所选条目不包含可合并的文本或 OCR 内容".to_string(),
+                            message: i18n::toasts::no_mergeable_content(Locale::from_tag(
+                                &state.language,
+                            )),
                         });
                     }
                 } else if let Some(target_id) = resolve_action_target_id_with_top_fallback(&state) {
                     let item = self.resolve_full_item_by_id(&state, &target_id).await?;
                     self.write_item_to_clipboard(&item, false, false).await?;
                     effects.push(ShellEffect::ToastFeedback {
-                        message: "已复制到剪贴板".to_string(),
+                        message: i18n::toasts::copied_to_clipboard(Locale::from_tag(
+                            &state.language,
+                        )),
                     });
                     self.publish_snapshot(state).await;
                 }
@@ -272,9 +288,11 @@ impl QollectPresenter {
                     self.manager
                         .copy_plain_text(&value)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::clipboard)?;
                     effects.push(ShellEffect::ToastFeedback {
-                        message: "已复制到剪贴板".to_string(),
+                        message: i18n::toasts::copied_to_clipboard(Locale::from_tag(
+                            &state.language,
+                        )),
                     });
                     self.publish_snapshot(state).await;
                 }
@@ -313,7 +331,7 @@ impl QollectPresenter {
                 if already_active {
                     state.active_preview_transform = None;
                     effects.push(ShellEffect::ToastFeedback {
-                        message: "已还原原文".to_string(),
+                        message: i18n::toasts::restored_original(Locale::from_tag(&state.language)),
                     });
                     self.publish_snapshot(state).await;
                 } else {
@@ -332,11 +350,14 @@ impl QollectPresenter {
                         self.manager
                             .copy_plain_text(&transformed)
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(PresenterError::clipboard)?;
                         state.active_preview_transform = Some((focused_id, rule_id));
                         let label = rule_id.label(&state.language);
                         effects.push(ShellEffect::ToastFeedback {
-                            message: format!("已转换并复制：{label}"),
+                            message: i18n::toasts::transformed_and_copied(
+                                Locale::from_tag(&state.language),
+                                label,
+                            ),
                         });
                         self.publish_snapshot(state).await;
                     }
@@ -366,7 +387,7 @@ impl QollectPresenter {
                         self.manager
                             .copy_plain_text(&transformed)
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(PresenterError::clipboard)?;
                         let label = rule_id.label(&state.language);
                         if paste_immediately {
                             reset_on_panel_hidden(state);
@@ -375,11 +396,17 @@ impl QollectPresenter {
                                 effects.push(ShellEffect::TriggerForegroundAutoPaste);
                             }
                             effects.push(ShellEffect::ToastFeedback {
-                                message: format!("已转换并粘贴：{label}"),
+                                message: i18n::toasts::transformed_and_pasted(
+                                    Locale::from_tag(&state.language),
+                                    label,
+                                ),
                             });
                         } else {
                             effects.push(ShellEffect::ToastFeedback {
-                                message: format!("已复制转换结果：{label}"),
+                                message: i18n::toasts::copied_transform_result(
+                                    Locale::from_tag(&state.language),
+                                    label,
+                                ),
                             });
                         }
                         self.publish_snapshot(state).await;
@@ -401,18 +428,18 @@ impl QollectPresenter {
                     self.manager
                         .copy_plain_text(&plain)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::clipboard)?;
                 } else {
                     self.manager
                         .copy_to_clipboard_ext(&full, true)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(PresenterError::clipboard)?;
                 }
                 effects.push(ShellEffect::ToastFeedback {
                     message: if plain_text_only {
-                        "已复制纯文本".to_string()
+                        i18n::toasts::copied_plain_text(Locale::from_tag(&state.language))
                     } else {
-                        "已复制到剪贴板".to_string()
+                        i18n::toasts::copied_to_clipboard(Locale::from_tag(&state.language))
                     },
                 });
             }

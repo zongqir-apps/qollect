@@ -8,12 +8,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Entity, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RetainAllImageCache, ScrollDelta,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollDelta,
     ScrollEvent, Window, div, ease_out_quint, img, px,
 };
 
+use crate::hud_view::BoundedImageCache;
+
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSmartEscape};
-use crate::theme::{MacHudPalette, lucide_icon, rgba_alpha};
+use crate::theme::{MacHudPalette, lucide_icon};
 
 #[derive(Debug, Clone)]
 pub struct LightboxState {
@@ -61,11 +63,12 @@ pub enum LightboxEvent {
     RevealInFolder,
 }
 
-pub fn render_lightbox_modal<V: 'static, F>(
+pub(crate) fn render_lightbox_modal<V: 'static, F>(
     lb: &LightboxState,
-    image_cache: &Entity<RetainAllImageCache>,
+    image_cache: &Entity<BoundedImageCache>,
+    locale: qollect_presenter::Locale,
     corner_r: f32,
-    _palette: &MacHudPalette,
+    palette: &MacHudPalette,
     window: &Window,
     cx: &mut Context<V>,
     on_event: F,
@@ -73,18 +76,17 @@ pub fn render_lightbox_modal<V: 'static, F>(
 where
     F: Fn(&mut V, LightboxEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
+    let h = qollect_presenter::hud_text(locale);
     let vp = window.viewport_size();
     let base_w = (f32::from(vp.width) - 40.0).max(260.0);
     let base_h = (f32::from(vp.height) - 120.0).max(220.0);
     let stage_w = (base_w * lb.zoom).clamp(180.0, 3200.0);
     let stage_h = (base_h * lb.zoom).clamp(160.0, 2800.0);
-    let fg = rgba_alpha(0xFFFFFF, 0.94);
-    let pbg = rgba_alpha(0x1C1C1E, 0.86);
-    let phov = rgba_alpha(0x3A3A3C, 0.92);
+    let (backdrop_bg, pbg, phov, pborder, fg) = palette.lightbox_palette();
 
     let bar_btn = |id: &'static str, icon: &'static str, label: Option<&'static str>, ev: LightboxEvent, cb: F, cx: &mut Context<V>| -> AnyElement {
         h_flex().id(id).test_support().h(px(28.)).px(px(if label.is_some() { 10. } else { 8. })).gap(px(5.)).items_center().justify_center()
-            .rounded(px(99.)).bg(pbg).border_1().border_color(rgba_alpha(0xFFFFFF, 0.16)).cursor_pointer().hover(move |s| s.bg(phov))
+            .rounded(px(99.)).bg(pbg).border_1().border_color(pborder).cursor_pointer().hover(move |s| s.bg(phov))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, ev, w, cx); }))
             .child(lucide_icon(icon, 13.0, fg))
@@ -98,7 +100,7 @@ where
     );
 
     div()
-        .id("hud-lightbox-backdrop").test_support().key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full().rounded(px(corner_r)).bg(rgba_alpha(0x000000, 0.84)).flex().flex_col()
+        .id("hud-lightbox-backdrop").test_support().key_context(HUD_QUICK_NOTE_CONTEXT).occlude().absolute().inset_0().size_full().rounded(px(corner_r)).bg(backdrop_bg).flex().flex_col()
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, LightboxEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, LightboxEvent::Close, w, cx); }))
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -124,8 +126,8 @@ where
             h_flex().w_full().p(px(12.)).items_center().justify_between()
                 .child(
                     h_flex().gap(px(6.))
-                        .child(bar_btn("btn-lb-save", "download", Some("另存到下载"), LightboxEvent::SaveCopy, on_event.clone(), cx))
-                        .child(bar_btn("btn-lb-reveal", "folder-open", Some("所在文件夹"), LightboxEvent::RevealInFolder, on_event.clone(), cx)),
+                        .child(bar_btn("btn-lb-save", "download", Some(h.lb_save_copy), LightboxEvent::SaveCopy, on_event.clone(), cx))
+                        .child(bar_btn("btn-lb-reveal", "folder-open", Some(h.lb_reveal), LightboxEvent::RevealInFolder, on_event.clone(), cx)),
                 )
                 .child(bar_btn("btn-lb-close", "x", None, LightboxEvent::Close, on_event.clone(), cx)),
         )
@@ -151,7 +153,7 @@ where
                 h_flex().gap(px(6.)).items_center()
                     .child(bar_btn("btn-lb-zoom-out", "zoom-out", None, LightboxEvent::ZoomOut, on_event.clone(), cx))
                     .child(
-                        div().id("btn-lb-zoom-reset").h(px(28.)).px(px(10.)).rounded(px(99.)).bg(pbg).border_1().border_color(rgba_alpha(0xFFFFFF, 0.16))
+                        div().id("btn-lb-zoom-reset").h(px(28.)).px(px(10.)).rounded(px(99.)).bg(pbg).border_1().border_color(pborder)
                             .flex().items_center().justify_center().cursor_pointer().text_size(px(11.5)).font_medium().text_color(fg).hover(move |s| s.bg(phov))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_reset(v, LightboxEvent::ZoomReset, w, cx); }))

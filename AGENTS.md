@@ -10,6 +10,10 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 
 一句话主心智：**热键瞬开 → 毫秒检索 → 粘贴即走 → 零打扰低占用**。任何新需求立项前先过这一关：是否拖慢唤出、抬高常驻内存、增加配置噪点或破坏简洁度。
 
+### 核心刚需红线（绝不可删减清单 / Mandatory Core Capabilities）
+
+- **内网办公 SMTP 邮件中继**（`qollect-core::email`、`qollect-presenter` 邮件门面、`qollect-gpui` 独立发信弹窗/右键与预览入口/设置页 SMTP 配置，以及 `lettre` 依赖）：属于用户内网办公的第一优先级刚需核心功能。**允许按职责模块化拆分与安全加固，严禁在任何瘦身、重构或依赖清理中删除、禁用或将 `lettre` 列入禁用清单**（已由 `qollect-core` 防火墙单测 `enforces_mandatory_email_relay_feature_present` 机器化锁死）。
+
 ### 明确不做清单（Non-goals）
 
 - 不做桌面悬浮球（360 式圆球）、不做多张常驻钉屏小窗、不做插件市场或脚本扩展运行时。
@@ -78,7 +82,9 @@ Qollect 是基于 **Rust + GPUI**（纯原生 4-crate 架构，零 WebView2）�
 ## 常用命令与本地门禁
 
 ```bash
-# 开发内循环定向单测（改后端/状态层 ~6s；改 UI ~5s，日常迭代优先使用）
+# 极速语法检查与开发内循环定向单测（改后端/状态层 ~6s；改 UI ~5s，日常迭代优先使用）
+cargo check -p <crate>
+cargo test -p <crate> --lib
 cargo test -p qollect-core -p qollect-presenter -p qollect-host --no-fail-fast
 cargo test -p qollect-gpui --no-fail-fast
 
@@ -95,7 +101,8 @@ cargo clippy --workspace --lib -- -D clippy::correctness
 cd collector && go vet ./... && go test -race ./...
 ```
 
-- **低核/NAS 环境串行校验**：不要并发执行 Linux `cargo test` 与 Windows `cargo check`（避免多核争抢与 Swap 抖动拖慢 10 倍以上），提交前按顺序串行执行全量验证。
+- **NAS 本机编译配置（`/home/zongqir/.cargo/config.toml`）**：已锁定 `[build] jobs = 3`，并为 `x86_64-unknown-linux-gnu` 配置 `-L native=/vol1/1000/.cache/link-shims`（`rustc 1.101.0` stable 下 `-C linker-features=+lld` 需 `-Z unstable-options`，故未启用）；`CARGO_TARGET_DIR` 统一指向 `/vol1/1000/.cache/qollector-target`，严禁落 `/tmp`。
+- **低核/NAS 环境串行校验与 CI 卸载**：不要并发执行 Linux `cargo test` 与 Windows `cargo check`（避免多核争抢与 Swap 抖动拖慢 10 倍以上），提交前按顺序串行执行全量验证。重型全仓门禁已卸载至 `.github/workflows/ci.yml`：Linux 并行跑 `cargo-deny` + `mold` + `nextest` + `clippy`，Windows 仅跑轻量 `cargo check --all-targets` 与 `qollect-host` Win32 FFI 单测。
 
 ## 检索筛选与数据语义约束
 

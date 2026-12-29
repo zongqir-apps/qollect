@@ -441,6 +441,84 @@ fn utf8_safe_prefix_len(buf: &[u8]) -> usize {
     }
 }
 
+fn is_readable_text_preview(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut suspicious = 0usize;
+    for ch in trimmed.chars() {
+        total += 1;
+        if ch == '\u{FFFD}' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+            suspicious += 1;
+        }
+    }
+    total > 0 && suspicious.saturating_mul(20) <= total
+}
+
+fn decode_text_preview_snippet(buf: &[u8]) -> Option<String> {
+    if buf.is_empty() {
+        return None;
+    }
+    // 1. UTF-16 LE / BE BOM
+    if let Some(rest) = buf.strip_prefix(&[0xFF, 0xFE]) {
+        let even_len = rest.len() & !1;
+        if even_len == 0 {
+            return None;
+        }
+        let mut decoder = encoding_rs::UTF_16LE.new_decoder_without_bom_handling();
+        let mut out = String::with_capacity(even_len);
+        let (_, _, had_errors) = decoder.decode_to_string(&rest[..even_len], &mut out, false);
+        if had_errors || !is_readable_text_preview(&out) {
+            return None;
+        }
+        return Some(out.trim().to_string());
+    }
+    if let Some(rest) = buf.strip_prefix(&[0xFE, 0xFF]) {
+        let even_len = rest.len() & !1;
+        if even_len == 0 {
+            return None;
+        }
+        let mut decoder = encoding_rs::UTF_16BE.new_decoder_without_bom_handling();
+        let mut out = String::with_capacity(even_len);
+        let (_, _, had_errors) = decoder.decode_to_string(&rest[..even_len], &mut out, false);
+        if had_errors || !is_readable_text_preview(&out) {
+            return None;
+        }
+        return Some(out.trim().to_string());
+    }
+    // 2. UTF-8 BOM
+    if let Some(rest) = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let safe_len = utf8_safe_prefix_len(rest);
+        let text = std::str::from_utf8(&rest[..safe_len]).ok()?;
+        if !is_readable_text_preview(text) {
+            return None;
+        }
+        return Some(text.trim().to_string());
+    }
+    // 3. No BOM: reject binary NUL bytes
+    if buf.contains(&0) {
+        return None;
+    }
+    // Try strict UTF-8 first (zero allocation/overhead for valid UTF-8)
+    let safe_len = utf8_safe_prefix_len(buf);
+    if let Ok(text) = std::str::from_utf8(&buf[..safe_len]) {
+        if is_readable_text_preview(text) {
+            return Some(text.trim().to_string());
+        }
+        return None;
+    }
+    // Fallback to GB18030 (superset of GBK/GB2312) for common Chinese Windows text files
+    let mut decoder = encoding_rs::GB18030.new_decoder();
+    let mut out = String::with_capacity(buf.len().saturating_mul(2));
+    let (_, _, had_errors) = decoder.decode_to_string(buf, &mut out, false);
+    if had_errors || !is_readable_text_preview(&out) {
+        return None;
+    }
+    Some(out.trim().to_string())
+}
+
 pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
     use std::io::Read as _;
 
@@ -499,12 +577,7 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                             let mut buf = vec![0u8; (size_bytes as usize).min(4096)];
                             let n = f.read(&mut buf).ok()?;
                             buf.truncate(n);
-                            if buf.contains(&0) {
-                                return None;
-                            }
-                            let safe_len = utf8_safe_prefix_len(&buf);
-                            let text = String::from_utf8_lossy(&buf[..safe_len]).trim().to_string();
-                            (!text.is_empty()).then_some(text)
+                            decode_text_preview_snippet(&buf)
                         })
                     } else {
                         None
@@ -619,5 +692,57 @@ mod tests {
         assert_eq!(snippet.len() % 3, 0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decode_text_preview_supports_utf8_bom_utf16le_gb18030_and_rejects_garble() {
+        // UTF-8 BOM
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("你好 UTF-8 BOM".as_bytes());
+        assert_eq!(
+            decode_text_preview_snippet(&utf8_bom).as_deref(),
+            Some("你好 UTF-8 BOM")
+        );
+
+        // GB18030 / GBK Chinese
+        let (gbk_bytes, _, had_err) = encoding_rs::GB18030.encode("账单明细：玩玩爱情的游戏 106.1KB");
+        assert!(!had_err);
+        assert_eq!(
+            decode_text_preview_snippet(&gbk_bytes).as_deref(),
+            Some("账单明细：玩玩爱情的游戏 106.1KB")
+        );
+
+        // UTF-16 LE BOM Chinese
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in "你好 UTF-16 预览".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            decode_text_preview_snippet(&utf16_le).as_deref(),
+            Some("你好 UTF-16 预览")
+        );
+
+        // Non-NUL garbled/control byte stream triggers hard melt-down (>5% invalid/control)
+        let garble: Vec<u8> = [0x01u8, 0x02, 0x03, 0x04, 0xFF, 0xFE, 0x81, 0x30]
+            .into_iter()
+            .cycle()
+            .take(128)
+            .collect();
+        // Also test a non-BOM stream with control chars and invalid GB18030 tail/sequences
+        let non_bom_garble: Vec<u8> = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+            .into_iter()
+            .cycle()
+            .take(64)
+            .collect();
+        assert_eq!(decode_text_preview_snippet(&non_bom_garble), None);
+        assert_eq!(decode_text_preview_snippet(&garble), None);
+
+        // Wait: ensure UTF-8 with valid Chinese chars + trailing split byte still works
+        let mut utf8_split = "中文截断测试".as_bytes().to_vec();
+        utf8_split.push(0xE4); // incomplete 3-byte lead
+        assert_eq!(
+            decode_text_preview_snippet(&utf8_split).as_deref(),
+            Some("中文截断测试")
+        );
     }
 }

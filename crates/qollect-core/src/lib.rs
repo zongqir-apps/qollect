@@ -4,6 +4,7 @@ pub mod collector;
 pub mod config;
 pub mod core;
 pub mod crash_log;
+pub mod email; // [CORE MANDATORY FEATURE — DO NOT REMOVE] Intranet SMTP email relay.
 pub mod events;
 pub mod http_client;
 pub mod locale;
@@ -85,7 +86,6 @@ mod boundary_tests {
             "iced",
             "slint",
             "dioxus",
-            "lettre",
             "zstd",
             "uiautomation",
             "x11rb",
@@ -106,6 +106,30 @@ mod boundary_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Anti-removal guardrail: intranet SMTP email relay is a mandatory core user feature
+    /// and must never be removed during refactoring or slimming.
+    #[test]
+    fn enforces_mandatory_email_relay_feature_present() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
+            .expect("read qollect-core Cargo.toml");
+        assert!(
+            cargo_toml.lines().any(|l| l.trim_start().starts_with("lettre =")),
+            "Mandatory core feature missing: lettre dependency must stay in qollect-core Cargo.toml"
+        );
+        for rel in [
+            "src/email/mod.rs",
+            "src/email/config.rs",
+            "src/email/template.rs",
+            "src/email/service.rs",
+        ] {
+            assert!(
+                manifest_dir.join(rel).is_file(),
+                "Mandatory core email module missing: {rel}"
+            );
         }
     }
 

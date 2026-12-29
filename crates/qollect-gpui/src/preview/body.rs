@@ -8,7 +8,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, input::T
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{Context, ObjectFit, Role, SharedString, div, img, px};
-use qollect_presenter::PreviewViewModel;
+use qollect_presenter::{PreviewViewModel, hud_text};
 
 use crate::hud_view::{QollectHudView, resolve_preview_display_text};
 use crate::modals::{FilePreviewAction, LightboxState, render_file_preview_stage};
@@ -21,6 +21,8 @@ impl QollectHudView {
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        let loc = self.locale();
+        let h = hud_text(loc);
         let preview_img_path = preview.thumbnail_path.as_deref()
             .filter(|p| !p.trim().is_empty())
             .or_else(|| preview.raw_image_path.as_deref().filter(|p| !p.trim().is_empty()));
@@ -47,11 +49,11 @@ impl QollectHudView {
                                     .id("hud-preview-image").size_full().rounded(px(8.)).object_fit(ObjectFit::Contain)
                                     .with_loading(move || {
                                         div().size_full().flex().items_center().justify_center()
-                                            .text_size(px(12.)).text_color(fg_muted).child("正在加载预览图...").into_any_element()
+                                            .text_size(px(12.)).text_color(fg_muted).child(h.body_loading_image).into_any_element()
                                     })
                                     .with_fallback(move || {
                                         div().id("hud-preview-image-fallback").size_full().flex().items_center().justify_center()
-                                            .text_size(px(12.)).text_color(fg_muted).child("预览图文件不存在或已被清理").into_any_element()
+                                            .text_size(px(12.)).text_color(fg_muted).child(h.body_image_missing).into_any_element()
                                     }),
                             )
                         }),
@@ -62,13 +64,13 @@ impl QollectHudView {
                             r.child(
                                 h_flex().items_center().gap(px(4.))
                                     .child(Spinner::new().with_size(Size::XSmall).color(palette.accent))
-                                    .child(div().text_size(px(11.)).text_color(palette.accent).child("正在识别文字...")),
+                                    .child(div().text_size(px(11.)).text_color(palette.accent).child(h.body_ocr_recognizing)),
                             )
                         })
                         .child(self.render_icon_btn_tip(
                             "btn-preview-run-ocr",
                             if ocr_busy { "loader-circle" } else { "scan-text" },
-                            if ocr_busy { "正在 OCR 识别..." } else { "OCR 提取图片文字" },
+                            if ocr_busy { h.tip_ocr_busy } else { h.tip_ocr_extract },
                             ocr_busy || ocr_clean.is_some(),
                             if ocr_busy || ocr_clean.is_some() { palette.accent } else { palette.icon_muted },
                             palette,
@@ -76,7 +78,7 @@ impl QollectHudView {
                         ))
                         .when_some(ocr_clean.clone(), |row, ocr_copy| {
                             row.child(self.render_icon_btn_tip(
-                                "btn-preview-copy-ocr", "copy", "复制 OCR 文字", false, palette.accent, palette,
+                                "btn-preview-copy-ocr", "copy", h.tip_copy_ocr, false, palette.accent, palette,
                                 cx.listener(move |t, _, w, cx| {
                                     let (presenter, txt) = (Arc::clone(&t.presenter), ocr_copy.clone());
                                     cx.spawn_in(w, async move |this, cx| {
@@ -84,7 +86,7 @@ impl QollectHudView {
                                             .background_executor()
                                             .spawn(async move { presenter.copy_plain_text_async(txt).await })
                                             .await;
-                                        let _ = this.update_in(cx, |v, w, cx| v.show_toast("已复制 OCR 文本".to_string(), w, cx));
+                                        let _ = this.update_in(cx, |v, w, cx| v.show_toast(hud_text(v.locale()).toast_ocr_copied.to_string(), w, cx));
                                     }).detach();
                                 }),
                             ))
@@ -102,19 +104,19 @@ impl QollectHudView {
                 .into_any_element();
         }
         if preview.item_type == "file" {
-            return render_file_preview_stage(&preview.file_entries, palette, cx, |view, act, window, cx| match act {
+            return render_file_preview_stage(&preview.file_entries, loc, palette, cx, |view, act, window, cx| match act {
                 FilePreviewAction::Open(p) => {
                     let presenter = Arc::clone(&view.presenter);
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx.background_executor().spawn(async move { presenter.open_local_file_sync(&p) }).await;
-                        if let Err(e) = res { let _ = this.update_in(cx, |v, w, cx| v.show_toast(e, w, cx)); }
+                        if let Err(e) = res { let _ = this.update_in(cx, |v, w, cx| v.show_err(e, w, cx)); }
                     }).detach();
                 }
                 FilePreviewAction::Reveal(p) => {
                     let presenter = Arc::clone(&view.presenter);
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx.background_executor().spawn(async move { presenter.reveal_local_path_sync(&p) }).await;
-                        if let Err(e) = res { let _ = this.update_in(cx, |v, w, cx| v.show_toast(e, w, cx)); }
+                        if let Err(e) = res { let _ = this.update_in(cx, |v, w, cx| v.show_err(e, w, cx)); }
                     }).detach();
                 }
                 FilePreviewAction::CopyPath(p) => {
@@ -124,12 +126,12 @@ impl QollectHudView {
                             .background_executor()
                             .spawn(async move { presenter.copy_plain_text_async(p).await })
                             .await;
-                        let _ = this.update_in(cx, |v, w, cx| v.show_toast("已复制文件路径".to_string(), w, cx));
+                        let _ = this.update_in(cx, |v, w, cx| v.show_toast(hud_text(v.locale()).toast_file_path_copied.to_string(), w, cx));
                     }).detach();
                 }
             });
         }
-        let display_text = resolve_preview_display_text(preview);
+        let display_text = resolve_preview_display_text(preview, loc);
         let is_truncated = preview.is_render_truncated && self.expanded_preview_id.as_deref() != Some(preview.id.as_str());
         let (is_code, expand_id) = (preview.code_language.is_some(), preview.id.clone());
         v_flex().id("hud-preview-body").test_support().aria_label(SharedString::from(display_text))
@@ -145,7 +147,7 @@ impl QollectHudView {
                         .text_size(px(10.5)).text_color(palette.accent).cursor_pointer()
                         .on_click(cx.listener(move |t, _, w, cx| t.expand_truncated_preview(expand_id.clone(), w, cx)))
                         .child(lucide_icon("chevrons-down", 12.0, palette.accent))
-                        .child("展开"),
+                        .child(h.btn_expand),
                 )
             })
             .into_any_element()

@@ -34,7 +34,7 @@ impl BootstrappedRuntime {
     ) -> Result<Self, String> {
         let app_dir = data_dir.unwrap_or_else(resolve_default_app_data_dir);
         qollect_host::start_external_window_tracker();
-        let inner = AppRuntime::start(app_dir, initial_visible)?;
+        let inner = AppRuntime::start(app_dir, initial_visible).map_err(|e| e.to_string())?;
         Ok(Self {
             inner,
             start_minimized: !initial_visible,

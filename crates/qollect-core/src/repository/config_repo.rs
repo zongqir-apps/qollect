@@ -2,6 +2,7 @@ use crate::ai::AIConfig;
 use crate::config::secure_store::{seal_json, unseal_json};
 use crate::config::CollectorConfig;
 use crate::config::GeneralConfig;
+use crate::email::EmailRelayConfig;
 use crate::ocr::OcrConfig;
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -258,6 +259,66 @@ impl ConfigRepository {
         .await?;
 
         Ok(())
+    }
+
+    /// Save intranet SMTP email relay config (encrypted via OS DPAPI on Windows).
+    pub async fn save_email_relay_config(
+        &self,
+        config: &EmailRelayConfig,
+    ) -> Result<(), sqlx::Error> {
+        let value = encode_config_value(config, true)?;
+        let now = chrono::Utc::now().timestamp();
+
+        sqlx::query(
+            r#"
+            INSERT INTO app_config (key, value, updated_at)
+            VALUES ('email_relay_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
+            "#,
+        )
+        .bind(&value)
+        .bind(now)
+        .bind(&value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Load intranet SMTP email relay config (gracefully degrades if legacy envelope cannot unseal).
+    pub async fn load_email_relay_config(&self) -> Result<Option<EmailRelayConfig>, sqlx::Error> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM app_config WHERE key = 'email_relay_config'")
+                .fetch_optional(&self.pool)
+                .await?;
+
+        if let Some((value,)) = row {
+            let (decoded_value, was_plaintext) = match decode_config_value_with_status(&value, true)
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!(
+                        "[ConfigRepo] Unable to unseal legacy email_relay_config ({}), falling back to default",
+                        err
+                    );
+                    return Ok(None);
+                }
+            };
+            let config: EmailRelayConfig = match serde_json::from_str(&decoded_value) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("解析邮件中继配置失败: {e}");
+                    return Ok(None);
+                }
+            };
+            if was_plaintext {
+                let _ = self.save_email_relay_config(&config).await;
+            }
+            Ok(Some(config))
+        } else {
+            Ok(None)
+        }
     }
 
     pub async fn save_collector_config(&self, config: &CollectorConfig) -> Result<(), sqlx::Error> {

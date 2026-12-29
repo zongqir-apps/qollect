@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Installer version (e.g. 1.1.0)'
+        description: 'Installer version (optional; defaults to Cargo.toml [workspace.package].version)'
         required: false
-        default: '1.1.0'
+        default: ''
 
 concurrency:
   group: release-gpui-${{ github.ref }}
@@ -46,7 +46,11 @@ jobs:
             $tag = $refName
           } else {
             $ver = "${{ inputs.version }}"
-            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.0" }
+            if ([string]::IsNullOrWhiteSpace($ver)) {
+              $match = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+              if (-not $match) { throw "Could not resolve version from Cargo.toml" }
+              $ver = $match.Matches[0].Groups[1].Value
+            }
             $tag = "gpui-v$ver"
           }
           $installer = "Qollect-Setup-$ver-x64.exe"

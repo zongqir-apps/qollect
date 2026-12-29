@@ -17,12 +17,12 @@ use gpui_kit::{
     Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use qollect_gpui::{
-    BootstrappedRuntime, HudShellHost, NativeShellHost, QollectHudView, SettingsRuntimeHandles,
-    TrayDaemonHandle, TrayMenuSnapshot, attach_resident_daemon_coordinator,
+    BootstrappedRuntime, HudShellHost, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX,
+    MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, QollectHudView,
+    SettingsRuntimeHandles, TrayDaemonHandle, TrayMenuSnapshot, attach_resident_daemon_coordinator,
     register_hud_keybindings, resolve_default_app_data_dir, resolve_startup_hotkey,
     window_size_for_density,
 };
-use qollect_presenter::WindowDensity;
 
 fn main() {
     let data_dir = resolve_default_app_data_dir();
@@ -70,7 +70,6 @@ fn main() {
             hotkey_label: hotkey_label.clone(),
             is_hud_visible: initial_visible,
             is_paused: presenter.is_paused(),
-            is_mini_density: initial_snap.density == WindowDensity::Mini,
             today_count: initial_snap.today_count,
             has_update: false,
             just_copied: false,
@@ -101,8 +100,14 @@ fn main() {
             let initial_density = presenter.snapshot().density;
             let (win_w, win_h) = match initial_density {
                 qollect_presenter::WindowDensity::Normal => (
-                    ui_prefs.normal_width.unwrap_or(480.0).clamp(360.0, 1280.0),
-                    ui_prefs.normal_height.unwrap_or(560.0).clamp(400.0, 1080.0),
+                    ui_prefs
+                        .normal_width
+                        .unwrap_or(480.0)
+                        .clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
+                    ui_prefs
+                        .normal_height
+                        .unwrap_or(560.0)
+                        .clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
                 ),
                 qollect_presenter::WindowDensity::Mini => window_size_for_density(initial_density),
             };

@@ -250,11 +250,11 @@ pub fn set_win32_autostart(app_name: &str, enabled: bool, extra_args: &str) -> R
             None,
         )
         .ok()
-        .map_err(|e| format!("无法打开自启注册表项: {e}"))?;
+        .map_err(|e| format!("Failed to open autostart registry key: {e}"))?;
 
         let result = if enabled {
             let exe = std::env::current_exe()
-                .map_err(|e| format!("无法获取程序路径: {e}"))?
+                .map_err(|e| format!("Failed to resolve executable path: {e}"))?
                 .to_string_lossy()
                 .to_string();
             let cmd = if extra_args.trim().is_empty() {
@@ -269,7 +269,7 @@ pub fn set_win32_autostart(app_name: &str, enabled: bool, extra_args: &str) -> R
             );
             RegSetValueExW(hkey, PCWSTR(val_wide.as_ptr()), Some(0), REG_SZ, Some(bytes))
                 .ok()
-                .map_err(|e| format!("写入开机自启失败: {e}"))
+                .map_err(|e| format!("Failed to write autostart entry: {e}"))
         } else {
             let _ = RegDeleteValueW(hkey, PCWSTR(val_wide.as_ptr()));
             Ok(())
@@ -289,7 +289,7 @@ pub fn set_win32_autostart(_app_name: &str, _enabled: bool, _extra_args: &str) -
 /// (`/SILENT /NORESTART /CLOSEAPPLICATIONS`) so Qollect can exit cleanly right after.
 pub fn launch_silent_windows_installer(installer_path: &std::path::Path) -> Result<(), String> {
     if !installer_path.is_file() {
-        return Err(format!("安装文件不存在: {}", installer_path.display()));
+        return Err(format!("Installer not found: {}", installer_path.display()));
     }
     #[cfg(target_os = "windows")]
     {
@@ -300,12 +300,12 @@ pub fn launch_silent_windows_installer(installer_path: &std::path::Path) -> Resu
             .args(["/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS"])
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .spawn()
-            .map_err(|e| format!("启动静默安装器失败: {e}"))?;
+            .map_err(|e| format!("Failed to launch silent installer: {e}"))?;
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = installer_path;
-        Err("当前平台不支持自动运行 Windows 安装包".to_string())
+        Err("Silent Windows installer launch is unsupported on this platform".to_string())
     }
 }

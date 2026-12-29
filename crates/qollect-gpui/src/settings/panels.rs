@@ -1,4 +1,4 @@
-//! Declarative tab panels for the independent `720×560` GPUI Settings Window.
+//! Declarative bilingual tab panels for the independent `720x560` GPUI Settings Window.
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
@@ -13,191 +13,122 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Window, div, px};
+use qollect_presenter::{i18n::settings as st_i18n, i18n_patterns, settings_text};
 
 use super::SettingsWindowView;
 use crate::theme::{MacHudPalette, pill_button};
 
 impl SettingsWindowView {
-    pub(super) fn render_general_tab(
-        &self,
-        p: &MacHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_general_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
+        let s = settings_text(self.locale());
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("常规与行为", "界面外观、语言、启动方式与核心粘贴交互", p))
+            .child(section_heading(s.gen_title, s.gen_desc, p))
             .child(card_shell(
                 p,
                 v_flex()
                     .w_full()
                     .gap(px(12.))
                     .child(choice_row(
-                        "托盘与时间格式语言",
-                        "切换系统托盘菜单与相对时间语言（主界面固定中文）",
-                        &[("zh-CN", "简体中文"), ("en-US", "English")],
+                        "lang",
+                        s.gen_lang_title,
+                        s.gen_lang_desc,
+                        &[("zh-CN", i18n_patterns::LANG_OPT_ZH), ("en-US", i18n_patterns::LANG_OPT_EN)],
                         if self.general.language.starts_with("en") { "en-US" } else { "zh-CN" },
                         p,
                         cx,
                         |this, val, window, cx| {
                             this.general.language = val.to_string();
-                            this.save_general_now("语言偏好已更新", window, cx);
+                            this.refresh_locale_placeholders(window, cx);
+                            this.save_general_now(settings_text(this.locale()).toast_lang_saved, window, cx);
+                            cx.notify();
                         },
                     ))
                     .child(hairline(p))
                     .child(choice_row(
-                        "主题外观",
-                        "浅色 / 深色或跟随 Windows 系统外观",
-                        &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
+                        "theme",
+                        s.gen_theme_title,
+                        s.gen_theme_desc,
+                        &[("system", s.theme_system), ("light", s.theme_light), ("dark", s.theme_dark)],
                         &self.general.theme_mode,
                         p,
                         cx,
                         |this, val, window, cx| {
                             this.general.theme_mode = val.to_string();
                             crate::theme::apply_theme_mode(val, Some(window), cx);
-                            this.save_general_now("主题外观已即时切换", window, cx);
+                            this.save_general_now(settings_text(this.locale()).toast_theme_saved, window, cx);
                         },
                     ))
                     .child(hairline(p))
-                    .child(toggle_row(
-                        "st-autostart",
-                        "开机自启动",
-                        "登录 Windows 时自动静默驻留系统托盘（免 UAC，约 3 MB WS）",
-                        self.autostart_actual,
-                        p,
-                        cx,
-                        |this, window, cx| this.toggle_autostart(window, cx),
-                    ))
+                    .child(toggle_row("st-autostart", s.gen_autostart_title, s.gen_autostart_desc, self.autostart_actual, p, cx, |this, window, cx| this.toggle_autostart(window, cx)))
                     .child(hairline(p))
-                    .child(toggle_row(
-                        "st-autopaste",
-                        "双击 / 回车自动粘贴",
-                        "选中条目确认后自动回焦上一活动窗口并注入粘贴按键",
-                        self.general.auto_paste_on_double_click,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.auto_paste_on_double_click = !this.general.auto_paste_on_double_click;
-                            this.save_general_now("自动粘贴设置已保存", window, cx);
-                        },
-                    ))
+                    .child(toggle_row("st-autopaste", s.gen_autopaste_title, s.gen_autopaste_desc, self.general.auto_paste_on_double_click, p, cx, |this, window, cx| {
+                        this.general.auto_paste_on_double_click = !this.general.auto_paste_on_double_click;
+                        this.save_general_now(settings_text(this.locale()).toast_autopaste_saved, window, cx);
+                    }))
                     .child(hairline(p))
-                    .child(toggle_row(
-                        "st-startup-fav",
-                        "启动时默认打开收藏夹视图",
-                        "开启后首次启动直接停留在收藏夹，关闭则默认进入历史时间流",
-                        self.general.startup_favorites_view_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.startup_favorites_view_enabled = !this.general.startup_favorites_view_enabled;
-                            this.save_general_now("默认启动视图已保存", window, cx);
-                        },
-                    )),
+                    .child(toggle_row("st-startup-fav", s.gen_startup_fav_title, s.gen_startup_fav_desc, self.general.startup_favorites_view_enabled, p, cx, |this, window, cx| {
+                        this.general.startup_favorites_view_enabled = !this.general.startup_favorites_view_enabled;
+                        this.save_general_now(settings_text(this.locale()).toast_startup_fav_saved, window, cx);
+                    })),
             ))
             .into_any_element()
     }
 
-    pub(super) fn render_capture_tab(
-        &self,
-        p: &MacHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_capture_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
+        let s = settings_text(self.locale());
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("采集与感知", "剪贴板过滤规则与敏感隐私保护", p))
+            .child(section_heading(s.cap_title, s.cap_desc, p))
             .child(card_shell(
                 p,
                 v_flex()
                     .w_full()
                     .gap(px(10.))
-                    .child(toggle_row(
-                        "st-noise",
-                        "过滤无意义微小文本与纯数字",
-                        "跳过单双字符或噪声纯数字片段，保持历史流干净",
-                        self.general.filter_noise_digits_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.filter_noise_digits_enabled = !this.general.filter_noise_digits_enabled;
-                            this.save_general_now("过滤规则已保存", window, cx);
-                        },
-                    ))
+                    .child(toggle_row("st-noise", s.cap_noise_title, s.cap_noise_desc, self.general.filter_noise_digits_enabled, p, cx, |this, window, cx| {
+                        this.general.filter_noise_digits_enabled = !this.general.filter_noise_digits_enabled;
+                        this.save_general_now(settings_text(this.locale()).toast_noise_saved, window, cx);
+                    }))
                     .child(hairline(p))
-                    .child(toggle_row(
-                        "st-dedupe",
-                        "连续重复项折叠与更新置顶",
-                        "重复复制相同内容时不产生冗余条目，直接更新时间置顶（推荐开启）",
-                        self.general.collapse_duplicate_items_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.collapse_duplicate_items_enabled = !this.general.collapse_duplicate_items_enabled;
-                            this.save_general_now("去重折叠设置已保存", window, cx);
-                        },
-                    ))
+                    .child(toggle_row("st-dedupe", s.cap_dedupe_title, s.cap_dedupe_desc, self.general.collapse_duplicate_items_enabled, p, cx, |this, window, cx| {
+                        this.general.collapse_duplicate_items_enabled = !this.general.collapse_duplicate_items_enabled;
+                        this.save_general_now(settings_text(this.locale()).toast_dedupe_saved, window, cx);
+                    }))
                     .child(hairline(p))
-                    .child(toggle_row(
-                        "st-sensitive",
-                        "忽略密码管理器与敏感剪贴板",
-                        "自动跳过 1Password / Bitwarden / KeePassXC 等敏感凭据",
-                        self.general.ignore_sensitive_clipboard_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.ignore_sensitive_clipboard_enabled = !this.general.ignore_sensitive_clipboard_enabled;
-                            this.save_general_now("隐私忽略设置已保存", window, cx);
-                        },
-                    )),
+                    .child(toggle_row("st-sensitive", s.cap_sensitive_title, s.cap_sensitive_desc, self.general.ignore_sensitive_clipboard_enabled, p, cx, |this, window, cx| {
+                        this.general.ignore_sensitive_clipboard_enabled = !this.general.ignore_sensitive_clipboard_enabled;
+                        this.save_general_now(settings_text(this.locale()).toast_sensitive_saved, window, cx);
+                    })),
             ))
             .into_any_element()
     }
 
-    pub(super) fn render_shortcuts_tab(
-        &self,
-        p: &MacHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let cheatsheet = [
-            ("↑ / ↓ 或 Ctrl+J / K", "在历史流中上下移动焦点"),
-            ("Enter / Shift+Enter", "自动粘贴 / 纯文本粘贴"),
-            ("中键卡片 / 托盘", "纯文本粘贴 / 暂停或恢复记录"),
-            ("Tab", "在「历史」与「收藏」之间切换"),
-            ("F2 / Alt+T", "快速编辑备注 / 标签"),
-            ("Alt+D / Ctrl+M", "快捷切换 320×450 ↔ 480×560 尺寸"),
-            ("? / F1", "打开主面板快捷键速查浮层"),
-            ("Esc", "逐层返回（关弹窗 → 清搜索 → 隐藏到托盘）"),
-        ];
-
+    pub(super) fn render_shortcuts_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
+        let loc = self.locale();
+        let s = settings_text(loc);
+        let cheatsheet = st_i18n::shortcuts_cheatsheet_rows(loc);
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("快捷键", "修改全局唤出热键后直接 Win32 热重载，无需重启", p))
+            .child(section_heading(s.hk_title, s.hk_desc, p))
             .child(card_shell(
                 p,
                 v_flex()
                     .w_full()
                     .gap(px(10.))
-                    .child(toggle_row(
-                        "st-hk-en",
-                        "启用全局唤出快捷键",
-                        "在任意应用中一键秒弹 Qollect 剪贴板面板",
-                        self.general.toggle_window_shortcut_enabled,
-                        p,
-                        cx,
-                        |this, window, cx| {
-                            this.general.toggle_window_shortcut_enabled = !this.general.toggle_window_shortcut_enabled;
-                            this.apply_hotkey(window, cx);
-                        },
-                    ))
+                    .child(toggle_row("st-hk-en", s.hk_enable_title, s.hk_enable_desc, self.general.toggle_window_shortcut_enabled, p, cx, |this, window, cx| {
+                        this.general.toggle_window_shortcut_enabled = !this.general.toggle_window_shortcut_enabled;
+                        this.apply_hotkey(window, cx);
+                    }))
                     .child(hairline(p))
                     .child(
                         h_flex().w_full().items_end().gap(px(6.))
-                            .child(div().flex_1().child(labeled_input("全局唤出热键（可点击录制或直接输入）", &self.shortcut_input, "st-hk-input", p)))
-                            .child(action_pill("st-hk-rec", if self.recording_shortcut { "等待按键..." } else { "按键录制" }, self.recording_shortcut, cx, |t, w, cx| t.toggle_shortcut_recording(w, cx)))
-                            .child(action_pill("st-hk-reset", "恢复默认", false, cx, |t, w, cx| t.reset_default_hotkey(w, cx)))
-                            .child(action_pill("st-hk-apply", "应用", true, cx, |t, w, cx| t.apply_hotkey(w, cx))),
+                            .child(div().flex_1().child(labeled_input(s.hk_input_label, &self.shortcut_input, "st-hk-input", p)))
+                            .child(action_pill("st-hk-rec", if self.recording_shortcut { s.hk_btn_recording } else { s.hk_btn_record }, self.recording_shortcut, cx, |t, w, cx| t.toggle_shortcut_recording(w, cx)))
+                            .child(action_pill("st-hk-reset", s.hk_btn_reset, false, cx, |t, w, cx| t.reset_default_hotkey(w, cx)))
+                            .child(action_pill("st-hk-apply", s.hk_btn_apply, true, cx, |t, w, cx| t.apply_hotkey(w, cx))),
                     ),
             ))
             .child(card_shell(
@@ -205,133 +136,161 @@ impl SettingsWindowView {
                 v_flex()
                     .w_full()
                     .gap(px(6.))
-                    .child(div().text_size(px(12.)).font_medium().text_color(p.text_primary).child("常用操作快捷键"))
+                    .child(div().text_size(px(12.)).font_medium().text_color(p.text_primary).child(s.hk_cheatsheet_title))
                     .children(cheatsheet.into_iter().map(|(k, desc)| {
                         h_flex().w_full().justify_between().items_center().py(px(3.))
                             .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(desc))
-                            .child(
-                                Kbd::label(k)
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .bg(p.chip_bg)
-                                    .text_size(px(11.))
-                                    .text_color(p.text_primary),
-                            )
+                            .child(Kbd::label(k).px(px(7.)).py(px(2.)).rounded(px(5.)).bg(p.chip_bg).text_size(px(11.)).text_color(p.text_primary))
                     })),
             ))
             .into_any_element()
     }
 
-    pub(super) fn render_integrations_tab(
-        &self,
-        p: &MacHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ai_provider_label = self.ai.provider.label();
+    pub(super) fn render_integrations_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
+        let loc = self.locale();
+        let s = settings_text(loc);
+        let ai_provider_label = self.ai.provider.label_for(loc);
         let is_custom_ai = self.ai.provider.is_custom();
 
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("集成与识别", "Windows 下凭据通过系统 DPAPI 加密保存，留空即保持已存密钥不变", p))
+            .child(section_heading(s.int_title, s.int_desc, p))
+            // 0. Intranet SMTP Email Relay [CORE MANDATORY FEATURE — DO NOT REMOVE]
+            .child(card_shell(
+                p,
+                v_flex().w_full().gap(px(8.))
+                    .child(toggle_row("st-em-en", s.em_title, s.em_desc, self.email.enabled, p, cx, |t, _, cx| { t.email.enabled = !t.email.enabled; cx.notify(); }))
+                    .child(h_flex().w_full().gap(px(8.))
+                        .child(div().flex_1().child(labeled_input(s.em_host, &self.email_host, "st-em-host", p)))
+                        .child(div().w(px(90.)).child(labeled_input(s.em_port, &self.email_port, "st-em-port", p))))
+                    .child(h_flex().w_full().gap(px(8.))
+                        .child(div().flex_1().child(labeled_input(s.em_from, &self.email_from, "st-em-from", p)))
+                        .child(div().flex_1().child(labeled_input(s.em_user, &self.email_user, "st-em-user", p))))
+                    .child(h_flex().w_full().gap(px(8.))
+                        .child(div().flex_1().child(labeled_secret_input(s.em_pass, &self.email_pass, "st-em-pass", p)))
+                        .child(div().flex_1().child(labeled_input(s.em_recips, &self.email_recips, "st-em-recips", p))))
+                    .child(toggle_row("st-em-insecure", s.em_insecure_title, s.em_insecure_desc, self.email.allow_insecure_certs, p, cx, |t, _, cx| { t.email.allow_insecure_certs = !t.email.allow_insecure_certs; cx.notify(); }))
+                    .child(h_flex().w_full().justify_between().items_center().gap(px(6.))
+                        .child(action_pill("st-em-enc", match self.email.encryption.as_str() { "starttls" => s.em_enc_starttls, "none" => s.em_enc_none, _ => s.em_enc_tls }, false, cx, |t, _, cx| {
+                            t.email.encryption = match t.email.encryption.as_str() { "tls" => "starttls", "starttls" => "none", _ => "tls" }.to_string();
+                            cx.notify();
+                        }))
+                        .child(h_flex().gap(px(6.))
+                            .child(action_pill("st-em-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_email(true, w, cx)))
+                            .child(action_pill("st-em-save", s.em_btn_save, true, cx, |t, w, cx| t.save_or_test_email(false, w, cx))))),
+            ))
             // 1. AI Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-ai-en", "AI 智能打标与命名", "自动为剪贴板内容生成 #AI: 语义标签与标题", self.ai.enabled, p, cx, |t, _, cx| { t.ai.enabled = !t.ai.enabled; cx.notify(); }))
+                    .child(toggle_row("st-ai-en", s.ai_title, s.ai_desc, self.ai.enabled, p, cx, |t, _, cx| { t.ai.enabled = !t.ai.enabled; cx.notify(); }))
                     .child(h_flex().w_full().justify_between().items_center()
-                        .child(div().text_size(px(12.)).text_color(p.text_secondary).child(format!("当前供应商: {ai_provider_label}")))
-                        .child(action_pill("st-ai-prov", "切换供应商", false, cx, |t, w, cx| t.cycle_ai_provider(w, cx))))
+                        .child(div().text_size(px(12.)).text_color(p.text_secondary).child(st_i18n::current_provider_label(loc, ai_provider_label)))
+                        .child(action_pill("st-ai-prov", s.ai_btn_cycle, false, cx, |t, w, cx| t.cycle_ai_provider(w, cx))))
                     .when(is_custom_ai, |col| {
-                        col.child(labeled_input("自定义 Base URL (OpenAI 兼容)", &self.ai_custom_url, "st-ai-url", p))
+                        col.child(labeled_input(s.ai_custom_url_label, &self.ai_custom_url, "st-ai-url", p))
                     })
                     .child(h_flex().w_full().gap(px(8.))
                         .child(div().flex_1().child(labeled_secret_input("API Key", &self.ai_key, "st-ai-key", p)))
-                        .child(div().flex_1().child(labeled_input("模型名称", &self.ai_model, "st-ai-model", p))))
+                        .child(div().flex_1().child(labeled_input(s.ai_model_label, &self.ai_model, "st-ai-model", p))))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-ai-test", "测试连接", false, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
-                        .child(action_pill("st-ai-save", "保存 AI 配置", true, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
+                        .child(action_pill("st-ai-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
+                        .child(action_pill("st-ai-save", s.ai_btn_save, true, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
             ))
-            // 2. Native Offline OCR Config
+            // 2. OCR Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-ocr-en", "本地系统文字识别（OCR）", "调用 OS 原生离线引擎（Windows.Media.Ocr / macOS Vision）", self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
-                    .child(toggle_row("st-ocr-auto", "新图片自动 OCR", "截屏或复制图片进入历史时自动提取可搜索文本", self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
+                    .child(toggle_row("st-ocr-en", s.ocr_title, s.ocr_desc, self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
+                    .child(choice_row(
+                        "ocr",
+                        s.ocr_engine_label,
+                        s.ocr_engine_desc,
+                        &[("native", s.ocr_engine_native), ("ai_vision", s.ocr_engine_ai)],
+                        self.ocr.engine.as_str(),
+                        p,
+                        cx,
+                        |t, val, _, cx| {
+                            t.ocr.engine = qollect_presenter::OcrEngineKind::from_str_lossy(val);
+                            cx.notify();
+                        },
+                    ))
+                    .when(self.ocr.engine == qollect_presenter::OcrEngineKind::AiVision, |col| {
+                        col.child(labeled_input(s.ocr_vision_model_label, &self.ocr_vision_model, "st-ocr-vision-model", p))
+                    })
+                    .child(toggle_row("st-ocr-auto", s.ocr_auto_title, s.ocr_auto_desc, self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-ocr-test", "测试引擎", false, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
-                        .child(action_pill("st-ocr-save", "保存 OCR 配置", true, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
+                        .child(action_pill("st-ocr-test", s.ocr_btn_test, false, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
+                        .child(action_pill("st-ocr-save", s.ocr_btn_save, true, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
             ))
             // 3. Collector Config
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-col-en", "自托管分析收集（Collector）", "将剪贴板记录同步上报至你的自托管分析服务", self.collector.enabled, p, cx, |t, _, cx| { t.collector.enabled = !t.collector.enabled; cx.notify(); }))
-                    .child(labeled_input("上报端点 URL", &self.collector_endpoint, "st-col-url", p))
-                    .child(labeled_secret_input("认证 Token", &self.collector_token, "st-col-tok", p))
+                    .child(toggle_row("st-col-en", s.col_title, s.col_desc, self.collector.enabled, p, cx, |t, _, cx| { t.collector.enabled = !t.collector.enabled; cx.notify(); }))
+                    .child(labeled_input(s.col_url_label, &self.collector_endpoint, "st-col-url", p))
+                    .child(labeled_secret_input(s.col_token_label, &self.collector_token, "st-col-tok", p))
                     .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-col-test", "测试连接", false, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
-                        .child(action_pill("st-col-sync", "立即同步", false, cx, |t, w, cx| t.sync_collector_now(w, cx)))
-                        .child(action_pill("st-col-save", "保存配置", true, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
+                        .child(action_pill("st-col-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
+                        .child(action_pill("st-col-sync", s.col_btn_sync, false, cx, |t, w, cx| t.sync_collector_now(w, cx)))
+                        .child(action_pill("st-col-save", s.col_btn_save, true, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
             ))
             .into_any_element()
     }
 
-    pub(super) fn render_data_tab(
-        &self,
-        p: &MacHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_data_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
+        let loc = self.locale();
+        let s = settings_text(loc);
         let mb = self.storage.db_bytes as f64 / (1024.0 * 1024.0);
         let dir_str = self.storage.data_dir_display.as_str();
 
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("数据与维护", "本地 SQLite 资产状态、自动清理策略与一键压缩", p))
+            .child(section_heading(s.data_title, s.data_desc, p))
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(10.))
                     .child(
                         h_flex().w_full().gap(px(12.))
-                            .child(stat_tile("活跃记录数", format!("{} 条", self.storage.active_count), p))
-                            .child(stat_tile("数据库占用", format!("{mb:.1} MB"), p)),
+                            .child(stat_tile(s.stat_active_items, st_i18n::active_count_badge(loc, self.storage.active_count.max(0) as usize), p))
+                            .child(stat_tile(s.stat_db_size, format!("{mb:.1} MB"), p)),
                     )
                     .child(
                         h_flex().w_full().justify_between().items_center().gap(px(8.))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(p.text_tertiary).child(format!("目录: {dir_str}")))
-                            .child(action_pill("st-open-dir", "打开数据目录", false, cx, |t, w, cx| t.open_data_folder(w, cx))),
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(p.text_tertiary).child(st_i18n::data_dir_label(loc, dir_str)))
+                            .child(action_pill("st-open-dir", s.btn_open_dir, false, cx, |t, w, cx| t.open_data_folder(w, cx))),
                     )
                     .child(hairline(p))
                     .child(
                         h_flex().w_full().justify_between().items_center().gap(px(8.))
                             .child(v_flex().gap(px(2.))
-                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child("JSON 备份与恢复"))
-                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("仅包含文本/链接/代码、标签、备注与收藏（不含大图片）")))
+                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child(s.backup_title))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.backup_desc)))
                             .child(
                                 h_flex().gap(px(6.)).flex_shrink_0()
-                                    .child(action_pill("st-export-json", "导出 JSON", false, cx, |t, w, cx| t.export_json_backup(w, cx)))
-                                    .child(action_pill("st-import-json", "导入 JSON", false, cx, |t, w, cx| t.import_json_backup(w, cx))),
+                                    .child(action_pill("st-export-json", s.btn_export_json, false, cx, |t, w, cx| t.export_json_backup(w, cx)))
+                                    .child(action_pill("st-import-json", s.btn_import_json, false, cx, |t, w, cx| t.import_json_backup(w, cx))),
                             ),
                     )
                     .child(hairline(p))
                     .child(
                         h_flex().w_full().justify_between().items_center()
                             .child(v_flex().gap(px(2.))
-                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child("压缩整理数据库"))
-                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("执行 WAL Checkpoint + VACUUM，回收已删除条目空间")))
-                            .child(action_pill("st-compact-db", "立即压缩", true, cx, |t, w, cx| t.compact_db(w, cx))),
+                                .child(div().text_size(px(12.5)).text_color(p.text_primary).child(s.compact_title))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.compact_desc)))
+                            .child(action_pill("st-compact-db", s.btn_compact_now, true, cx, |t, w, cx| t.compact_db(w, cx))),
                     )
                     .child(hairline(p))
                     .child(
                         h_flex().w_full().justify_between().items_center().gap(px(8.))
                             .child(v_flex().gap(px(2.))
-                                .child(div().text_size(px(12.5)).text_color(p.danger_fg).child("清空全部数据"))
-                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("永久清除本地全部剪贴板历史、收藏与图片缓存（需二次确认）")))
+                                .child(div().text_size(px(12.5)).text_color(p.danger_fg).child(s.clear_title))
+                                .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.clear_desc)))
                             .child({
                                 let btn = Button::new("st-clear-all")
-                                    .label(if self.clear_all_armed { "再点一次确认清空" } else { "清空全部数据" })
+                                    .label(if self.clear_all_armed { s.btn_clear_armed } else { s.btn_clear_all })
                                     .xsmall()
                                     .rounded(ButtonRounded::Size(px(99.)))
                                     .h(px(28.))
@@ -347,28 +306,22 @@ impl SettingsWindowView {
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(10.))
-                    .child(toggle_row("st-clean-en", "自动清理超期历史", "收藏项永久受保护，不会被自动清理删除", self.general.auto_cleanup_enabled, p, cx, |t, w, cx| {
+                    .child(toggle_row("st-clean-en", s.cleanup_title, s.cleanup_desc, self.general.auto_cleanup_enabled, p, cx, |t, w, cx| {
                         t.general.auto_cleanup_enabled = !t.general.auto_cleanup_enabled;
-                        let msg = if t.general.auto_cleanup_enabled {
-                            "已开启自动清理超期历史"
-                        } else {
-                            "已关闭自动清理超期历史"
-                        };
-                        t.save_general_now(msg, w, cx);
+                        let st = settings_text(t.locale());
+                        t.save_general_now(if t.general.auto_cleanup_enabled { st.toast_cleanup_on } else { st.toast_cleanup_off }, w, cx);
                     }))
                     .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input("最大保留条数", &self.cleanup_max_items_input, "st-clean-max", p)))
-                        .child(div().flex_1().child(labeled_input("最长保留天数", &self.cleanup_max_days_input, "st-clean-days", p))))
-                    .child(h_flex().w_full().justify_end().child(action_pill("st-clean-save", "保存清理策略", true, cx, |t, w, cx| t.save_cleanup_policy(w, cx)))),
+                        .child(div().flex_1().child(labeled_input(s.cleanup_max_items, &self.cleanup_max_items_input, "st-clean-max", p)))
+                        .child(div().flex_1().child(labeled_input(s.cleanup_max_days, &self.cleanup_max_days_input, "st-clean-days", p))))
+                    .child(h_flex().w_full().justify_end().child(action_pill("st-clean-save", s.btn_save_cleanup, true, cx, |t, w, cx| t.save_cleanup_policy(w, cx)))),
             ))
             .into_any_element()
     }
 
-    pub(super) fn render_about_tab(
-        &self,
-        p: &MacHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_about_tab(&self, p: &MacHudPalette, cx: &mut Context<Self>) -> AnyElement {
+        let loc = self.locale();
+        let s = settings_text(loc);
         let cur = env!("QOLLECT_APP_VERSION");
         let avail = self.handles.available_update();
         let prog = self.update_progress;
@@ -376,28 +329,24 @@ impl SettingsWindowView {
         v_flex()
             .w_full()
             .gap(px(12.))
-            .child(section_heading("关于与更新", "版本信息、R2 静默检查与 SHA-256 校验原地升级", p))
+            .child(section_heading(s.about_title, s.about_desc, p))
             .child(card_shell(
                 p,
                 v_flex().w_full().gap(px(10.))
                     .child(h_flex().w_full().justify_between().items_center()
                         .child(v_flex().gap(px(2.))
-                            .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect Native GPUI v{cur}")))
-                            .child(div().text_size(px(11.)).text_color(p.text_tertiary).child("零 WebView2 纯 Rust 原生剪贴板引擎 · 托盘休眠约 2 MB")))
+                            .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect v{cur}")))
+                            .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.about_tagline)))
                         .child(
-                            pill_button(
-                                "st-upd-check",
-                                if self.update_checking { "检查中..." } else { "检查更新" },
-                                avail.is_none(),
-                            )
-                            .loading(self.update_checking)
-                            .on_click(cx.listener(|t, _, w, cx| t.check_for_updates_now(w, cx))),
+                            pill_button("st-upd-check", if self.update_checking { s.btn_checking_update } else { s.btn_check_update }, avail.is_none())
+                                .loading(self.update_checking)
+                                .on_click(cx.listener(|t, _, w, cx| t.check_for_updates_now(w, cx))),
                         ))
-                    .when_some(self.update_status.clone(), |c, s| c.child(div().text_size(px(11.5)).text_color(p.accent).child(s)))
+                    .when_some(self.update_status.clone(), |c, st| c.child(div().text_size(px(11.5)).text_color(p.accent).child(st)))
                     .when_some(self.update_error.clone(), |c, e| c.child(div().text_size(px(11.5)).text_color(p.danger_fg).child(e)))
                     .when_some(avail, |c, m| {
                         c.child(hairline(p))
-                            .child(div().text_size(px(12.5)).font_medium().text_color(p.text_primary).child(format!("新版本可用：v{}", m.version)))
+                            .child(div().text_size(px(12.5)).font_medium().text_color(p.text_primary).child(st_i18n::update_available_heading(loc, &m.version)))
                             .when(!m.notes.trim().is_empty(), |col| col.child(div().text_size(px(11.5)).text_color(p.text_secondary).child(m.notes.clone())))
                             .when_some(prog, |col, (d, tot)| {
                                 let mb = d as f64 / (1024.0 * 1024.0);
@@ -412,26 +361,20 @@ impl SettingsWindowView {
                                             .color(p.accent)
                                             .loading(pct.is_none())
                                             .value(pct.unwrap_or(0.0) as f32)
-                                            .accessibility_label("更新下载进度"),
+                                            .accessibility_label(s.aria_update_progress),
                                     )
                                     .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(info)))
                             })
                             .child(h_flex().w_full().justify_end().child(
-                                pill_button(
-                                    "st-upd-install",
-                                    if self.update_downloading { "下载并校验中..." } else { "一键下载并安装" },
-                                    true,
-                                )
-                                .loading(self.update_downloading)
-                                .on_click(cx.listener(|t, _, w, cx| t.download_and_install_update(w, cx))),
+                                pill_button("st-upd-install", if self.update_downloading { s.btn_downloading_update } else { s.btn_install_update }, true)
+                                    .loading(self.update_downloading)
+                                    .on_click(cx.listener(|t, _, w, cx| t.download_and_install_update(w, cx))),
                             ))
                     }),
             ))
             .into_any_element()
     }
 }
-
-// --- Shared lightweight UI primitives for Settings tabs ---
 
 fn section_heading(title: &'static str, subtitle: &'static str, p: &MacHudPalette) -> impl IntoElement {
     v_flex().w_full().gap(px(2.))
@@ -503,6 +446,7 @@ where
 }
 
 fn choice_row<F>(
+    id_prefix: &'static str,
     title: &'static str,
     desc: &'static str,
     options: &[(&'static str, &'static str)],
@@ -526,7 +470,7 @@ where
                 let cb = on_pick.clone();
                 let hover_bg = if active { p.accent_soft_bg } else { p.hover_pill_bg };
                 div()
-                    .id(gpui_kit::SharedString::from(format!("st-choice-{title}-{ix}"))).px(px(9.)).py(px(4.)).rounded(px(6.)).cursor_pointer()
+                    .id(gpui_kit::SharedString::from(format!("st-choice-{id_prefix}-{ix}"))).px(px(9.)).py(px(4.)).rounded(px(6.)).cursor_pointer()
                     .text_size(px(11.5))
                     .bg(if active { p.accent_soft_bg } else { p.chip_bg })
                     .text_color(if active { p.accent } else { p.text_secondary })

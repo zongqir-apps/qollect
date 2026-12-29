@@ -1,3 +1,4 @@
+use qollect_core::email::EmailRelayConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::format::TimelineBucket;
@@ -123,6 +124,21 @@ pub enum PresenterAction {
     RestoreDeletedItems { item_ids: Vec<String> },
     /// Edit the original text body of an existing item in place.
     UpdateItemContent { item_id: String, content: String },
+    /// [CORE MANDATORY FEATURE — DO NOT REMOVE] Send an item via intranet SMTP email relay.
+    SendItemEmail {
+        item_id: String,
+        #[serde(default)]
+        recipients: Vec<String>,
+        custom_subject: Option<String>,
+        body_note: Option<String>,
+    },
+    /// [CORE MANDATORY FEATURE — DO NOT REMOVE] Save intranet SMTP relay settings.
+    SaveEmailRelayConfig { config: EmailRelayConfig },
+    /// [CORE MANDATORY FEATURE — DO NOT REMOVE] Test intranet SMTP relay connectivity.
+    TestEmailRelayConnection {
+        config: EmailRelayConfig,
+        test_recipient: Option<String>,
+    },
     /// Prepare an offline QR code payload for a text/link/code item.
     ShareItem { item_id: String },
     /// Create a standalone quick text note directly inside clipboard history (defaults to auto-favorite).

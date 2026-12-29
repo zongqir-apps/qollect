@@ -24,7 +24,7 @@ impl QollectHudView {
 
     pub(super) fn open_note_overlay(&mut self, item_id: String, initial_text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.tag_picker = None;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入备注，回车保存 (留空清除)...").default_value(initial_text));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hud_text(self.locale()).ph_inline_note).default_value(initial_text));
         let id_for_sub = item_id.clone();
         let sub = cx.subscribe_in(&input, window, move |this, state, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
@@ -62,20 +62,9 @@ impl QollectHudView {
                 if let Some(picker) = self.tag_picker.take() {
                     let tags = picker.build_final_tags(cx);
                     if picker.is_batch_mode {
-                        self.dispatch_intent(
-                            PresenterAction::BatchAddItemTags {
-                                item_ids: picker.item_ids,
-                                tags,
-                            },
-                            window,
-                            cx,
-                        );
+                        self.dispatch_intent(PresenterAction::BatchAddItemTags { item_ids: picker.item_ids, tags }, window, cx);
                     } else if let Some(item_id) = picker.item_ids.into_iter().next() {
-                        self.dispatch_intent(
-                            PresenterAction::SetItemTags { item_id, tags },
-                            window,
-                            cx,
-                        );
+                        self.dispatch_intent(PresenterAction::SetItemTags { item_id, tags }, window, cx);
                     }
                     self.focus_root(window, cx);
                     cx.notify();
@@ -101,7 +90,7 @@ impl QollectHudView {
         self.overlay_editor = None;
         self.context_menu = None;
         self.color_picker_item_id = None;
-        let textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder("输入文本内容...").default_value(initial_text));
+        let textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).placeholder(hud_text(self.locale()).ph_quick_note_text).default_value(initial_text));
         textarea.update(cx, |ta, cx| ta.focus(window, cx));
         self.quick_note_modal = Some(QuickNoteModal { editing_item_id, textarea, theme: self.last_quick_note_theme, color_panel_open: false });
         cx.notify();
@@ -131,7 +120,10 @@ impl QollectHudView {
                 view.focus_root(window, cx);
                 cx.notify();
             }
-            Err(err) => view.show_toast(format!("保存失败：{err}"), window, cx),
+            Err(err) => {
+                let loc = view.locale();
+                view.show_toast(qollect_presenter::i18n::hud::save_failed(loc, &err.localized(loc)), window, cx);
+            }
         });
     }
 
@@ -145,12 +137,13 @@ impl QollectHudView {
         cx.notify();
         let presenter = Arc::clone(&self.presenter);
         self.run_tokio_bg(window, cx, async move { presenter.prepare_share_modal_async(item_id).await }, move |view, res, _, cx| {
+            let loc = view.locale();
             let Some(modal) = view.share_modal.as_mut().filter(|m| m.seq == seq) else { return };
             modal.phase = match res {
                 Ok(PreparedShareModal { qr_png_bytes, text }) => ShareModalPhase::LocalQr {
                     qr_image: ShareModalState::make_png_image(qr_png_bytes), text,
                 },
-                Err(message) => ShareModalPhase::Error { message },
+                Err(err) => ShareModalPhase::Error { message: err.localized(loc) },
             };
             cx.notify();
         });
@@ -166,7 +159,7 @@ impl QollectHudView {
             }
             ShareModalEvent::CopyPayload => {
                 let payload = self.share_modal.as_ref().and_then(|m| match &m.phase {
-                    ShareModalPhase::LocalQr { text, .. } => Some((text.clone(), "已复制分享文本")),
+                    ShareModalPhase::LocalQr { text, .. } => Some((text.clone(), hud_text(self.locale()).toast_share_text_copied)),
                     _ => None,
                 });
                 if let Some((val, msg)) = payload {
@@ -190,7 +183,7 @@ impl QollectHudView {
                 self.snapshot
                     .focused_index
                     .and_then(|idx| self.snapshot.cards.get(idx))
-                    .map(|c| c.id.clone())
+                    .map(|c| c.id.to_string())
                     .or_else(|| self.snapshot.preview.as_ref().map(|p| p.id.clone()))
                     .unwrap_or_else(|| "__focused".into())
             }
@@ -208,7 +201,7 @@ impl QollectHudView {
         let seq = self.pending_delete_seq;
         self.pending_delete_id = Some(key);
         if !from_context_menu {
-            self.show_toast("再按一次 Del / 再点一次删除以确认".to_string(), window, cx);
+            self.show_toast(hud_text(self.locale()).toast_delete_confirm.to_string(), window, cx);
         }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -225,7 +218,7 @@ impl QollectHudView {
     pub(crate) fn open_ai_assistant_for_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.snapshot.preview.as_ref() else { return };
         if p.item_type == "file" {
-            self.show_toast("文件条目不支持 AI 文本处理".to_string(), window, cx);
+            self.show_toast(hud_text(self.locale()).toast_ai_file_unsupported.to_string(), window, cx);
             return;
         }
         let source = if p.item_type == "image" {
@@ -234,13 +227,14 @@ impl QollectHudView {
             p.body_text.clone()
         };
         if source.trim().is_empty() {
-            self.show_toast("当前条目没有可供 AI 处理的文本".to_string(), window, cx);
+            self.show_toast(hud_text(self.locale()).toast_ai_no_text.to_string(), window, cx);
             return;
         }
         self.ai_seq = self.ai_seq.wrapping_add(1);
         let seq = self.ai_seq;
         let item_id = p.id.clone();
-        self.ai_modal = Some(AiModalState::new(seq, item_id, source, window, cx, |view, w, cx| {
+        let loc = self.locale();
+        self.ai_modal = Some(AiModalState::new(seq, item_id, source, loc, window, cx, |view, w, cx| {
             view.handle_ai_modal_event(AiModalEvent::RunCustom, w, cx);
         }));
         cx.notify();
@@ -263,7 +257,7 @@ impl QollectHudView {
             modal.is_loading = false;
             match res {
                 Ok(out) => modal.set_output(Some(out), w, cx),
-                Err(e) => modal.error = Some(e),
+                Err(e) => modal.error = Some(e.localized(qollect_presenter::Locale::from_tag(&v.snapshot.language))),
             }
             cx.notify();
         });
@@ -300,7 +294,7 @@ impl QollectHudView {
                     .map(|m| m.output_textarea.read(cx).value().to_string())
                     .filter(|s| !s.trim().is_empty());
                 if let Some(out) = live_out {
-                    self.copy_text_with_toast(out, "已复制 AI 生成结果", window, cx);
+                    self.copy_text_with_toast(out, hud_text(self.locale()).toast_ai_copied, window, cx);
                 }
             }
             AiModalEvent::ReplaceOriginal => {
@@ -311,7 +305,7 @@ impl QollectHudView {
                 if let Some((item_id, out)) = live_pair {
                     self.ai_modal = None;
                     self.dispatch_intent(PresenterAction::UpdateItemContent { item_id, content: out }, window, cx);
-                    self.show_toast("已用 AI 结果替换原文".to_string(), window, cx);
+                    self.show_toast(hud_text(self.locale()).toast_ai_replaced.to_string(), window, cx);
                     self.focus_root(window, cx);
                 }
             }
@@ -325,7 +319,7 @@ impl QollectHudView {
                 if let Some(out) = live_out {
                     self.ai_modal = None;
                     self.dispatch_intent(PresenterAction::CreateQuickNote { content: out, card_bg: Some("sky".into()), auto_favorite: true }, window, cx);
-                    self.show_toast("已保存 AI 结果到收藏夹".to_string(), window, cx);
+                    self.show_toast(hud_text(self.locale()).toast_ai_saved_fav.to_string(), window, cx);
                     self.focus_root(window, cx);
                 }
             }
@@ -340,37 +334,37 @@ impl QollectHudView {
 
     fn trigger_ai_tags_for_item_id(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.in_flight_ai_tag_ids.insert(id.clone()) {
-            self.show_toast("该条目的 AI 标签正在生成中，请勿重复点击".to_string(), window, cx);
+            self.show_toast(hud_text(self.locale()).toast_ai_tags_busy.to_string(), window, cx);
             return;
         }
-        self.show_toast("正在用 AI 生成标签与标题...".to_string(), window, cx);
+        self.show_toast(hud_text(self.locale()).toast_ai_tags_running.to_string(), window, cx);
         let presenter = Arc::clone(&self.presenter);
         let id_done = id.clone();
         self.run_tokio_bg(window, cx, async move { presenter.generate_ai_tags_async(id).await }, move |v, res, w, cx| {
             v.in_flight_ai_tag_ids.remove(&id_done);
             match res {
                 Ok(tags) => {
-                    v.show_toast(format!("AI 已生成 {} 个标签", tags.len()), w, cx);
+                    v.show_toast(qollect_presenter::i18n::hud::ai_tags_generated(v.locale(), tags.len()), w, cx);
                     v.dispatch_intent(PresenterAction::RefreshFromCore, w, cx);
                 }
-                Err(e) => v.show_toast(e, w, cx),
+                Err(e) => v.show_err(e, w, cx),
             }
         });
     }
 
     pub(crate) fn trigger_ocr_for_item_id(&mut self, item_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.in_flight_ocr_ids.insert(item_id.clone()) {
-            self.show_toast("图片文字识别进行中，请稍候...".to_string(), window, cx);
+            self.show_toast(hud_text(self.locale()).toast_ocr_busy.to_string(), window, cx);
             return;
         }
-        self.show_toast("正在识别图片文字...".to_string(), window, cx);
+        self.show_toast(hud_text(self.locale()).toast_ocr_running.to_string(), window, cx);
         let presenter = Arc::clone(&self.presenter);
         let id_done = item_id.clone();
         self.run_tokio_bg(window, cx, async move { presenter.dispatch_async(PresenterAction::RecognizeItemOcr { item_id }).await }, move |v, outcome, w, cx| {
             v.in_flight_ocr_ids.remove(&id_done);
             match outcome {
                 Ok((snap, effects)) => { v.apply_snapshot(snap, w, cx); v.execute_shell_effects(effects, w, cx); }
-                Err(err) => v.show_toast(err, w, cx),
+                Err(err) => v.show_err(err, w, cx),
             }
             cx.notify();
         });
@@ -381,7 +375,7 @@ impl QollectHudView {
             LightboxEvent::Close => {
                 self.lightbox = None;
                 self.image_cache.update(cx, |cache, cx| {
-                    if !cache.is_empty() {
+                    if !cache.is_empty(cx) {
                         cache.clear(window, cx);
                     }
                 });
@@ -433,8 +427,8 @@ impl QollectHudView {
     pub(crate) fn save_image_to_downloads(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let presenter = Arc::clone(&self.presenter);
         self.run_tokio_bg(window, cx, async move { presenter.save_image_copy_and_reveal_sync(&path) }, |v, res, w, cx| match res {
-            Ok(name) => v.show_toast(format!("已保存到下载目录: {name}"), w, cx),
-            Err(e) => v.show_toast(e, w, cx),
+            Ok(name) => v.show_toast(qollect_presenter::i18n::hud::saved_image_to_downloads(v.locale(), &name), w, cx),
+            Err(e) => v.show_err(e, w, cx),
         });
     }
 
@@ -450,7 +444,7 @@ impl QollectHudView {
                         self.snapshot
                             .cards
                             .iter()
-                            .find(|c| &c.id == id)
+                            .find(|c| c.id.as_ref() == id.as_str())
                             .is_some_and(|c| c.is_collection_favorite)
                     });
                     self.dispatch_intent(
@@ -479,7 +473,7 @@ impl QollectHudView {
                 v.preview_textarea.update(cx, |ta, cx| ta.set_value(full, w, cx));
                 cx.notify();
             }
-            Err(e) => v.show_toast(e, w, cx),
+            Err(e) => v.show_err(e, w, cx),
         });
     }
 
@@ -502,24 +496,13 @@ impl QollectHudView {
             ContextMenuCommand::Copy => self.dispatch_intent(PresenterAction::CopyItemOnly { item_id, plain_text_only: true }, window, cx),
             ContextMenuCommand::ToggleMultiSelect => self.dispatch_intent(PresenterAction::ToggleSelectItem(item_id), window, cx),
             ContextMenuCommand::QuickPaste => self.dispatch_intent(PresenterAction::QuickPasteById { item_id, plain_text_only: false }, window, cx),
-            ContextMenuCommand::ApplyTransform(rule_id) => self.dispatch_intent(
-                PresenterAction::ApplyTransformAndPaste {
-                    item_id: Some(item_id),
-                    rule_id,
-                    paste_immediately: false,
-                },
-                window,
-                cx,
-            ),
+            ContextMenuCommand::ApplyTransform(rule_id) => self.dispatch_intent(PresenterAction::ApplyTransformAndPaste { item_id: Some(item_id), rule_id, paste_immediately: false }, window, cx),
             ContextMenuCommand::MergeSelectedPaste => self.dispatch_intent(PresenterAction::CopyMergedSelected { separator: None }, window, cx),
             ContextMenuCommand::CycleQueueMode => self.dispatch_intent(PresenterAction::CyclePasteQueueMode, window, cx),
             ContextMenuCommand::ClearSelection => self.dispatch_intent(PresenterAction::ClearSelection, window, cx),
             ContextMenuCommand::EditTags => {
-                if is_multi {
-                    self.dispatch_intent(PresenterAction::RequestQuickTag, window, cx);
-                } else {
-                    self.dispatch_intent(PresenterAction::OpenQuickTagById { item_id }, window, cx);
-                }
+                let act = if is_multi { PresenterAction::RequestQuickTag } else { PresenterAction::OpenQuickTagById { item_id } };
+                self.dispatch_intent(act, window, cx);
             }
             ContextMenuCommand::EditNote => self.dispatch_intent(PresenterAction::OpenQuickNoteById { item_id }, window, cx),
             ContextMenuCommand::EditContent => {
@@ -527,8 +510,12 @@ impl QollectHudView {
                 let id_for_load = item_id.clone();
                 self.run_tokio_bg(window, cx, async move { presenter.load_full_item_content_async(id_for_load).await }, move |view, res, window, cx| match res {
                     Ok(full_text) => view.open_text_editor_modal(Some(item_id), full_text, window, cx),
-                    Err(err) => view.show_toast(err, window, cx),
+                    Err(err) => view.show_err(err, window, cx),
                 });
+            }
+            ContextMenuCommand::SendEmail => {
+                let sum = if menu.snippet.trim().is_empty() { format!("[{}]", menu.item_type) } else { collapse_whitespace_snippet(&menu.snippet, 48) };
+                self.open_email_modal_for_item(item_id, sum, window, cx);
             }
             ContextMenuCommand::Share => {
                 let summary = if menu.snippet.trim().is_empty() { format!("[{}]", menu.item_type) } else { collapse_whitespace_snippet(&menu.snippet, 48) };
@@ -541,4 +528,21 @@ impl QollectHudView {
         cx.notify();
     }
 
+    pub(crate) fn open_email_modal_for_item(&mut self, item_id: String, item_summary: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None; self.overlay_editor = None; self.quick_note_modal = None;
+        let p = Arc::clone(&self.presenter);
+        self.run_tokio_bg(window, cx, async move { p.load_email_relay_config_masked_async().await }, move |v, cfg, w, cx| { let loc = qollect_presenter::Locale::from_tag(&v.snapshot.language); v.email_modal = Some(EmailModalState::new(item_id, item_summary, &cfg, loc, w, cx)); cx.notify(); });
+    }
+    pub(super) fn handle_email_modal_event(&mut self, ev: EmailModalEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = self.email_modal.as_mut() { if m.apply_local_event(ev, window, cx) { cx.notify(); return; } }
+        let p = Arc::clone(&self.presenter);
+        match ev {
+            EmailModalEvent::Close if self.email_modal.as_ref().is_some_and(|m| m.is_sending) => self.show_toast(qollect_presenter::email_text(qollect_presenter::Locale::from_tag(&self.snapshot.language)).sending_wait.into(), window, cx),
+            EmailModalEvent::Close => { self.email_modal = None; self.focus_root(window, cx); cx.notify(); }
+            EmailModalEvent::SaveConfig => if let Some(cfg) = self.email_modal.as_ref().map(|m| m.build_config(cx)) { self.run_tokio_bg(window, cx, async move { let out = p.dispatch_async(PresenterAction::SaveEmailRelayConfig { config: cfg }).await?; Ok::<_, qollect_presenter::PresenterError>((out, p.load_email_relay_config_masked_async().await)) }, |v, r, w, cx| match r { Ok(((snap, fx), cfg)) => { if let Some(m) = v.email_modal.as_mut() { m.apply_saved_config(cfg, w, cx); } v.apply_snapshot(snap, w, cx); v.execute_shell_effects(fx, w, cx); } Err(e) => v.show_err(e, w, cx) }); },
+            EmailModalEvent::TestConnection => if let Some(cfg) = self.email_modal.as_ref().map(|m| m.build_config(cx)) { let to = (!cfg.from_address.is_empty()).then(|| cfg.from_address.clone()); self.dispatch_intent(PresenterAction::TestEmailRelayConnection { config: cfg, test_recipient: to }, window, cx); },
+            EmailModalEvent::SendNow => if let Some(m) = self.email_modal.as_mut().filter(|m| !m.is_sending) { let action = m.build_send_action(cx); m.is_sending = true; m.send_error = None; cx.notify(); self.run_tokio_bg(window, cx, async move { p.dispatch_async(action).await }, |v, r, w, cx| match r { Ok((snap, fx)) => { v.email_modal = None; v.focus_root(w, cx); v.apply_snapshot(snap, w, cx); v.execute_shell_effects(fx, w, cx); } Err(e) => { let msg = e.localized(v.locale()); if let Some(m) = v.email_modal.as_mut() { m.is_sending = false; m.send_error = Some(msg); } cx.notify(); } }); },
+            _ => {}
+        }
+    }
 }

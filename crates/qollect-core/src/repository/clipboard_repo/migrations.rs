@@ -72,11 +72,12 @@ impl ClipboardRepository {
         );
 
         if db_version > Self::CURRENT_SCHEMA_VERSION {
-            println!(
-                "[Schema] WARNING: database version ({}) is newer than code version ({}). Possible downgrade install. Skipping migrations.",
+            let msg = format!(
+                "Database schema version ({}) is newer than supported version ({}); refusing to open to prevent data corruption",
                 db_version, Self::CURRENT_SCHEMA_VERSION
             );
-            return Ok(());
+            crate::crash_log::log_runtime("ERROR", "db_migration", &msg);
+            return Err(sqlx::Error::Protocol(msg));
         }
 
         if db_version > 0 && db_version < Self::CURRENT_SCHEMA_VERSION {

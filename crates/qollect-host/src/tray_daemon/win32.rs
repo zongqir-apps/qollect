@@ -6,6 +6,7 @@ use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
@@ -47,7 +48,6 @@ const TIMER_ID_COPY_PULSE: usize = 0x514C_0002;
 const COPY_PULSE_DURATION_MS: u32 = 500;
 
 const CMD_TOGGLE_HUD: usize = 1001;
-const CMD_TOGGLE_DENSITY: usize = 1002;
 const CMD_TOGGLE_PAUSE: usize = 1003;
 const CMD_QUIT_APP: usize = 1005;
 const CMD_OPEN_SETTINGS: usize = 1006;
@@ -81,6 +81,8 @@ struct DaemonThreadContext {
     tray_added: bool,
     wm_taskbar_created: u32,
     last_tray_lbutton_up: Option<std::time::Instant>,
+    last_hotkey_ms: u64,
+    last_show_ms: u64,
 }
 
 fn encode_wide_null(s: &str) -> Vec<u16> {
@@ -252,10 +254,24 @@ fn apply_hotkey_binding(hwnd: HWND, ctx: &mut DaemonThreadContext) -> Result<(),
                     } else {
                         *ctx.shared.desired_hotkey.lock() = None;
                     }
-                    Err(format!(
-                        "快捷键 {} 已被其他程序占用，已保留原设置",
-                        hk.display_label
-                    ))
+                    let is_zh = ctx
+                        .shared
+                        .menu_snapshot
+                        .lock()
+                        .language
+                        .to_ascii_lowercase()
+                        .starts_with("zh");
+                    Err(if is_zh {
+                        format!(
+                            "快捷键 {} 已被其他程序占用，已保留原设置",
+                            hk.display_label
+                        )
+                    } else {
+                        format!(
+                            "Shortcut {} is already in use by another app; kept previous setting",
+                            hk.display_label
+                        )
+                    })
                 }
             }
         } else {
@@ -344,13 +360,11 @@ fn show_native_context_menu(hwnd: HWND, ctx: &DaemonThreadContext) {
         };
 
         let w_toggle = encode_wide_null(&labels.toggle_hud);
-        let w_density = encode_wide_null(&labels.toggle_density);
         let w_pause = encode_wide_null(&labels.toggle_pause);
         let w_settings = encode_wide_null(&labels.open_settings);
         let w_quit = encode_wide_null(&labels.quit_app);
 
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_HUD, PCWSTR(w_toggle.as_ptr()));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_DENSITY, PCWSTR(w_density.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let pause_flags = if snap.is_paused {
@@ -382,7 +396,6 @@ fn show_native_context_menu(hwnd: HWND, ctx: &DaemonThreadContext) {
 
         let event = match selected.0 as usize {
             CMD_TOGGLE_HUD => Some(tray_primary_hud_event(snap.is_hud_visible)),
-            CMD_TOGGLE_DENSITY => Some(TrayDaemonEvent::ToggleDensity),
             CMD_TOGGLE_PAUSE => Some(TrayDaemonEvent::TogglePauseRecording),
             CMD_OPEN_SETTINGS => Some(TrayDaemonEvent::OpenSettings),
             CMD_QUIT_APP => Some(TrayDaemonEvent::QuitApp),
@@ -427,14 +440,38 @@ unsafe extern "system" fn daemon_wnd_proc(
                     .as_ref()
                     .map(|hk| hk.win32_vk)
                     .unwrap_or(0);
-                crate::window_ctl::arm_hotkey_suppression(vk);
                 let hud_hwnd = crate::window_ctl::registered_hud_hwnd();
-                if hud_hwnd != 0 && crate::window_ctl::is_win32_hwnd_foreground(hud_hwnd) {
-                    crate::window_ctl::hide_win32_hwnd(hud_hwnd, false);
-                    ctx.shared.enqueue_event(TrayDaemonEvent::HideHud);
-                } else {
-                    win32_paste::record_external_active_window();
-                    ctx.shared.enqueue_event(TrayDaemonEvent::ShowHud);
+                let now_ms = crate::window_ctl::monotonic_now_ms();
+                let is_visible = crate::window_ctl::is_win32_hwnd_visible_not_iconic(hud_hwnd);
+                let is_fg = hud_hwnd != 0 && crate::window_ctl::is_win32_hwnd_foreground(hud_hwnd);
+                let is_topmost = crate::window_ctl::is_hud_always_on_top();
+                let is_occluded =
+                    is_visible && !is_fg && crate::window_ctl::is_win32_hwnd_occluded_by_foreground(hud_hwnd);
+                match crate::hotkey::decide_hotkey_toggle(
+                    now_ms,
+                    ctx.last_hotkey_ms,
+                    ctx.last_show_ms,
+                    is_visible,
+                    is_fg,
+                    is_topmost,
+                    is_occluded,
+                ) {
+                    crate::hotkey::HotkeyToggleDecision::IgnoreDebounce => {}
+                    crate::hotkey::HotkeyToggleDecision::HideHud => {
+                        crate::window_ctl::arm_hotkey_suppression(vk);
+                        ctx.last_hotkey_ms = now_ms;
+                        ctx.last_show_ms = 0;
+                        crate::window_ctl::hide_win32_hwnd(hud_hwnd, false);
+                        ctx.shared.enqueue_event(TrayDaemonEvent::HideHud);
+                    }
+                    crate::hotkey::HotkeyToggleDecision::ShowHud => {
+                        crate::window_ctl::arm_hotkey_suppression(vk);
+                        ctx.last_hotkey_ms = now_ms;
+                        ctx.last_show_ms = now_ms;
+                        win32_paste::record_external_active_window();
+                        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                        ctx.shared.enqueue_event(TrayDaemonEvent::ShowHud);
+                    }
                 }
                 LRESULT(0)
             }
@@ -540,6 +577,8 @@ fn run_daemon_loop(shared: Arc<SharedDaemonState>) {
         tray_added: false,
         wm_taskbar_created,
         last_tray_lbutton_up: None,
+        last_hotkey_ms: 0,
+        last_show_ms: 0,
     });
 
     let title_wide = shared.instance_window_title.as_deref().map(encode_wide_null);

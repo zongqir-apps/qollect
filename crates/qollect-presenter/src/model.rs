@@ -311,7 +311,7 @@ impl StreamFilterState {
             }
             if let Some(src) = trimmed
                 .strip_prefix("Source:")
-                .or_else(|| trimmed.strip_prefix("来源:"))
+                .or_else(|| trimmed.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_SOURCE_CJK))
             {
                 let s = src.trim();
                 if !s.is_empty() {
@@ -319,7 +319,7 @@ impl StreamFilterState {
                 }
             } else if let Some(tp) = trimmed
                 .strip_prefix("Type:")
-                .or_else(|| trimmed.strip_prefix("类型:"))
+                .or_else(|| trimmed.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_TYPE_CJK))
             {
                 let t = tp.trim().to_lowercase();
                 if !t.is_empty() {
@@ -400,7 +400,7 @@ impl TimelineGroupOffsets {
 /// Pre-projected card view model ready for zero-logic rendering in GPUI / TUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardViewModel {
-    pub id: String,
+    pub id: std::sync::Arc<str>,
     pub item_type: String,
     pub snippet: String,
     pub ai_title: Option<String>,

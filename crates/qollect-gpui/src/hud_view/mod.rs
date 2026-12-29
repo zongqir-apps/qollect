@@ -1,27 +1,31 @@
 use std::{collections::HashSet, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
 use gpui_kit::base::{StyledExt as _, VirtualListScrollHandle, input::TextareaState, v_virtual_list};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::{Input, InputEvent, InputState}, v_flex};
-use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, Point, RetainAllImageCache, Role, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
-use qollect_presenter::{CardViewModel, ContentTypeFilter, PasteQueueMode, PreparedShareModal, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, WindowDensity, extract_trailing_tag_prefix_with_known_tags};
+use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, Point, Role, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
+use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PreparedShareModal, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, WindowDensity, extract_trailing_tag_prefix_with_known_tags, hud_text};
 use crate::context_menu::{CardContextMenuState, ContextMenuCommand, render_card_context_menu};
 use crate::host::HudShellHost;
 use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudConfirmMergePaste, HudConfirmPaste, HudConfirmPlainPaste, HudCopyOnly, HudCycleQueueMode, HudDeleteCard, HudFocusSearch, HudJumpLast7Days, HudJumpOlder, HudJumpToday, HudJumpYesterday, HudMoveDown, HudMoveUp, HudOpenSettings, HudQuickNote, HudQuickTag, HudSaveQuickNote, HudSelectAllCards, HudSmartEscape, HudToggleDensity, HudToggleFavorite, HudToggleShortcutHelp, HudToggleSurface};
-use crate::modals::{AiModalEvent, AiModalState, LightboxEvent, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_ai_modal, render_lightbox_modal, render_multi_select_bar, render_share_modal, render_tag_filter_panel, render_tag_picker_modal};
-use crate::preview::overlays::{quick_transforms_for_card, render_rich_card_body, render_swatch_chip};
+use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_ai_modal, render_email_modal, render_lightbox_modal, render_multi_select_bar, render_share_modal, render_tag_filter_panel, render_tag_picker_modal};
+use crate::preview::overlays::{quick_transforms_for_card, render_date_group_header, render_highlighted_text, render_rich_card_body, render_swatch_chip};
 use crate::settings::SettingsRuntimeHandles;
-use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY, MIN_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, lucide_icon, rgba_alpha, text_tooltip};
+use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY, MIN_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, lucide_icon, text_tooltip};
 
 mod actions;
 mod chrome;
+mod image_cache;
 mod state;
 mod stream;
+
+pub(crate) use image_cache::BoundedImageCache;
 
 pub(super) const HISTORY_ROW_COMPACT_PX: f32 = 60.0;
 pub(super) const HISTORY_ROW_IMAGE_PX: f32 = 122.0;
 pub(super) const HISTORY_ROW_EXTRA_PX: f32 = 84.0;
 pub(super) const COLOR_PICKER_STRIP_PX: f32 = 30.0;
 pub(super) const COLLECTION_CARD_HEIGHT_PX: f32 = 96.0;
-const MAX_HUD_CACHED_IMAGES: usize = 8;
+pub(super) const DATE_GROUP_HEADER_PX: f32 = 22.0;
+const MAX_HUD_CACHED_IMAGES: usize = 12;
 const COMPACT_WIDTH_THRESHOLD_PX: f32 = 380.0;
 
 pub(super) struct HudToastState {
@@ -61,12 +65,13 @@ pub struct QollectHudView {
     pub(super) last_preview_source_text: String,
     pub(crate) glass_opacity: f32,
     pub(super) scroll_handle: VirtualListScrollHandle,
-    pub(crate) image_cache: Entity<RetainAllImageCache>,
+    pub(crate) image_cache: Entity<BoundedImageCache>,
     pub(super) overlay_editor: Option<ItemNoteInlineEditor>,
     pub(super) tag_picker: Option<TagPickerState>,
     pub(crate) quick_note_modal: Option<QuickNoteModal>,
     pub(super) context_menu: Option<CardContextMenuState>,
     pub(crate) share_modal: Option<ShareModalState>,
+    pub(crate) email_modal: Option<EmailModalState>,
     pub(crate) ai_modal: Option<AiModalState>,
     pub(crate) lightbox: Option<LightboxState>,
     pub(super) share_seq: u64,
@@ -108,8 +113,8 @@ impl QollectHudView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_snapshot = presenter.snapshot();
-        let placeholder =
-            search_placeholder(initial_snapshot.surface_mode, &initial_snapshot.language);
+        let initial_locale = Locale::from_tag(&initial_snapshot.language);
+        let placeholder = search_placeholder(initial_snapshot.surface_mode, initial_locale);
         let initial_query = initial_snapshot.active_filter.input_query.clone();
 
         let search_input = cx.new(|cx| {
@@ -174,7 +179,7 @@ impl QollectHudView {
             },
         );
 
-        let tag_filter_search = cx.new(|cx| InputState::new(window, cx).placeholder("筛标签..."));
+        let tag_filter_search = cx.new(|cx| InputState::new(window, cx).placeholder(hud_text(initial_locale).ph_tag_filter_search));
         let tag_filter_search_sub = cx.subscribe_in(
             &tag_filter_search,
             window,
@@ -188,7 +193,7 @@ impl QollectHudView {
         let initial_preview_text = initial_snapshot
             .preview
             .as_ref()
-            .map(resolve_preview_display_text)
+            .map(|p| resolve_preview_display_text(p, initial_locale))
             .unwrap_or_default();
         let preview_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -198,7 +203,7 @@ impl QollectHudView {
 
         let preview_drawer_open = initial_snapshot.density == WindowDensity::Normal;
         let focus_handle = cx.focus_handle();
-        let image_cache = RetainAllImageCache::new(cx);
+        let image_cache = BoundedImageCache::new(MAX_HUD_CACHED_IMAGES, cx);
         focus_handle.focus(window, cx);
 
         let mut entity_watch_rx = presenter.subscribe();
@@ -255,6 +260,7 @@ impl QollectHudView {
             quick_note_modal: None,
             context_menu: None,
             share_modal: None,
+            email_modal: None,
             ai_modal: None,
             lightbox: None,
             share_seq: 0,
@@ -336,6 +342,7 @@ impl QollectHudView {
             || self.lightbox.is_some()
             || self.ai_modal.is_some()
             || self.share_modal.is_some()
+            || self.email_modal.is_some()
             || self.quick_note_modal.is_some()
             || self.tag_picker.is_some()
             || self.overlay_editor.is_some()
@@ -350,7 +357,7 @@ impl QollectHudView {
     }
 
     pub fn cached_image_count(&self, cx: &App) -> usize {
-        self.image_cache.read(cx).len()
+        self.image_cache.read(cx).len(cx)
     }
 
     pub fn focus_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -446,7 +453,7 @@ impl Render for QollectHudView {
                     .map(str::to_lowercase)
                     {
                         if let Some(first_tag) = t.snapshot.tag_facets.iter()
-                            .find(|f| prefix.is_empty() || f.tag.to_lowercase().contains(&prefix))
+                            .find(|f| !f.is_ai_only && (prefix.is_empty() || f.tag.to_lowercase().contains(&prefix)))
                             .map(|f| f.tag.clone())
                         {
                             t.dispatch_intent(PresenterAction::ApplyInlineTagSuggestion { tag: first_tag }, w, cx);
@@ -496,39 +503,6 @@ impl Render for QollectHudView {
             .on_action(cx.listener(|t, _: &HudJumpOlder, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::JumpToTimelineBucket(TimelineBucket::Older), w, cx); } }))
             .child(self.render_top_bar(is_compact, &palette, cx))
             .child(div().flex_1().w_full().overflow_hidden().child(self.render_virtual_stream(is_compact, corner_r, &palette, cx)))
-            .when(self.snapshot.selected_ids.is_empty(), |root| {
-                let hint = if is_compact {
-                    "↑↓ · Enter 粘贴 · Tab 收藏 · ?"
-                } else {
-                    "↑↓ 选择 · Enter 粘贴 · Shift+Enter 纯文本 · Tab 收藏 · Ctrl+F 搜索"
-                };
-                root.child(
-                    h_flex()
-                        .id("hud-key-hint-bar")
-                        .test_support()
-                        .flex_shrink_0()
-                        .w_full()
-                        .h(px(22.))
-                        .px(px(if is_compact { 8. } else { 12. }))
-                        .border_t_1()
-                        .border_color(palette.hairline)
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .tooltip(text_tooltip("点击查看全部快捷键 (? / F1)"))
-                        .on_click(cx.listener(|t, _, _, cx| {
-                            t.shortcut_help_open = true;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(10.0))
-                                .text_color(palette.text_tertiary)
-                                .child(hint),
-                        ),
-                )
-            })
             .when(!self.snapshot.selected_ids.is_empty(), |root| {
                 let batch_key = format!("__batch_{}", self.snapshot.selected_ids.len());
                 let armed = self.pending_delete_id.as_deref() == Some(batch_key.as_str());
@@ -536,6 +510,7 @@ impl Render for QollectHudView {
                     self.snapshot.selected_ids.len(),
                     self.snapshot.queue_mode,
                     armed,
+                    self.locale(),
                     corner_r,
                     &palette,
                     cx,
@@ -569,6 +544,7 @@ impl Render for QollectHudView {
                 root.child(render_tag_picker_modal(
                     picker,
                     &self.snapshot.tag_facets,
+                    self.locale(),
                     corner_r,
                     &palette,
                     cx,
@@ -579,22 +555,25 @@ impl Render for QollectHudView {
                 root.child(self.render_quick_note_overlay(modal, corner_r, &palette, cx))
             })
             .when_some(self.share_modal.as_ref(), |root, modal| {
-                root.child(render_share_modal(modal, corner_r, &palette, cx, |view, ev, window, cx| {
+                root.child(render_share_modal(modal, self.locale(), corner_r, &palette, cx, |view, ev, window, cx| {
                     view.handle_share_modal_event(ev, window, cx);
                 }))
             })
+            .when_some(self.email_modal.as_ref(), |root, modal| {
+                root.child(render_email_modal(modal, self.locale(), corner_r, &palette, cx, |v, ev, w, cx| v.handle_email_modal_event(ev, w, cx)))
+            })
             .when_some(self.ai_modal.as_ref(), |root, modal| {
-                root.child(render_ai_modal(modal, corner_r, &palette, cx, |view, ev, window, cx| {
+                root.child(render_ai_modal(modal, self.locale(), corner_r, &palette, cx, |view, ev, window, cx| {
                     view.handle_ai_modal_event(ev, window, cx);
                 }))
             })
             .when_some(self.lightbox.as_ref(), |root, lb| {
-                root.child(render_lightbox_modal(lb, &self.image_cache, corner_r, &palette, window, cx, |view, ev, window, cx| {
+                root.child(render_lightbox_modal(lb, &self.image_cache, self.locale(), corner_r, &palette, window, cx, |view, ev, window, cx| {
                     view.handle_lightbox_event(ev, window, cx);
                 }))
             })
             .when(self.shortcut_help_open, |root| {
-                root.child(crate::preview::overlays::render_shortcut_help_overlay(corner_r, &palette, cx))
+                root.child(crate::preview::overlays::render_shortcut_help_overlay(self.locale(), corner_r, &palette, cx))
             })
             .when_some(self.context_menu.as_ref(), |root, menu| {
                 let effective_sel = if self.snapshot.selected_ids.contains(&menu.item_id) { self.snapshot.selected_ids.len() } else { 0 };
@@ -602,6 +581,7 @@ impl Render for QollectHudView {
                     menu,
                     effective_sel,
                     self.pending_delete_id.as_deref(),
+                    self.locale(),
                     &palette,
                     window,
                     cx,
@@ -635,8 +615,8 @@ impl Render for QollectHudView {
                 },
             )
             .when_some(self.toast.as_ref().map(|t| (t.message.clone(), t.undo.clone())), |root, (msg, undo_opt)| {
-                let toast_bg = if palette.is_dark { rgba_alpha(0x2C2C32, 0.96) } else { rgba_alpha(0x1D1D1F, 0.88) };
-                let bottom_offset = if self.snapshot.selected_ids.is_empty() { 28.0 } else { 52.0 };
+                let toast_bg = palette.toast_bg(false);
+                let bottom_offset = if self.snapshot.selected_ids.is_empty() { 16.0 } else { 52.0 };
                 root.child(
                     div().id("hud-toast-banner").absolute().bottom(px(bottom_offset)).left(px(14.)).right(px(14.)).flex().justify_center()
                         .child(
@@ -647,9 +627,9 @@ impl Render for QollectHudView {
                                 .when_some(undo_opt, |row, undo| {
                                     row.child(
                                         div().id("btn-toast-undo").test_support().px(px(7.)).py(px(1.5)).rounded(px(99.))
-                                            .bg(rgba_alpha(0xFFFFFF, 0.16)).text_size(px(11.5)).font_medium()
+                                            .bg(palette.toast_action_bg(false)).text_size(px(11.5)).font_medium()
                                             .text_color(palette.text_on_accent).cursor_pointer()
-                                            .hover(|s| s.bg(rgba_alpha(0xFFFFFF, 0.28)))
+                                            .hover(|s| s.bg(palette.toast_action_bg(true)))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .on_click(cx.listener(move |v, _, w, cx| {
                                                 cx.stop_propagation();
@@ -660,7 +640,7 @@ impl Render for QollectHudView {
                                                 };
                                                 v.dispatch_intent(action, w, cx);
                                             }))
-                                            .child("撤销"),
+                                            .child(hud_text(self.locale()).btn_undo),
                                     )
                                 }),
                         )
@@ -686,17 +666,12 @@ pub(crate) fn collapse_whitespace_snippet(raw: &str, max_chars: usize) -> String
     out.trim().to_string()
 }
 
-pub(crate) fn resolve_preview_display_text(preview: &PreviewViewModel) -> String {
+pub(crate) fn resolve_preview_display_text(preview: &PreviewViewModel, locale: Locale) -> String {
     if let Some(ref transformed) = preview.transformed_preview_text { transformed.clone() }
-    else if preview.body_text.is_empty() { preview.ocr_text.clone().unwrap_or_else(|| "[二进制图片 / 无文本内容]".to_string()) }
+    else if preview.body_text.is_empty() { preview.ocr_text.clone().unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string()) }
     else { preview.body_text.clone() }
 }
 
-fn search_placeholder(mode: SurfaceMode, language: &str) -> SharedString {
-    match (mode, language.to_ascii_lowercase().starts_with("zh")) {
-        (SurfaceMode::History, true) => SharedString::from("搜索内容、#标签、备注..."),
-        (SurfaceMode::Collection, true) => SharedString::from("搜索收藏内容、#标签..."),
-        (SurfaceMode::History, false) => SharedString::from("Search content, #tags, notes..."),
-        (SurfaceMode::Collection, false) => SharedString::from("Search favorites, #tags..."),
-    }
+fn search_placeholder(mode: SurfaceMode, locale: Locale) -> SharedString {
+    SharedString::from(qollect_presenter::i18n::hud::search_placeholder(locale, mode))
 }

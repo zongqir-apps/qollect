@@ -1,7 +1,9 @@
 pub mod actions;
 pub mod app_runtime;
+pub mod error;
 pub mod facade;
 pub mod format;
+pub mod i18n;
 pub mod model;
 pub mod presenter;
 pub mod settings;
@@ -9,13 +11,23 @@ pub mod transforms;
 
 pub use actions::{PresenterAction, ShellEffect, UndoAction};
 pub use app_runtime::{AppRuntime, StartupConfigSnapshot};
+pub use error::{PresenterError, PresenterResult};
 pub use facade::wait_either;
 pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 pub use format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
-    TimelineTone, file_icon_for_ext,
+    TimelineTone, file_icon_for_ext, split_search_highlight_spans,
 };
+pub use i18n::email::{
+    EmailText, email_text, load_failed as email_load_failed, save_failed as email_save_failed,
+    sent_to as email_sent_to, test_failed as email_test_failed,
+};
+pub use i18n::hud::{HudText, hud_text};
+pub use i18n::settings::{SettingsText, settings_text};
+pub use i18n::time::timeline_bucket_label;
+pub use i18n::{Locale, patterns as i18n_patterns};
 pub use qollect_core::core::models::TagFacet;
+pub use qollect_core::email::{EmailRelayConfig, MASKED_EMAIL_PASSWORD};
 pub use model::{
     CardViewModel, ContentTypeFilter, PasteQueueMode, PreviewViewModel, StreamFilterState,
     SurfaceMode, TimelineGroupOffsets, UiLayoutPrefs, ViewSnapshot, WindowDensity,
@@ -28,7 +40,7 @@ pub use presenter::{
 pub use settings::{
     AiProviderKind, AiProviderProfileDto, AiSaveRequest, AiSettingsDto, BackupExportSummary,
     BackupImportSummary, CollectorSaveRequest, CollectorSettingsDto, CollectorSyncSummary,
-    GeneralSettingsDto, OcrSettingsDto, SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot,
+    GeneralSettingsDto, OcrEngineKind, OcrSettingsDto, SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot,
     StorageSummaryDto, UpdateCheckResult, UpdateDownloadProgress, UpdateManifestDto,
 };
 pub use transforms::{

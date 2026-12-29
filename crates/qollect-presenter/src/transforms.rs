@@ -74,35 +74,13 @@ impl TransformRuleId {
     }
 
     pub fn label(self, language: &str) -> &'static str {
-        let is_zh = is_zh_locale(language);
-        match (self, is_zh) {
-            (Self::JsonPretty, true) => "格式化 JSON",
-            (Self::JsonPretty, false) => "Format JSON",
-            (Self::JsonCompact, true) => "压缩单行 JSON",
-            (Self::JsonCompact, false) => "Compact JSON",
-            (Self::TimestampConvert, true) => "转本地时间",
-            (Self::TimestampConvert, false) => "Convert Time",
-            (Self::UrlDecode, true) => "解码 URL",
-            (Self::UrlDecode, false) => "Decode URL",
-            (Self::Base64Decode, true) => "Base64 解码",
-            (Self::Base64Decode, false) => "Base64 Decode",
-        }
+        let locale = crate::i18n::Locale::from_tag(language);
+        crate::i18n::transforms::transform_label(self, locale)
     }
 
     pub fn title(self, language: &str) -> &'static str {
-        let is_zh = is_zh_locale(language);
-        match (self, is_zh) {
-            (Self::JsonPretty, true) => "美化展开 JSON 缩进排版",
-            (Self::JsonPretty, false) => "Format JSON with indentation",
-            (Self::JsonCompact, true) => "压缩 JSON 为纯单行，供命令行或环境变量使用",
-            (Self::JsonCompact, false) => "Compact JSON into a single line",
-            (Self::TimestampConvert, true) => "将 Unix 时间戳转为本地格式化日期",
-            (Self::TimestampConvert, false) => "Convert Unix timestamp to local formatted date",
-            (Self::UrlDecode, true) => "解码 URL 百分号编码为可读文本",
-            (Self::UrlDecode, false) => "Decode percent-encoded URL to readable text",
-            (Self::Base64Decode, true) => "离线将 Base64 还原为 UTF-8 明文或 JSON",
-            (Self::Base64Decode, false) => "Decode Base64 data to UTF-8 text or JSON offline",
-        }
+        let locale = crate::i18n::Locale::from_tag(language);
+        crate::i18n::transforms::transform_title(self, locale)
     }
 }
 
@@ -130,11 +108,6 @@ impl<'a> TransformContext<'a> {
             now_secs,
         }
     }
-}
-
-fn is_zh_locale(language: &str) -> bool {
-    let lower = language.trim().to_ascii_lowercase();
-    lower.is_empty() || lower.starts_with("zh")
 }
 
 #[derive(Default)]

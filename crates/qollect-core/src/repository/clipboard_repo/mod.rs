@@ -25,6 +25,14 @@ pub struct CleanupTarget {
 pub struct ClipboardRepository {
     pub(super) pool: SqlitePool,
     pub(super) db_path: PathBuf,
+    quick_check_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quick_check_notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ClipboardRepository {
+    fn drop(&mut self) {
+        self.cancel_deferred_quick_check();
+    }
 }
 
 const LIGHT_CONTENT_PREVIEW_CHARS: i32 = 4000;
@@ -147,16 +155,54 @@ impl ClipboardRepository {
             .connect_with(options)
             .await?;
 
-        let repo = Self { pool, db_path };
+        let repo = Self {
+            pool,
+            db_path,
+            quick_check_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            quick_check_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
         repo.init_database().await?;
         Ok(repo)
     }
 
+    /// Cancel any pending deferred startup `PRAGMA quick_check(1)` task.
+    pub fn cancel_deferred_quick_check(&self) {
+        self.quick_check_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.quick_check_notify.notify_waiters();
+    }
+
     /// Spawn a deferred startup `PRAGMA quick_check(1)` off the cold-start frame path.
     pub fn spawn_deferred_quick_check(self: &std::sync::Arc<Self>) {
-        let repo = std::sync::Arc::clone(self);
+        let _ = self.spawn_deferred_quick_check_with_delay(Duration::from_secs(2));
+    }
+
+    /// Spawn a cancelable deferred `PRAGMA quick_check(1)` returning `true` if the check ran
+    /// or `false` if it was cancelled or the repository was dropped before firing.
+    pub fn spawn_deferred_quick_check_with_delay(
+        self: &std::sync::Arc<Self>,
+        delay: Duration,
+    ) -> tokio::task::JoinHandle<bool> {
+        let weak = std::sync::Arc::downgrade(self);
+        let cancel = std::sync::Arc::clone(&self.quick_check_cancel);
+        let notify = std::sync::Arc::clone(&self.quick_check_notify);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = &mut notified => return false,
+            }
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            let Some(repo) = weak.upgrade() else {
+                return false;
+            };
             match repo.run_quick_check().await {
                 Ok((true, _)) => {}
                 Ok((false, msg)) => {
@@ -170,7 +216,8 @@ impl ClipboardRepository {
                     crate::crash_log::log_runtime("WARN", "db_integrity", &msg);
                 }
             }
-        });
+            true
+        })
     }
 
     /// Run a lightweight SQLite integrity check (`PRAGMA quick_check(1)`).

@@ -499,6 +499,12 @@ impl ClipboardManager {
     pub async fn save_ai_config(&self, config: &crate::ai::AIConfig) -> Result<(), sqlx::Error> {
         self.config_repo.save_ai_config(config).await?;
         *self.ai_config.lock() = config.clone();
+        // Keep cached AI Vision OCR service in sync when credentials/endpoint/model change.
+        let ocr_cfg = self.load_ocr_config().await.unwrap_or_default();
+        if ocr_cfg.enabled && ocr_cfg.engine == crate::ocr::OcrEngineMode::AiVision {
+            let next_service = crate::ocr::OcrService::new_with_ai(ocr_cfg, Some(config)).ok();
+            *self.ocr_config.lock() = next_service;
+        }
         Ok(())
     }
 
@@ -509,12 +515,33 @@ impl ClipboardManager {
     pub async fn save_ocr_config(&self, config: &crate::ocr::OcrConfig) -> Result<(), sqlx::Error> {
         self.config_repo.save_ocr_config(config).await?;
         let next_service = if config.enabled {
-            crate::ocr::OcrService::new(config.clone()).ok()
+            let ai_cfg = self.ai_config.lock().clone();
+            crate::ocr::OcrService::new_with_ai(config.clone(), Some(&ai_cfg)).ok()
         } else {
             None
         };
         *self.ocr_config.lock() = next_service;
         Ok(())
+    }
+
+    pub async fn load_email_relay_config(
+        &self,
+    ) -> Result<crate::email::EmailRelayConfig, sqlx::Error> {
+        Ok(self
+            .config_repo
+            .load_email_relay_config()
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn save_email_relay_config(
+        &self,
+        config: &crate::email::EmailRelayConfig,
+    ) -> Result<(), sqlx::Error> {
+        let mut to_save = config.clone();
+        let stored = self.load_email_relay_config().await.unwrap_or_default();
+        to_save.resolve_password_with_stored(&stored.password);
+        self.config_repo.save_email_relay_config(&to_save).await
     }
 
     pub async fn load_collector_config(
