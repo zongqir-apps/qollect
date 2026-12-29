@@ -1,12 +1,12 @@
 {
-  "version": "1.4.7",
+  "version": "1.4.8",
   "description": "Fast, native Windows 10/11 clipboard manager built with Rust + GPUI (zero WebView2 / Electron).",
   "homepage": "https://qollect.zongqir.com",
   "license": "ISC",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/zongqir-apps/qollector/releases/download/gpui-v1.4.7/Qollect-Portable-1.4.7-x64.zip",
-      "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS_TXT"
+      "url": "https://github.com/zongqir-apps/qollector/releases/download/gpui-v1.4.8/Qollect-Portable-1.4.8-x64.zip",
+      "hash": "e11af41b5e7dc75a015e5c3f08f07a55f8b27dabaaef59fb5a3a92adce31b57f"
     }
   },
   "bin": "qollect-gpui.exe",
