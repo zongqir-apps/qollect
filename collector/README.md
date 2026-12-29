@@ -4,7 +4,7 @@
 
 ## AI 与部署入口
 
-后续让 AI 部署或修改此服务时，先阅读本 README。它是 Collector 部署方式、环境变量、网络边界和 HTTP 契约的唯一入口；不要把桌面客户端的 `npm run tauri build` / Release 流程用于此服务。
+后续让 AI 部署或修改此服务时，先阅读本 README。它是 Collector 部署方式、环境变量、网络边界和 HTTP 契约的唯一入口；不要把桌面客户端的 GPUI Release 流程用于此服务。
 
 按任务继续读取：
 

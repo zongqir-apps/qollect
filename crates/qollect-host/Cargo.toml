@@ -3,6 +3,8 @@ name = "qollect-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 description = "Zero-UI-framework native desktop host primitives for Qollect (Win32 RegisterHotKey, system tray daemon, foreground focus MRU & SendInput auto-paste, HWND popup geometry)"
 
 [lib]

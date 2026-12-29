@@ -1,7 +1,7 @@
 {
   "version": "1.4.7",
   "description": "Fast, native Windows 10/11 clipboard manager built with Rust + GPUI (zero WebView2 / Electron).",
-  "homepage": "https://github.com/zongqir-apps/qollector",
+  "homepage": "https://qollect.zongqir.com",
   "license": "ISC",
   "architecture": {
     "64bit": {

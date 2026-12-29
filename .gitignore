@@ -1,67 +1,38 @@
-# Node
-node_modules/
-dist/
-*.log
-.env
-
-# Rust
+# Build artifacts
 target/
-src-tauri/target/
-src-tauri/target-*/
-tools/**/target/
-target-start-up-check/
+dist/
+dist-installer/
+release-artifacts/
+*.exe
+*.dll
+*.so
+*.dylib
+*.log
 
-# Debug / Playwright scratch
-.playwright-cli/
-output/playwright/
-*.code-workspace
-test_request.json
-test_mcp.sh
-diagnose-startup.bat
+# Environment & secrets
+.env
+.wrangler/
+
+# Node (optional helper scripts / site)
+node_modules/
 
 # IDE
 .vscode/
 .idea/
 *.swp
 *.swo
+*.code-workspace
 
 # OS
 .DS_Store
 Thumbs.db
 
-# Build
-*.exe
-*.dll
-*.so
-*.dylib
-
-# Tauri
-src-tauri/gen/
-node_modules
-
-target-startup-check/
-
-_external/
-
-# Release artifacts
-release-artifacts/
-
-# AI tool configs
-CLAUDE.md
-todo.md
-TODO.txt
-output/playwright/current/
-output/playwright/diff/
-output/playwright/report.json
-lessons.md
+# Local scratch & AI configs
+.tmp/
 .claude/
 .cursorrules
 .aider*
 .continue/
-temp_secret_key.txt
-.wrangler/
+CLAUDE.md
+todo.md
 TODO.txt
-
-.tmp/
-target-startup-check*
-tmp*

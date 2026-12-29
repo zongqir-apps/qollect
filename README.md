@@ -1,4 +1,4 @@
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) · [Website](https://qollect.zongqir.com) · [Releases](https://github.com/zongqir-apps/qollector/releases)
 
 # Qollect
 
@@ -56,7 +56,7 @@ Qollect is designed for users who outgrow Windows' built-in clipboard history (`
 
 ## Download & Installation
 
-Download the latest Windows x64 builds from [GitHub Releases](https://github.com/zongqir-apps/qollector/releases):
+Visit the [Qollect Website](https://qollect.zongqir.com) for an overview, or download the latest Windows x64 builds from [GitHub Releases](https://github.com/zongqir-apps/qollector/releases):
 
 - **Installer (zero-UAC)**: `Qollect-Setup-<version>-x64.exe` (installs under `%LOCALAPPDATA%\Qollect-GPUI`).
 - **Portable ZIP**: `Qollect-Portable-<version>-x64.zip` (extract with `fonts\` beside `qollect-gpui.exe`; set `QOLLECT_DATA_DIR` for self-contained data storage; introduced in releases after `gpui-v1.4.7`).

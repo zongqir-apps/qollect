@@ -1,4 +1,4 @@
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 · [官网主页](https://qollect.zongqir.com) · [版本下载](https://github.com/zongqir-apps/qollector/releases)
 
 # Qollect
 
@@ -56,7 +56,7 @@ Qollect 面向觉得 Windows 自带剪贴板历史（`Win+V`）不够用、希�
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/zongqir-apps/qollector/releases) 获取最新 Windows x64 构建：
+前往 [Qollect 官网](https://qollect.zongqir.com) 浏览介绍，或从 [GitHub Releases](https://github.com/zongqir-apps/qollector/releases) 获取最新 Windows x64 构建：
 
 - **免 UAC 安装包**：`Qollect-Setup-<version>-x64.exe`（安装至 `%LOCALAPPDATA%\Qollect-GPUI`）。
 - **免安装便携包**：`Qollect-Portable-<version>-x64.zip`（完整解压并保持 `fonts\` 与 `qollect-gpui.exe` 同级；可通过 `QOLLECT_DATA_DIR` 指定便携数据目录；`gpui-v1.4.7` 之后的下一个发布标签开始随包提供）。

@@ -3,6 +3,8 @@ name = "qollect-gpui"
 version.workspace = true
 edition = "2024"
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 description = "Thin native GPU UI shell (#![forbid(unsafe_code)]) for Qollect powered by gpui-kit"
 
 [lib]

@@ -3,6 +3,8 @@ name = "qollect-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 description = "Headless core engine for Qollect (SQLite, clipboard capture, native OCR, Collector sync) — zero GUI dependencies"
 
 [lib]

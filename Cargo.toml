@@ -11,6 +11,8 @@ resolver = "2"
 version = "1.4.7"
 edition = "2021"
 license = "ISC"
+homepage = "https://qollect.zongqir.com"
+repository = "https://github.com/zongqir-apps/qollector"
 
 [profile.dev]
 debug = "line-tables-only"

@@ -3,6 +3,8 @@ name = "qollect-presenter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 description = "Headless pure-Rust UI state machine and ViewSnapshot projector for Qollect — zero GUI dependencies"
 
 [lib]
