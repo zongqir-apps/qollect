@@ -6,7 +6,7 @@ use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode
 use crate::context_menu::{CardContextMenuState, ContextMenuCommand, render_card_context_menu};
 use crate::host::HudShellHost;
 use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudConfirmMergePaste, HudConfirmPaste, HudConfirmPlainPaste, HudCopyOnly, HudCycleQueueMode, HudDeleteCard, HudFocusSearch, HudJumpLast7Days, HudJumpOlder, HudJumpToday, HudJumpYesterday, HudMoveDown, HudMoveUp, HudOpenSettings, HudQuickNote, HudQuickPaste1, HudQuickPaste2, HudQuickPaste3, HudQuickPaste4, HudQuickPaste5, HudQuickPaste6, HudQuickPaste7, HudQuickPaste8, HudQuickPaste9, HudQuickTag, HudSaveQuickNote, HudSelectAllCards, HudSmartEscape, HudToggleDensity, HudToggleFavorite, HudToggleShortcutHelp, HudToggleSurface};
-use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_ai_modal, render_email_modal, render_lightbox_modal, render_multi_select_bar, render_share_modal, render_tag_filter_panel, render_tag_picker_modal};
+use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxLocalOutcome, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_ai_modal, render_email_modal, render_lightbox_modal, render_multi_select_bar, render_share_modal, render_tag_filter_panel, render_tag_picker_modal};
 use crate::preview::overlays::{quick_transforms_for_card, render_date_group_header, render_highlighted_text, render_rich_card_body, render_swatch_chip};
 use crate::settings::SettingsRuntimeHandles;
 use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY, MIN_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_CONTROL, TEXT_MICRO, lucide_icon, text_tooltip};
@@ -135,14 +135,7 @@ impl QollectHudView {
             .glass_opacity
             .unwrap_or(DEFAULT_GLASS_OPACITY)
             .clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
-        let saved_qn_theme = match ui_prefs.quick_note_bg.as_deref() {
-            Some("amber") | Some("sand") => QuickNoteThemeId::Amber,
-            Some("mint") => QuickNoteThemeId::Mint,
-            Some("sky") => QuickNoteThemeId::Sky,
-            Some("rose") => QuickNoteThemeId::Rose,
-            Some("violet") => QuickNoteThemeId::Violet,
-            _ => QuickNoteThemeId::Default,
-        };
+        let saved_qn_theme = QuickNoteThemeId::from_saved(ui_prefs.quick_note_bg.as_deref());
 
         let search_subscription = cx.subscribe_in(
             &search_input,
@@ -396,6 +389,12 @@ impl QollectHudView {
         self.focus_handle.focus(window, cx);
     }
 
+    fn dispatch_if_no_modal(&mut self, action: PresenterAction, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_active_modal() {
+            self.dispatch_intent(action, w, cx);
+        }
+    }
+
 }
 
 impl Render for QollectHudView {
@@ -414,7 +413,7 @@ impl Render for QollectHudView {
         let drawer_top = if is_compact { 0.0 } else { 34.0 };
         let drawer_indent = if is_compact { 0.0 } else { 58.0 };
 
-        v_flex()
+        let mut root = v_flex()
             .id("qollect-hud-root")
             .key_context(HUD_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -427,11 +426,6 @@ impl Render for QollectHudView {
             .bg(palette.window_bg)
             .shadow(palette.window_rim_shadows())
             .text_color(palette.text_primary)
-            .on_action(cx.listener(|t, _: &HudMoveDown, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::MoveFocusDown, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudMoveUp, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::MoveFocusUp, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudConfirmPaste, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::ConfirmPaste { plain_text_only: false }, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudConfirmPlainPaste, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::ConfirmPaste { plain_text_only: true }, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudCopyOnly, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::CopyFocusedOrSelected, w, cx); } }))
             .on_action(cx.listener(|t, _: &HudOpenSettings, _, cx| {
                 if !t.has_active_modal() {
                     if let Some(ref handles) = t.settings_handles { handles.open_or_focus(cx); }
@@ -467,7 +461,6 @@ impl Render for QollectHudView {
                 }
                 t.dispatch_intent(PresenterAction::ToggleSurfaceMode, w, cx);
             }))
-            .on_action(cx.listener(|t, _: &HudFocusSearch, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::FocusSearchInput, w, cx); } }))
             .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| {
                 if t.has_active_modal() || t.color_picker_item_id.is_some() {
                     t.close_overlay(w, cx);
@@ -487,13 +480,7 @@ impl Render for QollectHudView {
                 }
             }))
             .on_action(cx.listener(|t, _: &HudSaveQuickNote, w, cx| t.submit_quick_note_modal(w, cx)))
-            .on_action(cx.listener(|t, _: &HudSelectAllCards, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::SelectAllVisible, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudCycleQueueMode, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::CyclePasteQueueMode, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudConfirmMergePaste, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::ConfirmMergeSelectedPaste { separator: None }, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudToggleFavorite, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: None }, w, cx); } }))
             .on_action(cx.listener(|t, _: &HudDeleteCard, w, cx| { if !t.has_active_modal() { t.arm_or_confirm_delete(None, false, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudQuickNote, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::RequestQuickNote, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudQuickTag, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::RequestQuickTag, w, cx); } }))
             .on_action(cx.listener(|t, _: &HudToggleDensity, w, cx| {
                 if t.has_active_modal() { return; }
                 let next = match t.snapshot.density {
@@ -501,20 +488,33 @@ impl Render for QollectHudView {
                     WindowDensity::Mini => WindowDensity::Normal,
                 };
                 t.dispatch_intent(PresenterAction::SetWindowDensity(next), w, cx);
-            }))
-            .on_action(cx.listener(|t, _: &HudJumpToday, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::JumpToTimelineBucket(TimelineBucket::Today), w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudJumpYesterday, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::JumpToTimelineBucket(TimelineBucket::Yesterday), w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudJumpLast7Days, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::JumpToTimelineBucket(TimelineBucket::Last7Days), w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudJumpOlder, w, cx| { if !t.has_active_modal() { t.dispatch_intent(PresenterAction::JumpToTimelineBucket(TimelineBucket::Older), w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste1, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 0, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste2, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 1, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste3, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 2, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste4, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 3, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste5, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 4, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste6, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 5, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste7, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 6, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste8, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 7, plain_text_only: false }, w, cx); }))
-            .on_action(cx.listener(|t, _: &HudQuickPaste9, w, cx| if !t.has_active_modal() { t.dispatch_intent(PresenterAction::QuickPasteVisibleIndex { index: 8, plain_text_only: false }, w, cx); }))
+            }));
+        macro_rules! bind_hud_actions { ($($a:ty => $act:expr),+ $(,)?) => { $(
+            root = root.on_action(cx.listener(|t, _: &$a, w, cx| t.dispatch_if_no_modal($act, w, cx)));
+        )+ }; }
+        bind_hud_actions!(
+            HudMoveDown => PresenterAction::MoveFocusDown, HudMoveUp => PresenterAction::MoveFocusUp,
+            HudConfirmPaste => PresenterAction::ConfirmPaste { plain_text_only: false },
+            HudConfirmPlainPaste => PresenterAction::ConfirmPaste { plain_text_only: true },
+            HudCopyOnly => PresenterAction::CopyFocusedOrSelected, HudFocusSearch => PresenterAction::FocusSearchInput,
+            HudSelectAllCards => PresenterAction::SelectAllVisible, HudCycleQueueMode => PresenterAction::CyclePasteQueueMode,
+            HudConfirmMergePaste => PresenterAction::ConfirmMergeSelectedPaste { separator: None },
+            HudToggleFavorite => PresenterAction::ToggleCollectionFavorite { item_id: None },
+            HudQuickNote => PresenterAction::RequestQuickNote, HudQuickTag => PresenterAction::RequestQuickTag,
+            HudJumpToday => PresenterAction::JumpToTimelineBucket(TimelineBucket::Today),
+            HudJumpYesterday => PresenterAction::JumpToTimelineBucket(TimelineBucket::Yesterday),
+            HudJumpLast7Days => PresenterAction::JumpToTimelineBucket(TimelineBucket::Last7Days),
+            HudJumpOlder => PresenterAction::JumpToTimelineBucket(TimelineBucket::Older),
+        );
+        macro_rules! bind_quick_paste { ($(($a:ty, $i:expr)),+ $(,)?) => { $(
+            root = root.on_action(cx.listener(|t, _: &$a, w, cx| t.dispatch_if_no_modal(PresenterAction::QuickPasteVisibleIndex { index: $i, plain_text_only: false }, w, cx)));
+        )+ }; }
+        bind_quick_paste!(
+            (HudQuickPaste1, 0), (HudQuickPaste2, 1), (HudQuickPaste3, 2),
+            (HudQuickPaste4, 3), (HudQuickPaste5, 4), (HudQuickPaste6, 5),
+            (HudQuickPaste7, 6), (HudQuickPaste8, 7), (HudQuickPaste9, 8),
+        );
+        root
             .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
                 if t.has_active_modal() || t.search_focused || t.last_shown_at.elapsed() < WAKE_TYPE_TO_SEARCH_GRACE { return; }
                 let m = &ev.keystroke.modifiers;

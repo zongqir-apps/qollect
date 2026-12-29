@@ -498,3 +498,93 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
     })
     .unwrap();
 }
+
+#[test]
+fn resolves_hud_window_size_and_quick_note_theme_aliases() {
+    use crate::host::{
+        MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX,
+        resolve_hud_window_size,
+    };
+    use crate::theme::QuickNoteThemeId;
+
+    assert_eq!(resolve_hud_window_size(WindowDensity::Mini, Some(700.0), Some(800.0)), (320.0, 450.0));
+    assert_eq!(resolve_hud_window_size(WindowDensity::Normal, None, None), (480.0, 560.0));
+    assert_eq!(
+        resolve_hud_window_size(WindowDensity::Normal, Some(100.0), Some(200.0)),
+        (MIN_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX)
+    );
+    assert_eq!(
+        resolve_hud_window_size(WindowDensity::Normal, Some(1920.0), Some(1080.0)),
+        (MAX_NORMAL_WIDTH_PX, MAX_NORMAL_HEIGHT_PX)
+    );
+
+    assert_eq!(QuickNoteThemeId::from_saved(Some("amber")), QuickNoteThemeId::Amber);
+    assert_eq!(QuickNoteThemeId::from_saved(Some("sand")), QuickNoteThemeId::Amber);
+    assert_eq!(QuickNoteThemeId::from_saved(Some("mint")), QuickNoteThemeId::Mint);
+    assert_eq!(QuickNoteThemeId::from_saved(Some("sky")), QuickNoteThemeId::Sky);
+    assert_eq!(QuickNoteThemeId::from_saved(Some("rose")), QuickNoteThemeId::Rose);
+    assert_eq!(QuickNoteThemeId::from_saved(Some("violet")), QuickNoteThemeId::Violet);
+    assert_eq!(QuickNoteThemeId::from_saved(Some("unknown")), QuickNoteThemeId::Default);
+    assert_eq!(QuickNoteThemeId::from_saved(None), QuickNoteThemeId::Default);
+}
+
+#[test]
+fn lightbox_apply_local_event_handles_zoom_pan_clamp_and_outcomes() {
+    use crate::modals::{LightboxEvent, LightboxLocalOutcome, LightboxState};
+
+    let mut lb = LightboxState::new("img-1".into(), "demo.png".into());
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragStart(10.0, 10.0), 480.0, 560.0), LightboxLocalOutcome::Ignored);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragMove(30.0, 30.0), 480.0, 560.0), LightboxLocalOutcome::Ignored);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragEnd, 480.0, 560.0), LightboxLocalOutcome::Ignored);
+
+    assert_eq!(lb.apply_local_event(LightboxEvent::DoubleClickZoom, 480.0, 560.0), LightboxLocalOutcome::Updated);
+    assert!((lb.zoom - 2.0).abs() < 1e-4);
+    assert_eq!(lb.apply_local_event(LightboxEvent::ZoomIn, 480.0, 560.0), LightboxLocalOutcome::Updated);
+    assert!((lb.zoom - 2.25).abs() < 1e-4);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragMove(999.0, 999.0), 480.0, 560.0), LightboxLocalOutcome::Ignored);
+
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragStart(100.0, 100.0), 480.0, 560.0), LightboxLocalOutcome::Updated);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragMove(5000.0, -5000.0), 480.0, 560.0), LightboxLocalOutcome::Updated);
+    let expected_max_x = (((480.0_f32 - 40.0) * 2.25) - (480.0_f32 - 40.0)) * 0.5;
+    let expected_max_y = (((560.0_f32 - 120.0) * 2.25) - (560.0_f32 - 120.0)) * 0.5;
+    assert!((lb.pan_x - expected_max_x).abs() < 1e-3);
+    assert!((lb.pan_y + expected_max_y).abs() < 1e-3);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragEnd, 480.0, 560.0), LightboxLocalOutcome::Updated);
+
+    assert_eq!(lb.apply_local_event(LightboxEvent::ZoomOut, 480.0, 560.0), LightboxLocalOutcome::Updated);
+    assert_eq!(lb.apply_local_event(LightboxEvent::ZoomReset, 480.0, 560.0), LightboxLocalOutcome::Updated);
+    assert!((lb.zoom - 1.0).abs() < 1e-4 && lb.pan_x == 0.0 && lb.pan_y == 0.0);
+
+    for ev in [LightboxEvent::Close, LightboxEvent::RevealInFolder, LightboxEvent::SaveCopy] {
+        assert_eq!(lb.apply_local_event(ev, 480.0, 560.0), LightboxLocalOutcome::Unhandled);
+    }
+}
+
+#[gpui_kit::test]
+async fn macos_theme_overrides_assign_all_semantic_roles_in_light_and_dark(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    use crate::theme;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        for (mode, pri, sec, dan, ring_a, border_a, input_a, sel_a) in [
+            ("light", 0x007AFF, (0x000000, 0.042), 0xDC2626, 0.25, 0.065, 0.075, 0.16),
+            ("dark", 0x0A84FF, (0xFFFFFF, 0.07), 0xFF453A, 0.38, 0.08, 0.10, 0.28),
+        ] {
+            theme::apply_theme_mode(mode, None, cx);
+            let c = &cx.theme().colors;
+            assert_eq!(c.primary, theme::rgba_alpha(pri, 1.0), "{mode} primary");
+            assert_eq!(c.button_primary, c.primary, "{mode} button_primary");
+            assert_eq!(c.progress_bar, c.primary, "{mode} progress_bar");
+            assert_eq!(c.secondary, theme::rgba_alpha(sec.0, sec.1), "{mode} secondary");
+            assert_eq!(c.button, c.secondary, "{mode} button");
+            assert_eq!(c.danger, theme::rgba_alpha(dan, 1.0), "{mode} danger");
+            assert_eq!(c.button_danger, c.danger, "{mode} button_danger");
+            assert_eq!(c.ring, theme::rgba_alpha(pri, ring_a), "{mode} ring");
+            assert_eq!(c.border, theme::rgba_alpha(sec.0, border_a), "{mode} border");
+            assert_eq!(c.input, theme::rgba_alpha(sec.0, input_a), "{mode} input");
+            assert_eq!(c.selection, theme::rgba_alpha(pri, sel_a), "{mode} selection");
+            assert_eq!(c.background.a, 0.0, "{mode} root background transparent");
+        }
+    });
+}

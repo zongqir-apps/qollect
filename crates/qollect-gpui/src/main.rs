@@ -17,11 +17,10 @@ use gpui_kit::{
     Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use qollect_gpui::{
-    BootstrappedRuntime, HudShellHost, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX,
-    MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, NativeSystemIntegrationPort,
+    BootstrappedRuntime, HudShellHost, NativeShellHost, NativeSystemIntegrationPort,
     QollectHudView, SettingsRuntimeHandles, TrayDaemonHandle, TrayMenuSnapshot,
     attach_resident_daemon_coordinator, register_hud_keybindings, resolve_default_app_data_dir,
-    resolve_startup_hotkey, window_size_for_density,
+    resolve_hud_window_size, resolve_startup_hotkey,
 };
 
 fn main() {
@@ -104,19 +103,8 @@ fn main() {
 
             let ui_prefs = presenter.load_ui_prefs();
             let initial_density = presenter.snapshot().density;
-            let (win_w, win_h) = match initial_density {
-                qollect_presenter::WindowDensity::Normal => (
-                    ui_prefs
-                        .normal_width
-                        .unwrap_or(480.0)
-                        .clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
-                    ui_prefs
-                        .normal_height
-                        .unwrap_or(560.0)
-                        .clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
-                ),
-                qollect_presenter::WindowDensity::Mini => window_size_for_density(initial_density),
-            };
+            let (win_w, win_h) =
+                resolve_hud_window_size(initial_density, ui_prefs.normal_width, ui_prefs.normal_height);
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
 
             let options = WindowOptions {

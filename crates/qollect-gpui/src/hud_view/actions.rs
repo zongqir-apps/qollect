@@ -280,22 +280,12 @@ impl QollectHudView {
                 }
             }
             AiModalEvent::CopyOutput => {
-                let live_out = self
-                    .ai_modal
-                    .as_ref()
-                    .filter(|m| m.output.is_some())
-                    .map(|m| m.output_textarea.read(cx).value().to_string())
-                    .filter(|s| !s.trim().is_empty());
-                if let Some(out) = live_out {
+                if let Some((_, out)) = self.live_ai_output(cx) {
                     self.copy_text_with_toast(out, hud_text(self.locale()).toast_ai_copied, window, cx);
                 }
             }
             AiModalEvent::ReplaceOriginal => {
-                let live_pair = self.ai_modal.as_ref().filter(|m| m.output.is_some()).and_then(|m| {
-                    let text = m.output_textarea.read(cx).value().to_string();
-                    (!text.trim().is_empty()).then(|| (m.item_id.clone(), text))
-                });
-                if let Some((item_id, out)) = live_pair {
+                if let Some((item_id, out)) = self.live_ai_output(cx) {
                     self.ai_modal = None;
                     self.dispatch_intent(PresenterAction::UpdateItemContent { item_id, content: out }, window, cx);
                     self.show_toast(hud_text(self.locale()).toast_ai_replaced.to_string(), window, cx);
@@ -303,13 +293,7 @@ impl QollectHudView {
                 }
             }
             AiModalEvent::SaveAsFavorite => {
-                let live_out = self
-                    .ai_modal
-                    .as_ref()
-                    .filter(|m| m.output.is_some())
-                    .map(|m| m.output_textarea.read(cx).value().to_string())
-                    .filter(|s| !s.trim().is_empty());
-                if let Some(out) = live_out {
+                if let Some((_, out)) = self.live_ai_output(cx) {
                     self.ai_modal = None;
                     self.dispatch_intent(PresenterAction::CreateQuickNote { content: out, card_bg: Some("sky".into()), auto_favorite: true }, window, cx);
                     self.show_toast(hud_text(self.locale()).toast_ai_saved_fav.to_string(), window, cx);
@@ -317,6 +301,13 @@ impl QollectHudView {
                 }
             }
         }
+    }
+
+    fn live_ai_output(&self, cx: &App) -> Option<(String, String)> {
+        self.ai_modal.as_ref().filter(|m| m.output.is_some()).and_then(|m| {
+            let text = m.output_textarea.read(cx).value().to_string();
+            (!text.trim().is_empty()).then(|| (m.item_id.clone(), text))
+        })
     }
 
     pub(crate) fn trigger_ai_tags_for_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -364,6 +355,14 @@ impl QollectHudView {
     }
 
     pub(super) fn handle_lightbox_event(&mut self, ev: LightboxEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        if let Some(lb) = self.lightbox.as_mut() {
+            match lb.apply_local_event(ev, f32::from(vp.width), f32::from(vp.height)) {
+                LightboxLocalOutcome::Updated => { cx.notify(); return; }
+                LightboxLocalOutcome::Ignored => return,
+                LightboxLocalOutcome::Unhandled => {}
+            }
+        }
         match ev {
             LightboxEvent::Close => {
                 self.lightbox = None;
@@ -374,35 +373,6 @@ impl QollectHudView {
                 });
                 self.focus_root(window, cx);
             }
-            LightboxEvent::ZoomIn => if let Some(lb) = self.lightbox.as_mut() { lb.adjust_zoom(0.25); }
-            LightboxEvent::ZoomOut => if let Some(lb) = self.lightbox.as_mut() { lb.adjust_zoom(-0.25); }
-            LightboxEvent::ZoomReset => if let Some(lb) = self.lightbox.as_mut() { lb.zoom = 1.0; lb.pan_x = 0.0; lb.pan_y = 0.0; }
-            LightboxEvent::DoubleClickZoom => if let Some(lb) = self.lightbox.as_mut() { lb.toggle_double_zoom(); }
-            LightboxEvent::DragStart(x, y) => if let Some(lb) = self.lightbox.as_mut() {
-                if lb.zoom > 1.0 {
-                    lb.drag_origin = Some((x, y, lb.pan_x, lb.pan_y));
-                }
-            }
-            LightboxEvent::DragMove(x, y) => {
-                if let Some(lb) = self.lightbox.as_mut() {
-                    if lb.zoom > 1.0 {
-                        if let Some((ox, oy, px0, py0)) = lb.drag_origin {
-                            let vp = window.viewport_size();
-                            let base_w = (f32::from(vp.width) - 40.0).max(260.0);
-                            let base_h = (f32::from(vp.height) - 120.0).max(220.0);
-                            let max_x = ((base_w * lb.zoom).clamp(180.0, 3200.0) - base_w) * 0.5;
-                            let max_y = ((base_h * lb.zoom).clamp(160.0, 2800.0) - base_h) * 0.5;
-                            lb.pan_x = px0 + (x - ox);
-                            lb.pan_y = py0 + (y - oy);
-                            lb.clamp_pan(max_x, max_y);
-                        } else { return; }
-                    } else {
-                        lb.drag_origin = None;
-                        return;
-                    }
-                }
-            }
-            LightboxEvent::DragEnd => if let Some(lb) = self.lightbox.as_mut() { lb.drag_origin = None; }
             LightboxEvent::RevealInFolder => {
                 if let Some(id) = self.lightbox.as_ref().map(|l| l.item_id.clone()) {
                     self.dispatch_intent(PresenterAction::RevealItemInFolder { item_id: id }, window, cx);
@@ -413,6 +383,7 @@ impl QollectHudView {
                     self.save_image_to_downloads(path, window, cx);
                 }
             }
+            _ => {}
         }
         cx.notify();
     }
@@ -507,12 +478,10 @@ impl QollectHudView {
                 });
             }
             ContextMenuCommand::SendEmail => {
-                let sum = if menu.snippet.trim().is_empty() { format!("[{}]", menu.item_type) } else { collapse_whitespace_snippet(&menu.snippet, 48) };
-                self.open_email_modal_for_item(item_id, sum, window, cx);
+                self.open_email_modal_for_item(item_id, menu_item_summary(menu), window, cx);
             }
             ContextMenuCommand::Share => {
-                let summary = if menu.snippet.trim().is_empty() { format!("[{}]", menu.item_type) } else { collapse_whitespace_snippet(&menu.snippet, 48) };
-                self.open_share_modal_for_item(item_id, summary, window, cx);
+                self.open_share_modal_for_item(item_id, menu_item_summary(menu), window, cx);
             }
             ContextMenuCommand::OpenTarget => self.dispatch_intent(PresenterAction::OpenItemTarget { item_id }, window, cx),
             ContextMenuCommand::RevealInFolder => self.dispatch_intent(PresenterAction::RevealItemInFolder { item_id }, window, cx),
@@ -537,5 +506,13 @@ impl QollectHudView {
             EmailModalEvent::SendNow => if let Some(m) = self.email_modal.as_mut().filter(|m| !m.is_sending) { let action = m.build_send_action(cx); m.is_sending = true; m.send_error = None; cx.notify(); self.run_tokio_bg(window, cx, async move { p.dispatch_async(action).await }, |v, r, w, cx| match r { Ok((snap, fx)) => { v.email_modal = None; v.focus_root(w, cx); v.apply_snapshot(snap, w, cx); v.execute_shell_effects(fx, w, cx); } Err(e) => { let msg = e.localized(v.locale()); if let Some(m) = v.email_modal.as_mut() { m.is_sending = false; m.send_error = Some(msg); } cx.notify(); } }); },
             _ => {}
         }
+    }
+}
+
+fn menu_item_summary(menu: &CardContextMenuState) -> String {
+    if menu.snippet.trim().is_empty() {
+        format!("[{}]", menu.item_type)
+    } else {
+        collapse_whitespace_snippet(&menu.snippet, 48)
     }
 }

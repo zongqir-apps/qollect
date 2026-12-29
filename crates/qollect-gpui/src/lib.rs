@@ -5,7 +5,7 @@ extern crate gpui_kit as gpui;
 pub mod assets; pub use assets::QollectAssets;
 pub mod bootstrap; pub use bootstrap::{APP_IDENTIFIER, BootstrappedRuntime, resolve_default_app_data_dir};
 pub use modals::context_menu;
-pub mod host; pub use host::{HudShellHost, IDLE_MEMORY_TRIM_DELAY, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, NativeSystemIntegrationPort, RecordingShellHost, attach_resident_daemon_coordinator, window_size_for_density};
+pub mod host; pub use host::{HudShellHost, IDLE_MEMORY_TRIM_DELAY, MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX, NativeShellHost, NativeSystemIntegrationPort, attach_resident_daemon_coordinator, resolve_hud_window_size, window_size_for_density};
 pub mod hud_view; pub use hud_view::QollectHudView;
 pub mod keymap; pub use keymap::{HUD_KEY_CONTEXT, register_hud_keybindings};
 pub mod modals;

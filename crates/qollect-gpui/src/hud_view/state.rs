@@ -77,27 +77,14 @@ impl QollectHudView {
 
         if density_changed {
             if was_visible && self.snapshot.is_panel_visible && self.snapshot.density == WindowDensity::Mini {
-                let vp = window.viewport_size();
-                let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-                if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
-                    let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
-                    let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
-                    self.shell_host.update_target_logical_size(cw, ch);
-                    self.presenter.update_ui_prefs_async(move |prefs| {
-                        prefs.normal_width = Some(cw);
-                        prefs.normal_height = Some(ch);
-                    });
-                }
+                self.save_normal_viewport_size(window);
             }
             let (win_w, win_h) = match self.snapshot.density {
                 WindowDensity::Normal => {
                     let prefs = self.presenter.load_ui_prefs();
-                    (
-                        prefs.normal_width.unwrap_or(480.0).clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX),
-                        prefs.normal_height.unwrap_or(560.0).clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX),
-                    )
+                    crate::host::resolve_hud_window_size(self.snapshot.density, prefs.normal_width, prefs.normal_height)
                 }
-                WindowDensity::Mini => crate::host::window_size_for_density(WindowDensity::Mini),
+                WindowDensity::Mini => crate::host::resolve_hud_window_size(WindowDensity::Mini, None, None),
             };
             self.shell_host.update_target_logical_size(win_w, win_h);
             window.resize(size(px(win_w), px(win_h)));
@@ -156,17 +143,7 @@ impl QollectHudView {
 
         if was_visible && !self.snapshot.is_panel_visible {
             if self.snapshot.density == WindowDensity::Normal {
-                let vp = window.viewport_size();
-                let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-                if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
-                    let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
-                    let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
-                    self.shell_host.update_target_logical_size(cw, ch);
-                    self.presenter.update_ui_prefs_async(move |prefs| {
-                        prefs.normal_width = Some(cw);
-                        prefs.normal_height = Some(ch);
-                    });
-                }
+                self.save_normal_viewport_size(window);
             }
             self.type_filter_open = false;
             self.tag_filter_open = false;
@@ -238,9 +215,7 @@ impl QollectHudView {
             self.preview_sync_seq = self.preview_sync_seq.wrapping_add(1);
             let seq = self.preview_sync_seq;
             if sync_now {
-                self.synced_preview_text = next_preview_text.clone();
-                self.last_synced_preview_id = next_preview_id; crate::preview::highlighter::sync_preview_editor_language(&self.preview_textarea, &mut self.last_synced_preview_lang, self.snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()), cx);
-                self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_preview_text, window, cx));
+                self.apply_preview_editor_value(next_preview_id, next_preview_text, window, cx);
             } else {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(Duration::from_millis(45)).await;
@@ -256,15 +231,39 @@ impl QollectHudView {
         cx.notify();
     }
 
+    fn save_normal_viewport_size(&self, window: &Window) {
+        let vp = window.viewport_size();
+        let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+        if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
+            let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
+            let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
+            self.shell_host.update_target_logical_size(cw, ch);
+            self.presenter.update_ui_prefs_async(move |prefs| {
+                prefs.normal_width = Some(cw);
+                prefs.normal_height = Some(ch);
+            });
+        }
+    }
+
+    fn apply_preview_editor_value(&mut self, next_id: Option<String>, next_text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.synced_preview_text = next_text.clone();
+        self.last_synced_preview_id = next_id;
+        crate::preview::highlighter::sync_preview_editor_language(
+            &self.preview_textarea,
+            &mut self.last_synced_preview_lang,
+            self.snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()),
+            cx,
+        );
+        self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_text, window, cx));
+    }
+
     pub(super) fn sync_preview_textarea_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview_sync_seq = self.preview_sync_seq.wrapping_add(1);
         let loc = self.locale();
         let next_id = self.snapshot.preview.as_ref().map(|p| p.id.clone());
         let next_text = self.snapshot.preview.as_ref().map(|p| resolve_preview_display_text(p, loc)).unwrap_or_default();
         if next_text != self.synced_preview_text {
-            self.synced_preview_text = next_text.clone();
-            self.last_synced_preview_id = next_id; crate::preview::highlighter::sync_preview_editor_language(&self.preview_textarea, &mut self.last_synced_preview_lang, self.snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()), cx);
-            self.preview_textarea.update(cx, |ta, cx| ta.set_value(next_text, window, cx));
+            self.apply_preview_editor_value(next_id, next_text, window, cx);
         }
     }
 

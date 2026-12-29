@@ -146,85 +146,30 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
         if let Some(mono) = code_font {
             theme.mono_font_family = mono;
         }
-        if theme.is_dark() {
-            theme.colors.foreground = rgba_alpha(0xECECF0, 1.0);
-            theme.colors.muted_foreground = rgba_alpha(0x92929D, 1.0);
-            theme.colors.primary = rgba_alpha(0x0A84FF, 1.0);
-            theme.colors.primary_hover = rgba_alpha(0x409CFF, 1.0);
-            theme.colors.primary_active = rgba_alpha(0x0071E3, 1.0);
-            theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.button_primary = rgba_alpha(0x0A84FF, 1.0);
-            theme.colors.button_primary_hover = rgba_alpha(0x409CFF, 1.0);
-            theme.colors.button_primary_active = rgba_alpha(0x0071E3, 1.0);
-            theme.colors.button_primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.progress_bar = rgba_alpha(0x0A84FF, 1.0);
-            theme.colors.secondary = rgba_alpha(0xFFFFFF, 0.07);
-            theme.colors.secondary_hover = rgba_alpha(0xFFFFFF, 0.11);
-            theme.colors.secondary_active = rgba_alpha(0xFFFFFF, 0.15);
-            theme.colors.secondary_foreground = rgba_alpha(0xECECF0, 1.0);
-            theme.colors.button = rgba_alpha(0xFFFFFF, 0.07);
-            theme.colors.button_hover = rgba_alpha(0xFFFFFF, 0.11);
-            theme.colors.button_active = rgba_alpha(0xFFFFFF, 0.15);
-            theme.colors.button_foreground = rgba_alpha(0xECECF0, 1.0);
-            theme.colors.button_secondary = rgba_alpha(0xFFFFFF, 0.07);
-            theme.colors.button_secondary_hover = rgba_alpha(0xFFFFFF, 0.11);
-            theme.colors.button_secondary_active = rgba_alpha(0xFFFFFF, 0.15);
-            theme.colors.button_secondary_foreground = rgba_alpha(0xECECF0, 1.0);
-            theme.colors.muted = rgba_alpha(0xFFFFFF, 0.07);
-            theme.colors.danger = rgba_alpha(0xFF453A, 1.0);
-            theme.colors.danger_hover = rgba_alpha(0xFF6961, 1.0);
-            theme.colors.danger_active = rgba_alpha(0xD70015, 1.0);
-            theme.colors.danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.button_danger = rgba_alpha(0xFF453A, 1.0);
-            theme.colors.button_danger_hover = rgba_alpha(0xFF6961, 1.0);
-            theme.colors.button_danger_active = rgba_alpha(0xD70015, 1.0);
-            theme.colors.button_danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.switch = rgba_alpha(0x8E8E93, 0.35);
-            theme.colors.switch_thumb = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.ring = rgba_alpha(0x0A84FF, 0.38);
-            theme.colors.border = rgba_alpha(0xFFFFFF, 0.08);
-            theme.colors.input = rgba_alpha(0xFFFFFF, 0.10);
-            theme.colors.selection = rgba_alpha(0x0A84FF, 0.28);
+        let (fg_rgb, muted_rgb, pri, sec, dan, ring_a, border_a, input_a, sel_a) = if theme.is_dark() {
+            (0xECECF0, 0x92929D, (0x0A84FF, 0x409CFF, 0x0071E3), (0xFFFFFF, 0.07, 0.11, 0.15), (0xFF453A, 0xFF6961, 0xD70015), 0.38, 0.08, 0.10, 0.28)
         } else {
-            theme.colors.foreground = rgba_alpha(0x36363C, 1.0);
-            theme.colors.muted_foreground = rgba_alpha(0x6B6B75, 1.0);
-            theme.colors.primary = rgba_alpha(0x007AFF, 1.0);
-            theme.colors.primary_hover = rgba_alpha(0x0066D6, 1.0);
-            theme.colors.primary_active = rgba_alpha(0x0055B3, 1.0);
-            theme.colors.primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.button_primary = rgba_alpha(0x007AFF, 1.0);
-            theme.colors.button_primary_hover = rgba_alpha(0x0066D6, 1.0);
-            theme.colors.button_primary_active = rgba_alpha(0x0055B3, 1.0);
-            theme.colors.button_primary_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.progress_bar = rgba_alpha(0x007AFF, 1.0);
-            theme.colors.secondary = rgba_alpha(0x000000, 0.042);
-            theme.colors.secondary_hover = rgba_alpha(0x000000, 0.075);
-            theme.colors.secondary_active = rgba_alpha(0x000000, 0.11);
-            theme.colors.secondary_foreground = rgba_alpha(0x36363C, 1.0);
-            theme.colors.button = rgba_alpha(0x000000, 0.042);
-            theme.colors.button_hover = rgba_alpha(0x000000, 0.075);
-            theme.colors.button_active = rgba_alpha(0x000000, 0.11);
-            theme.colors.button_foreground = rgba_alpha(0x36363C, 1.0);
-            theme.colors.button_secondary = rgba_alpha(0x000000, 0.042);
-            theme.colors.button_secondary_hover = rgba_alpha(0x000000, 0.075);
-            theme.colors.button_secondary_active = rgba_alpha(0x000000, 0.11);
-            theme.colors.button_secondary_foreground = rgba_alpha(0x36363C, 1.0);
-            theme.colors.muted = rgba_alpha(0x000000, 0.042);
-            theme.colors.danger = rgba_alpha(0xDC2626, 1.0);
-            theme.colors.danger_hover = rgba_alpha(0xB91C1C, 1.0);
-            theme.colors.danger_active = rgba_alpha(0x991B1B, 1.0);
-            theme.colors.danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.button_danger = rgba_alpha(0xDC2626, 1.0);
-            theme.colors.button_danger_hover = rgba_alpha(0xB91C1C, 1.0);
-            theme.colors.button_danger_active = rgba_alpha(0x991B1B, 1.0);
-            theme.colors.button_danger_foreground = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.switch = rgba_alpha(0x8E8E93, 0.35);
-            theme.colors.switch_thumb = rgba_alpha(0xFFFFFF, 1.0);
-            theme.colors.ring = rgba_alpha(0x007AFF, 0.25);
-            theme.colors.border = rgba_alpha(0x000000, 0.065);
-            theme.colors.input = rgba_alpha(0x000000, 0.075);
-            theme.colors.selection = rgba_alpha(0x007AFF, 0.16);
-        }
+            (0x36363C, 0x6B6B75, (0x007AFF, 0x0066D6, 0x0055B3), (0x000000, 0.042, 0.075, 0.11), (0xDC2626, 0xB91C1C, 0x991B1B), 0.25, 0.065, 0.075, 0.16)
+        };
+        let (fg, white) = (rgba_alpha(fg_rgb, 1.0), rgba_alpha(0xFFFFFF, 1.0));
+        let (p, ph, pa) = (rgba_alpha(pri.0, 1.0), rgba_alpha(pri.1, 1.0), rgba_alpha(pri.2, 1.0));
+        let (s, sh, sa) = (rgba_alpha(sec.0, sec.1), rgba_alpha(sec.0, sec.2), rgba_alpha(sec.0, sec.3));
+        let (d, dh, da) = (rgba_alpha(dan.0, 1.0), rgba_alpha(dan.1, 1.0), rgba_alpha(dan.2, 1.0));
+        let c = &mut theme.colors;
+        (c.foreground, c.secondary_foreground, c.button_foreground, c.button_secondary_foreground) = (fg, fg, fg, fg);
+        c.muted_foreground = rgba_alpha(muted_rgb, 1.0);
+        (c.primary, c.button_primary, c.progress_bar) = (p, p, p);
+        (c.primary_hover, c.button_primary_hover) = (ph, ph);
+        (c.primary_active, c.button_primary_active) = (pa, pa);
+        (c.primary_foreground, c.button_primary_foreground, c.danger_foreground, c.button_danger_foreground, c.switch_thumb) = (white, white, white, white, white);
+        (c.secondary, c.button, c.button_secondary, c.muted) = (s, s, s, s);
+        (c.secondary_hover, c.button_hover, c.button_secondary_hover) = (sh, sh, sh);
+        (c.secondary_active, c.button_active, c.button_secondary_active) = (sa, sa, sa);
+        (c.danger, c.button_danger) = (d, d);
+        (c.danger_hover, c.button_danger_hover) = (dh, dh);
+        (c.danger_active, c.button_danger_active) = (da, da);
+        c.switch = rgba_alpha(0x8E8E93, 0.35);
+        (c.ring, c.border, c.input, c.selection) = (rgba_alpha(pri.0, ring_a), rgba_alpha(sec.0, border_a), rgba_alpha(sec.0, input_a), rgba_alpha(pri.0, sel_a));
         // Keep gpui-component `Root`'s full-window square backdrop fully transparent so our
         // GPU-antialiased rounded HUD/Settings container never exposes opaque corner triangles.
         theme.colors.background = rgba_alpha(0x000000, 0.0);
@@ -512,6 +457,16 @@ pub enum QuickNoteThemeId { #[default] Default, Amber, Mint, Sky, Rose, Violet }
 
 impl QuickNoteThemeId {
     pub const ALL: [Self; 6] = [Self::Default, Self::Amber, Self::Mint, Self::Sky, Self::Rose, Self::Violet];
+    pub fn from_saved(raw: Option<&str>) -> Self {
+        match raw {
+            Some("amber") | Some("sand") => Self::Amber,
+            Some("mint") => Self::Mint,
+            Some("sky") => Self::Sky,
+            Some("rose") => Self::Rose,
+            Some("violet") => Self::Violet,
+            _ => Self::Default,
+        }
+    }
     pub fn id(self) -> &'static str {
         match self { Self::Default => "default", Self::Amber => "sand", Self::Mint => "mint", Self::Sky => "sky", Self::Rose => "rose", Self::Violet => "violet" }
     }

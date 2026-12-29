@@ -89,6 +89,20 @@ pub fn window_size_for_density(density: WindowDensity) -> (f32, f32) {
     }
 }
 
+pub fn resolve_hud_window_size(
+    density: WindowDensity,
+    normal_width: Option<f32>,
+    normal_height: Option<f32>,
+) -> (f32, f32) {
+    match density {
+        WindowDensity::Normal => (
+            normal_width.unwrap_or(480.0).clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
+            normal_height.unwrap_or(560.0).clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
+        ),
+        WindowDensity::Mini => window_size_for_density(WindowDensity::Mini),
+    }
+}
+
 /// Platform window/focus side-effect adapter invoked when `QollectPresenter` emits `ShellEffect`s.
 pub trait HudShellHost: Send + Sync + 'static {
     fn on_before_show_hud(&self) {}
@@ -177,11 +191,6 @@ impl NativeShellHost {
         hud_lifecycle_is_visible() && is_win32_hwnd_visible_or_unbound(self.native_hwnd())
     }
 
-    pub fn on_synced_shown_from_host(&self) {
-        self.visible.store(true, Ordering::SeqCst);
-        self.presenter.cancel_idle_memory_trim();
-    }
-
     pub fn on_synced_hidden_from_host(&self) {
         self.visible.store(false, Ordering::SeqCst);
         self.presenter.arm_idle_memory_trim();
@@ -190,18 +199,11 @@ impl NativeShellHost {
     /// Instantly surface the warm HUD near cursor via UI-thread Win32 APIs (zero synthetic Alt keys,
     /// zero async `window.resize()` race on Windows).
     pub fn show_window_near_cursor(&self, window: &mut Window, density: WindowDensity) {
-        self.on_synced_shown_from_host();
+        self.on_show_window();
         let vp = window.viewport_size();
-        let (default_w, default_h) = window_size_for_density(density);
         let (cur_w, cur_h) = (f32::from(vp.width), f32::from(vp.height));
-        let (win_w, win_h) = match density {
-            WindowDensity::Mini => window_size_for_density(WindowDensity::Mini),
-            WindowDensity::Normal if cur_w >= 290.0 && cur_h >= 340.0 => (
-                cur_w.clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
-                cur_h.clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
-            ),
-            WindowDensity::Normal => (default_w, default_h),
-        };
+        let valid = cur_w >= 290.0 && cur_h >= 340.0;
+        let (win_w, win_h) = resolve_hud_window_size(density, valid.then_some(cur_w), valid.then_some(cur_h));
         set_hud_target_logical_size(win_w.round() as i32, win_h.round() as i32);
         let _ = hud_lifecycle_explicit_show();
         #[cfg(not(target_os = "windows"))]
@@ -211,13 +213,6 @@ impl NativeShellHost {
             }
             window.activate_window();
         }
-    }
-
-    /// Hide the warm GPUI window to the system tray (`SW_HIDE`) and arm presenter-owned RAM trim.
-    pub fn hide_window_to_tray(self: &Arc<Self>, _synchronous_on_ui_thread: bool) {
-        self.visible.store(false, Ordering::SeqCst);
-        let _ = hud_lifecycle_explicit_hide();
-        self.presenter.arm_idle_memory_trim();
     }
 }
 
@@ -285,49 +280,6 @@ impl HudShellHost for NativeShellHost {
     }
 }
 
-/// Deterministic shell host recorder for headless `#[gpui_kit::test]` UI integration tests.
-pub struct RecordingShellHost {
-    visible: AtomicBool,
-    always_on_top: AtomicBool,
-    exit_requested: AtomicBool,
-    show_count: AtomicUsize,
-    hide_count: AtomicUsize,
-    auto_paste_count: AtomicUsize,
-}
-
-impl Default for RecordingShellHost {
-    fn default() -> Self {
-        Self {
-            visible: AtomicBool::new(true), always_on_top: AtomicBool::new(false),
-            exit_requested: AtomicBool::new(false), show_count: AtomicUsize::new(0),
-            hide_count: AtomicUsize::new(0), auto_paste_count: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl RecordingShellHost {
-    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
-    pub fn with_initial_visibility(visible: bool) -> Arc<Self> {
-        let host = Self::default();
-        host.visible.store(visible, Ordering::SeqCst);
-        Arc::new(host)
-    }
-    pub fn show_count(&self) -> usize { self.show_count.load(Ordering::SeqCst) }
-    pub fn hide_count(&self) -> usize { self.hide_count.load(Ordering::SeqCst) }
-    pub fn auto_paste_count(&self) -> usize { self.auto_paste_count.load(Ordering::SeqCst) }
-}
-
-impl HudShellHost for RecordingShellHost {
-    fn on_show_window(&self) { self.visible.store(true, Ordering::SeqCst); self.show_count.fetch_add(1, Ordering::SeqCst); }
-    fn on_hide_window(&self) { self.visible.store(false, Ordering::SeqCst); self.hide_count.fetch_add(1, Ordering::SeqCst); }
-    fn on_trigger_foreground_auto_paste(&self) { self.auto_paste_count.fetch_add(1, Ordering::SeqCst); }
-    fn set_always_on_top(&self, on: bool) { self.always_on_top.store(on, Ordering::SeqCst); }
-    fn is_always_on_top(&self) -> bool { self.always_on_top.load(Ordering::SeqCst) }
-    fn is_window_visible(&self) -> bool { self.visible.load(Ordering::SeqCst) }
-    fn is_exit_requested(&self) -> bool { self.exit_requested.load(Ordering::SeqCst) }
-    fn request_exit(&self) { self.exit_requested.store(true, Ordering::SeqCst); }
-}
-
 /// Wire a warm GPUI `QollectHudView` window to close-interception (`SW_HIDE` to tray) and
 /// foreground polling of `TrayDaemonEvent`s (`WM_HOTKEY` toggle, tray show/hide, density switch,
 /// pause/resume recording, and WAL-flushing quit).
@@ -362,18 +314,13 @@ pub fn attach_resident_daemon_coordinator(
     }
 
     let host_for_close = Arc::clone(&shell_host);
-    let native_for_close = native_host_opt.clone();
     let hud_for_close = hud.downgrade();
     let tray_for_close = tray_daemon.clone();
     window.on_window_should_close(cx, move |window, cx| {
         if host_for_close.is_exit_requested() {
             return true;
         }
-        if let Some(ref native_host) = native_for_close {
-            native_host.hide_window_to_tray(true);
-        } else {
-            host_for_close.on_hide_window();
-        }
+        host_for_close.on_hide_window();
         let _ = hud_for_close.update(cx, |view, cx| {
             view.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx);
         });
@@ -413,7 +360,7 @@ pub fn attach_resident_daemon_coordinator(
                         TrayDaemonEvent::SyncTray => true,
                         TrayDaemonEvent::HudShownSync { epoch } if epoch == hud_lifecycle_epoch() => {
                             update_hud(cx, &mut |e, w, cx| {
-                                if let Some(ref nh) = native_host_opt { nh.on_synced_shown_from_host(); } else { shell_host.on_show_window(); }
+                                shell_host.on_show_window();
                                 if let Some(h) = settings_handles.as_ref() { h.trigger_deferred_update_check_once(cx); }
                                 e.update(cx, |v, cx| { v.mark_shown_now(); v.focus_root(w, cx); v.dispatch_intent(PresenterAction::SetPanelVisible(true), w, cx); });
                             })
@@ -428,14 +375,14 @@ pub fn attach_resident_daemon_coordinator(
                         TrayDaemonEvent::ToggleHud => {
                             update_hud(cx, &mut |e, w, cx| {
                                 if shell_host.is_window_visible() {
-                                    hide_hud_on_ui_thread(&shell_host, native_host_opt.as_ref(), e, w, cx);
+                                    hide_hud_on_ui_thread(&shell_host, e, w, cx);
                                 } else {
                                     show_hud_on_ui_thread(&shell_host, native_host_opt.as_ref(), settings_handles.as_ref(), e, w, cx);
                                 }
                             })
                         }
                         TrayDaemonEvent::ShowHud => update_hud(cx, &mut |e, w, cx| show_hud_on_ui_thread(&shell_host, native_host_opt.as_ref(), settings_handles.as_ref(), e, w, cx)),
-                        TrayDaemonEvent::HideHud => update_hud(cx, &mut |e, w, cx| hide_hud_on_ui_thread(&shell_host, native_host_opt.as_ref(), e, w, cx)),
+                        TrayDaemonEvent::HideHud => update_hud(cx, &mut |e, w, cx| hide_hud_on_ui_thread(&shell_host, e, w, cx)),
                         TrayDaemonEvent::TogglePauseRecording => { presenter_for_sync.toggle_pause(); true }
                         TrayDaemonEvent::OpenSettings => { if let Some(ref h) = settings_handles { h.open_or_focus(cx); } true }
                         TrayDaemonEvent::QuitApp => {
@@ -500,10 +447,9 @@ fn show_hud_on_ui_thread(
 }
 
 fn hide_hud_on_ui_thread(
-    shell_host: &Arc<dyn HudShellHost>, native_host_opt: Option<&Arc<NativeShellHost>>,
-    hud: &Entity<QollectHudView>, window: &mut Window, cx: &mut App,
+    shell_host: &Arc<dyn HudShellHost>, hud: &Entity<QollectHudView>, window: &mut Window, cx: &mut App,
 ) {
     hud.update(cx, |v, cx| v.focus_root(window, cx));
-    if let Some(nh) = native_host_opt { nh.hide_window_to_tray(true); } else { shell_host.on_hide_window(); }
+    shell_host.on_hide_window();
     hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx));
 }

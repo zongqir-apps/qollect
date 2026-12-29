@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use qollect_core::repository::clipboard_repo::ClipboardRepository;
 use qollect_core::repository::config_repo::ConfigRepository;
 use qollect_presenter::{PresenterAction, PresenterEventBridge, QollectPresenter};
 
-use crate::host::RecordingShellHost;
+use crate::host::HudShellHost;
 use crate::hud_view::QollectHudView;
 use crate::keymap::register_hud_keybindings;
 
@@ -78,6 +79,48 @@ impl PlatformClipboard for RecordingClipboard {
         self.written.lock().clear();
         Ok(())
     }
+}
+
+/// Deterministic shell host recorder for headless `#[gpui_kit::test]` UI integration tests.
+pub(super) struct RecordingShellHost {
+    visible: AtomicBool,
+    always_on_top: AtomicBool,
+    exit_requested: AtomicBool,
+    show_count: AtomicUsize,
+    hide_count: AtomicUsize,
+    auto_paste_count: AtomicUsize,
+}
+
+impl Default for RecordingShellHost {
+    fn default() -> Self {
+        Self {
+            visible: AtomicBool::new(true), always_on_top: AtomicBool::new(false),
+            exit_requested: AtomicBool::new(false), show_count: AtomicUsize::new(0),
+            hide_count: AtomicUsize::new(0), auto_paste_count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl RecordingShellHost {
+    pub(super) fn with_initial_visibility(visible: bool) -> Arc<Self> {
+        let host = Self::default();
+        host.visible.store(visible, Ordering::SeqCst);
+        Arc::new(host)
+    }
+    pub(super) fn show_count(&self) -> usize { self.show_count.load(Ordering::SeqCst) }
+    pub(super) fn hide_count(&self) -> usize { self.hide_count.load(Ordering::SeqCst) }
+    pub(super) fn auto_paste_count(&self) -> usize { self.auto_paste_count.load(Ordering::SeqCst) }
+}
+
+impl HudShellHost for RecordingShellHost {
+    fn on_show_window(&self) { self.visible.store(true, Ordering::SeqCst); self.show_count.fetch_add(1, Ordering::SeqCst); }
+    fn on_hide_window(&self) { self.visible.store(false, Ordering::SeqCst); self.hide_count.fetch_add(1, Ordering::SeqCst); }
+    fn on_trigger_foreground_auto_paste(&self) { self.auto_paste_count.fetch_add(1, Ordering::SeqCst); }
+    fn set_always_on_top(&self, on: bool) { self.always_on_top.store(on, Ordering::SeqCst); }
+    fn is_always_on_top(&self) -> bool { self.always_on_top.load(Ordering::SeqCst) }
+    fn is_window_visible(&self) -> bool { self.visible.load(Ordering::SeqCst) }
+    fn is_exit_requested(&self) -> bool { self.exit_requested.load(Ordering::SeqCst) }
+    fn request_exit(&self) { self.exit_requested.store(true, Ordering::SeqCst); }
 }
 
 pub(super) struct UiTestRig {

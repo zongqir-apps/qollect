@@ -107,41 +107,42 @@ impl QollectHudView {
                                 Input::new(&self.search_input).id("hud-search-input").aria_label("Search clipboard history").appearance(false).bordered(false).cleanable(true).small().w_full()
                             })
                     })
-                    .child(
-                        div().id("tab-collection").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                            .when(is_collection, |d| d.border_1().border_color(palette.favorite_active_border()))
-                            .bg(if is_collection { palette.favorite_soft_bg } else { palette.transparent_bg() })
-                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(if is_collection { h.tip_back_history } else { h.tip_open_collection })).hover(|s| s.bg(palette.hover_pill_bg))
-                            .on_click(cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::ToggleSurfaceMode, window, cx)))
-                            .child(lucide_icon("star", ctrl_icon, if is_collection { palette.favorite_gold } else { palette.icon_muted })),
-                    )
+                    .child(self.render_search_bar_toggle(
+                        "tab-collection", "star",
+                        if is_collection { h.tip_back_history } else { h.tip_open_collection },
+                        is_collection, palette.favorite_soft_bg, palette.favorite_active_border(),
+                        if is_collection { palette.favorite_gold } else { palette.icon_muted },
+                        ctrl_h, ctrl_r, ctrl_icon, palette,
+                        cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::ToggleSurfaceMode, window, cx)),
+                    ))
                     .when(has_manual_tags || !self.snapshot.active_filter.selected_tags.is_empty(), |row| {
                         let tag_on = self.tag_filter_open || !self.snapshot.active_filter.selected_tags.is_empty();
-                        row.child(
-                            div().id("btn-tag-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                                .when(tag_on, |d| d.border_1().border_color(palette.accent_focus_border()))
-                                .bg(if tag_on { palette.accent_soft_bg } else { palette.transparent_bg() })
-                                .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_tag)).hover(|s| s.bg(palette.hover_pill_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tag_filter_open = !this.tag_filter_open;
-                                    if this.tag_filter_open { this.type_filter_open = false; } else { this.tag_filter_search_focused = false; }
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon("tag", ctrl_icon - 0.5, if tag_on { palette.accent } else { palette.icon_muted })),
-                        )
+                        row.child(self.render_search_bar_toggle(
+                            "btn-tag-filter-menu", "tag", h.tip_filter_tag,
+                            tag_on, palette.accent_soft_bg, palette.accent_focus_border(),
+                            if tag_on { palette.accent } else { palette.icon_muted },
+                            ctrl_h, ctrl_r, ctrl_icon - 0.5, palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.tag_filter_open = !this.tag_filter_open;
+                                if this.tag_filter_open { this.type_filter_open = false; } else { this.tag_filter_search_focused = false; }
+                                cx.notify();
+                            }),
+                        ))
                     })
-                    .child(
-                        div().id("btn-type-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
-                            .when(has_type_filter || self.type_filter_open, |d| d.border_1().border_color(palette.accent_focus_border()))
-                            .bg(if has_type_filter || self.type_filter_open { palette.accent_soft_bg } else { palette.transparent_bg() })
-                            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_type)).hover(|s| s.bg(palette.hover_pill_bg))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    .child({
+                        let type_on = has_type_filter || self.type_filter_open;
+                        self.render_search_bar_toggle(
+                            "btn-type-filter-menu", "layers", h.tip_filter_type,
+                            type_on, palette.accent_soft_bg, palette.accent_focus_border(),
+                            if type_on { palette.accent } else { palette.icon_muted },
+                            ctrl_h, ctrl_r, ctrl_icon, palette,
+                            cx.listener(|this, _, _, cx| {
                                 this.type_filter_open = !this.type_filter_open;
                                 if this.type_filter_open { this.tag_filter_open = false; this.tag_filter_search_focused = false; }
                                 cx.notify();
-                            }))
-                            .child(lucide_icon("layers", ctrl_icon, if has_type_filter || self.type_filter_open { palette.accent } else { palette.icon_muted })),
-                    ),
+                            }),
+                        )
+                    }),
             )
             .when_some(
                 extract_trailing_tag_prefix_with_known_tags(
@@ -318,35 +319,35 @@ impl QollectHudView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_search_bar_toggle(
+        &self, id: &'static str, icon: &'static str, tip: &'static str, active: bool,
+        active_bg: Hsla, active_border: Hsla, icon_color: Hsla, ctrl_h: f32, ctrl_r: f32, icon_px: f32,
+        palette: &MacHudPalette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui_kit::AnyElement {
+        div().id(id).test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
+            .when(active, |d| d.border_1().border_color(active_border))
+            .bg(if active { active_bg } else { palette.transparent_bg() })
+            .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(tip))
+            .hover(|s| s.bg(palette.hover_pill_bg)).on_click(on_click)
+            .child(lucide_icon(icon, icon_px, icon_color)).into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_icon_btn_sized_bg(
-        &self,
-        id: impl Into<ElementId>,
-        icon: &'static str,
-        tip: impl Into<String>,
-        active: bool,
-        active_bg: Hsla,
-        icon_color: Hsla,
-        compact: bool,
-        palette: &MacHudPalette,
+        &self, id: impl Into<ElementId>, icon: &'static str, tip: impl Into<String>, active: bool,
+        active_bg: Hsla, icon_color: Hsla, compact: bool, palette: &MacHudPalette,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui_kit::AnyElement {
         let (box_px, r_px, icon_px) = if compact { (22.0, RADIUS_SM, 11.5) } else { (26.0, RADIUS_MD, 13.0) };
         div().id(id).test_support().w(px(box_px)).h(px(box_px)).rounded(px(r_px)).flex().items_center().justify_center().cursor_pointer()
-            .tooltip(text_tooltip(tip))
-            .when(active, |el| el.bg(active_bg)).hover(|s| s.bg(palette.hover_pill_bg))
+            .tooltip(text_tooltip(tip)).when(active, |el| el.bg(active_bg)).hover(|s| s.bg(palette.hover_pill_bg))
             .on_click(on_click).child(lucide_icon(icon, icon_px, icon_color)).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_icon_btn_sized(
-        &self,
-        id: impl Into<ElementId>,
-        icon: &'static str,
-        tip: impl Into<String>,
-        active: bool,
-        icon_color: Hsla,
-        compact: bool,
-        palette: &MacHudPalette,
+        &self, id: impl Into<ElementId>, icon: &'static str, tip: impl Into<String>, active: bool,
+        icon_color: Hsla, compact: bool, palette: &MacHudPalette,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui_kit::AnyElement {
         self.render_icon_btn_sized_bg(id, icon, tip, active, palette.accent_soft_bg, icon_color, compact, palette, on_click)
@@ -354,14 +355,8 @@ impl QollectHudView {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_icon_btn_tip(
-        &self,
-        id: impl Into<ElementId>,
-        icon: &'static str,
-        tip: impl Into<String>,
-        active: bool,
-        icon_color: Hsla,
-        palette: &MacHudPalette,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        &self, id: impl Into<ElementId>, icon: &'static str, tip: impl Into<String>, active: bool,
+        icon_color: Hsla, palette: &MacHudPalette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui_kit::AnyElement {
         self.render_icon_btn_sized(id, icon, tip, active, icon_color, false, palette, on_click)
     }

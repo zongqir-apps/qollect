@@ -27,6 +27,21 @@ pub struct LightboxState {
     pub drag_origin: Option<(f32, f32, f32, f32)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightboxLocalOutcome {
+    Ignored,
+    Updated,
+    Unhandled,
+}
+
+fn stage_bounds(vp_w: f32, vp_h: f32, zoom: f32) -> (f32, f32, f32, f32) {
+    let base_w = (vp_w - 40.0).max(260.0);
+    let base_h = (vp_h - 120.0).max(220.0);
+    let stage_w = (base_w * zoom).clamp(180.0, 3200.0);
+    let stage_h = (base_h * zoom).clamp(160.0, 2800.0);
+    (base_w, base_h, stage_w, stage_h)
+}
+
 impl LightboxState {
     pub fn new(item_id: String, image_path: String) -> Self {
         Self { item_id, image_path, zoom: 1.0, pan_x: 0.0, pan_y: 0.0, drag_origin: None }
@@ -46,6 +61,39 @@ impl LightboxState {
         let my = max_y.max(0.0);
         self.pan_x = self.pan_x.clamp(-mx, mx);
         self.pan_y = self.pan_y.clamp(-my, my);
+    }
+
+    pub fn apply_local_event(&mut self, ev: LightboxEvent, vp_w: f32, vp_h: f32) -> LightboxLocalOutcome {
+        match ev {
+            LightboxEvent::ZoomIn => self.adjust_zoom(0.25),
+            LightboxEvent::ZoomOut => self.adjust_zoom(-0.25),
+            LightboxEvent::ZoomReset => { self.zoom = 1.0; self.pan_x = 0.0; self.pan_y = 0.0; }
+            LightboxEvent::DoubleClickZoom => self.toggle_double_zoom(),
+            LightboxEvent::DragStart(x, y) => {
+                if self.zoom <= 1.0 { return LightboxLocalOutcome::Ignored; }
+                self.drag_origin = Some((x, y, self.pan_x, self.pan_y));
+            }
+            LightboxEvent::DragMove(x, y) => {
+                if self.zoom <= 1.0 {
+                    self.drag_origin = None;
+                    return LightboxLocalOutcome::Ignored;
+                }
+                let Some((ox, oy, px0, py0)) = self.drag_origin else {
+                    return LightboxLocalOutcome::Ignored;
+                };
+                let (base_w, base_h, stage_w, stage_h) = stage_bounds(vp_w, vp_h, self.zoom);
+                self.pan_x = px0 + (x - ox);
+                self.pan_y = py0 + (y - oy);
+                self.clamp_pan((stage_w - base_w) * 0.5, (stage_h - base_h) * 0.5);
+            }
+            LightboxEvent::DragEnd => {
+                if self.drag_origin.take().is_none() { return LightboxLocalOutcome::Ignored; }
+            }
+            LightboxEvent::Close | LightboxEvent::RevealInFolder | LightboxEvent::SaveCopy => {
+                return LightboxLocalOutcome::Unhandled;
+            }
+        }
+        LightboxLocalOutcome::Updated
     }
 }
 
@@ -78,10 +126,7 @@ where
 {
     let h = qollect_presenter::hud_text(locale);
     let vp = window.viewport_size();
-    let base_w = (f32::from(vp.width) - 40.0).max(260.0);
-    let base_h = (f32::from(vp.height) - 120.0).max(220.0);
-    let stage_w = (base_w * lb.zoom).clamp(180.0, 3200.0);
-    let stage_h = (base_h * lb.zoom).clamp(160.0, 2800.0);
+    let (_, _, stage_w, stage_h) = stage_bounds(f32::from(vp.width), f32::from(vp.height), lb.zoom);
     let (backdrop_bg, pbg, phov, pborder, fg) = palette.lightbox_palette();
 
     let bar_btn = |id: &'static str, icon: &'static str, label: Option<&'static str>, ev: LightboxEvent, cb: F, cx: &mut Context<V>| -> AnyElement {
