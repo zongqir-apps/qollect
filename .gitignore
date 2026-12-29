@@ -48,7 +48,6 @@ release-artifacts/
 
 # AI tool configs
 CLAUDE.md
-AGENTS.md
 todo.md
 TODO.txt
 output/playwright/current/
