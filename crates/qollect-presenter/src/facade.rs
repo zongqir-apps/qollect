@@ -75,6 +75,18 @@ impl QollectPresenter {
         .map_err(PresenterError::internal)?
     }
 
+    pub async fn upload_share_item_async(
+        self: &Arc<Self>,
+        item_id: String,
+    ) -> PresenterResult<PreparedShareModal> {
+        let presenter = Arc::clone(self);
+        qollect_core::async_rt::run_on_tokio(
+            async move { presenter.upload_share_item(&item_id).await },
+        )
+        .await
+        .map_err(PresenterError::internal)?
+    }
+
     pub async fn copy_plain_text_async(self: &Arc<Self>, text: String) -> PresenterResult<()> {
         let mgr = Arc::clone(self.manager());
         qollect_core::async_rt::run_on_tokio(async move {

@@ -138,33 +138,26 @@ impl QollectHudView {
         let presenter = Arc::clone(&self.presenter);
         self.run_tokio_bg(window, cx, async move { presenter.prepare_share_modal_async(item_id).await }, move |view, res, _, cx| {
             let loc = view.locale();
-            let Some(modal) = view.share_modal.as_mut().filter(|m| m.seq == seq) else { return };
-            modal.phase = match res {
-                Ok(PreparedShareModal { qr_png_bytes, text }) => ShareModalPhase::LocalQr {
-                    qr_image: ShareModalState::make_png_image(qr_png_bytes), text,
-                },
-                Err(err) => ShareModalPhase::Error { message: err.localized(loc) },
-            };
-            cx.notify();
+            if let Some(modal) = view.share_modal.as_mut().filter(|m| m.seq == seq) {
+                modal.phase = ShareModalState::phase_from_prepared(res, loc); cx.notify();
+            }
         });
     }
 
     pub(super) fn handle_share_modal_event(&mut self, ev: ShareModalEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            ShareModalEvent::Close => {
+            ShareModalEvent::Close => { self.share_seq = self.share_seq.wrapping_add(1); self.share_modal = None; self.focus_root(window, cx); cx.notify(); }
+            ShareModalEvent::OpenSettings => { self.share_seq = self.share_seq.wrapping_add(1); self.share_modal = None; if let Some(ref h) = self.settings_handles { h.open_or_focus(cx); } cx.notify(); }
+            ShareModalEvent::CopyPayload => { if let Some((val, msg)) = self.share_modal.as_ref().and_then(|m| m.copy_payload(self.locale())) { self.copy_text_with_toast(val, msg, window, cx); } }
+            ShareModalEvent::ConfirmCloudUpload => {
+                let Some(modal) = self.share_modal.as_mut() else { return };
                 self.share_seq = self.share_seq.wrapping_add(1);
-                self.share_modal = None;
-                self.focus_root(window, cx);
-                cx.notify();
-            }
-            ShareModalEvent::CopyPayload => {
-                let payload = self.share_modal.as_ref().and_then(|m| match &m.phase {
-                    ShareModalPhase::LocalQr { text, .. } => Some((text.clone(), hud_text(self.locale()).toast_share_text_copied)),
-                    _ => None,
+                let (seq, item_id, presenter) = (self.share_seq, modal.item_id.clone(), Arc::clone(&self.presenter));
+                modal.seq = seq; modal.phase = ShareModalPhase::Uploading; cx.notify();
+                self.run_tokio_bg(window, cx, async move { presenter.upload_share_item_async(item_id).await }, move |view, res, _, cx| {
+                    let loc = view.locale();
+                    if let Some(m) = view.share_modal.as_mut().filter(|m| m.seq == seq) { m.phase = ShareModalState::phase_from_prepared(res, loc); cx.notify(); }
                 });
-                if let Some((val, msg)) = payload {
-                    self.copy_text_with_toast(val, msg, window, cx);
-                }
             }
         }
     }

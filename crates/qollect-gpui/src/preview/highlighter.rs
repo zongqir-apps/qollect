@@ -64,13 +64,22 @@ impl InputHighlighter for LiteCodeHighlighter {
     }
     fn styles(&self, range: &Range<usize>, resolver: &dyn HighlightStyleResolver) -> Vec<(Range<usize>, HighlightStyle)> {
         if range.start >= range.end { return Vec::new(); }
+        let is_dark = resolver.style("string").and_then(|s| s.color).is_some_and(|c| c.l > 0.50);
         let (mut out, mut cursor) = (Vec::new(), range.start);
         let first_idx = self.tokens.partition_point(|(r, _)| r.end <= range.start);
         for (tok_range, name) in &self.tokens[first_idx..] {
             if tok_range.start >= range.end { break; }
             let (s, e) = (tok_range.start.max(cursor), tok_range.end.min(range.end));
             if s > cursor { out.push((cursor..s, HighlightStyle::default())); }
-            if e > s { out.push((s..e, resolver.style(name).unwrap_or_default())); cursor = e; }
+            if e > s {
+                let style = if is_dark {
+                    resolver.style(name).unwrap_or_default()
+                } else {
+                    crate::theme::light_syntax_highlight_style(name).or_else(|| resolver.style(name)).unwrap_or_default()
+                };
+                out.push((s..e, style));
+                cursor = e;
+            }
         }
         if cursor < range.end { out.push((cursor..range.end, HighlightStyle::default())); }
         out
@@ -321,5 +330,60 @@ mod tests {
         assert!(r_toks.iter().any(|(_, k)| *k == "number"));
         assert!(r_toks.iter().any(|(_, k)| *k == "string"));
         assert_full_non_overlapping_coverage(rust, LangKind::GenericSlash, 0..rust.len());
+    }
+
+    #[test]
+    fn light_theme_calibrates_syntax_colors_while_dark_preserves_resolver() {
+        struct ModeResolver { dark: bool }
+        impl HighlightStyleResolver for ModeResolver {
+            fn style(&self, name: &str) -> Option<HighlightStyle> {
+                let hex = if self.dark {
+                    match name {
+                        "string" => 0xA3E09F,
+                        "boolean" => 0xCC9E00,
+                        "number" => 0xCC9E00,
+                        "property" => 0xECECF0,
+                        _ => 0xB3C5F3,
+                    }
+                } else {
+                    match name {
+                        "string" => 0x036A07,
+                        "boolean" => 0xD21F07,
+                        "number" => 0x0433FF,
+                        "property" => 0x111111,
+                        _ => 0x0433FF,
+                    }
+                };
+                Some(HighlightStyle {
+                    color: Some(crate::theme::rgba_alpha(hex, 1.0)),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let json = r#"{"ok": true, "n": 42, "s": "hi"}"#;
+        let h = LiteCodeHighlighter {
+            lang: SharedString::from("json"),
+            kind: LangKind::Json,
+            tokens: tokenize_bounded(json, LangKind::Json),
+        };
+
+        let light_runs = h.styles(&(0..json.len()), &ModeResolver { dark: false });
+        let dark_runs = h.styles(&(0..json.len()), &ModeResolver { dark: true });
+
+        let color_of = |runs: &[(Range<usize>, HighlightStyle)], needle: &str| {
+            let start = json.find(needle).unwrap();
+            runs.iter().find(|(r, _)| r.start == start).and_then(|(_, st)| st.color)
+        };
+
+        assert_eq!(color_of(&light_runs, "\"ok\""), Some(crate::theme::rgba_alpha(0x36363C, 1.0)));
+        assert_eq!(color_of(&light_runs, "true"), Some(crate::theme::rgba_alpha(0x9A5B25, 1.0)));
+        assert_eq!(color_of(&light_runs, "42"), Some(crate::theme::rgba_alpha(0x2B6CB0, 1.0)));
+        assert_eq!(color_of(&light_runs, "\"hi\""), Some(crate::theme::rgba_alpha(0x2E7D5B, 1.0)));
+
+        assert_eq!(color_of(&dark_runs, "\"ok\""), Some(crate::theme::rgba_alpha(0xECECF0, 1.0)));
+        assert_eq!(color_of(&dark_runs, "true"), Some(crate::theme::rgba_alpha(0xCC9E00, 1.0)));
+        assert_eq!(color_of(&dark_runs, "42"), Some(crate::theme::rgba_alpha(0xCC9E00, 1.0)));
+        assert_eq!(color_of(&dark_runs, "\"hi\""), Some(crate::theme::rgba_alpha(0xA3E09F, 1.0)));
     }
 }

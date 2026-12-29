@@ -30,11 +30,12 @@ pub enum ErrorMessageKey {
     CopyFailed,
     StartupInitFailed,
     SerializationFailed,
+    ShareRelayNotConfigured,
 }
 
 impl ErrorMessageKey {
     #[cfg(test)]
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::ItemNotFound,
         Self::ItemMissingOrDeleted,
         Self::ReadOriginalFailed,
@@ -63,6 +64,7 @@ impl ErrorMessageKey {
         Self::CopyFailed,
         Self::StartupInitFailed,
         Self::SerializationFailed,
+        Self::ShareRelayNotConfigured,
     ];
 }
 
@@ -152,6 +154,12 @@ pub fn format_error(locale: Locale, key: ErrorMessageKey, detail: Option<&str>) 
         (ErrorMessageKey::StartupInitFailed, Locale::EnUs) => "Failed to initialize application",
         (ErrorMessageKey::SerializationFailed, Locale::ZhCn) => "数据序列化失败",
         (ErrorMessageKey::SerializationFailed, Locale::EnUs) => "Failed to serialize data",
+        (ErrorMessageKey::ShareRelayNotConfigured, Locale::ZhCn) => {
+            "超过 450 字节或媒体内容需通过自托管加密中继分享；请在「设置 → 集成与识别」配置中继地址与可选 Token"
+        }
+        (ErrorMessageKey::ShareRelayNotConfigured, Locale::EnUs) => {
+            "Payloads over 450 bytes or media require a self-hosted E2EE share relay. Configure it in Settings → Integrations."
+        }
     };
 
     match detail.map(str::trim).filter(|s| !s.is_empty()) {

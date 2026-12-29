@@ -123,6 +123,17 @@ impl AiProviderKind {
         self.to_core("").default_model()
     }
 
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::SiliconFlow => "https://api.siliconflow.cn/v1",
+            Self::Volcano => "https://ark.cn-beijing.volces.com/api/v3",
+            Self::Alibaba => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Self::OpenAI => "https://api.openai.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
+            Self::Custom => "",
+        }
+    }
+
     fn from_core(provider: &AIProvider) -> Self {
         match provider {
             AIProvider::SiliconFlow => Self::SiliconFlow,
@@ -244,6 +255,20 @@ impl OcrEngineKind {
 pub struct OcrSettingsDto {
     pub enabled: bool,
     pub engine: OcrEngineKind,
+    pub ai_vision_base_url: String,
+    pub has_vision_api_key: bool,
+    pub ai_vision_model: String,
+    pub auto_ocr: bool,
+    pub language: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrSaveRequest {
+    pub enabled: bool,
+    pub engine: OcrEngineKind,
+    pub ai_vision_base_url: String,
+    pub ai_vision_api_key_input: String,
+    pub clear_vision_api_key: bool,
     pub ai_vision_model: String,
     pub auto_ocr: bool,
     pub language: String,
@@ -257,25 +282,11 @@ impl From<OcrConfig> for OcrSettingsDto {
                 OcrEngineMode::Native => OcrEngineKind::Native,
                 OcrEngineMode::AiVision => OcrEngineKind::AiVision,
             },
+            ai_vision_base_url: c.ai_vision_base_url.unwrap_or_default(),
+            has_vision_api_key: c.ai_vision_api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
             ai_vision_model: c.ai_vision_model.unwrap_or_default(),
             auto_ocr: c.auto_ocr,
             language: c.language,
-        }
-    }
-}
-
-impl From<&OcrSettingsDto> for OcrConfig {
-    fn from(d: &OcrSettingsDto) -> Self {
-        let model = d.ai_vision_model.trim();
-        Self {
-            enabled: d.enabled,
-            engine: match d.engine {
-                OcrEngineKind::Native => OcrEngineMode::Native,
-                OcrEngineKind::AiVision => OcrEngineMode::AiVision,
-            },
-            ai_vision_model: (!model.is_empty()).then(|| model.to_string()),
-            auto_ocr: d.auto_ocr,
-            language: d.language.clone(),
         }
     }
 }
@@ -387,13 +398,14 @@ pub struct SettingsSnapshot {
     pub ai: AiSettingsDto,
     pub ocr: OcrSettingsDto,
     pub collector: CollectorSettingsDto,
+    pub share_relay: crate::share_settings::ShareRelaySettingsDto,
     pub storage: StorageSummaryDto,
 }
 
 /// Framework-agnostic Settings controller backed by `QollectPresenter`.
 #[derive(Clone)]
 pub struct SettingsPresenter {
-    presenter: Arc<QollectPresenter>,
+    pub(crate) presenter: Arc<QollectPresenter>,
 }
 
 impl SettingsPresenter {
@@ -420,6 +432,7 @@ impl SettingsPresenter {
             let ai = mgr.load_ai_config().await.unwrap_or_default();
             let ocr = mgr.load_ocr_config().await.unwrap_or_default();
             let collector = mgr.load_collector_config().await.unwrap_or_default();
+            let share_relay = mgr.load_share_relay_config().await.unwrap_or_default();
             let (active_count, db_bytes) = mgr.get_storage_summary().await;
             SettingsSnapshot {
                 general: GeneralSettingsDto::from(general),
@@ -428,6 +441,7 @@ impl SettingsPresenter {
                 ai: AiSettingsDto::from_core(&ai),
                 ocr: OcrSettingsDto::from(ocr),
                 collector: CollectorSettingsDto::from_core(&collector),
+                share_relay: crate::share_settings::ShareRelaySettingsDto::from_core(&share_relay),
                 storage: StorageSummaryDto {
                     active_count,
                     db_bytes,
@@ -646,27 +660,51 @@ impl SettingsPresenter {
 
     pub async fn save_or_test_ocr_async(
         &self,
-        dto: OcrSettingsDto,
+        req: OcrSaveRequest,
         test_only: bool,
     ) -> crate::error::PresenterResult<(OcrSettingsDto, String)> {
         let locale = crate::i18n::Locale::from_tag(&self.presenter.snapshot().language);
-        let cfg = OcrConfig::from(&dto);
         let mgr = Arc::clone(self.presenter.manager());
         qollect_core::async_rt::run_on_tokio(async move {
+            let stored = mgr.load_ocr_config().await.unwrap_or_default();
+            let raw_url = req.ai_vision_base_url.trim();
+            let ai_vision_base_url = if raw_url.is_empty() {
+                None
+            } else {
+                Some(
+                    qollect_core::ai::validate_ai_base_url(raw_url)
+                        .map_err(|e| crate::error::PresenterError::validation_detail(crate::i18n::errors::ErrorMessageKey::InvalidInput, e))?,
+                )
+            };
+            let ai_vision_api_key = if req.clear_vision_api_key {
+                None
+            } else {
+                let raw_key = req.ai_vision_api_key_input.trim();
+                if raw_key.is_empty() || raw_key == SECRET_MASK_SENTINEL {
+                    stored.ai_vision_api_key.filter(|k| !k.trim().is_empty())
+                } else {
+                    Some(raw_key.to_string())
+                }
+            };
+            let raw_model = req.ai_vision_model.trim();
+            let cfg = OcrConfig {
+                enabled: req.enabled,
+                engine: match req.engine {
+                    OcrEngineKind::Native => OcrEngineMode::Native,
+                    OcrEngineKind::AiVision => OcrEngineMode::AiVision,
+                },
+                ai_vision_base_url,
+                ai_vision_api_key,
+                ai_vision_model: (!raw_model.is_empty()).then(|| raw_model.to_string()),
+                auto_ocr: req.auto_ocr,
+                language: req.language,
+            };
             if test_only {
-                let msg = mgr
-                    .test_ocr_config_async(&cfg)
-                    .await
-                    .map_err(crate::error::PresenterError::internal)?;
+                let msg = mgr.test_ocr_config_async(&cfg).await.map_err(crate::error::PresenterError::internal)?;
                 Ok((OcrSettingsDto::from(cfg), msg))
             } else {
-                mgr.save_ocr_config(&cfg)
-                    .await
-                    .map_err(crate::error::PresenterError::storage)?;
-                Ok((
-                    OcrSettingsDto::from(cfg),
-                    crate::i18n::settings::settings_text(locale).ocr_saved_ok.to_string(),
-                ))
+                mgr.save_ocr_config(&cfg).await.map_err(crate::error::PresenterError::storage)?;
+                Ok((OcrSettingsDto::from(cfg), crate::i18n::settings::settings_text(locale).ocr_saved_ok.to_string()))
             }
         })
         .await
@@ -1283,9 +1321,12 @@ mod tests {
 
             let (saved_ocr, _) = settings
                 .save_or_test_ocr_async(
-                    OcrSettingsDto {
+                    OcrSaveRequest {
                         enabled: true,
                         engine: OcrEngineKind::AiVision,
+                        ai_vision_base_url: "https://api.siliconflow.cn/v1/".to_string(),
+                        ai_vision_api_key_input: "sk-ocr-secret".to_string(),
+                        clear_vision_api_key: false,
                         ai_vision_model: "gpt-4o".to_string(),
                         auto_ocr: true,
                         language: "chi_sim+eng".to_string(),
@@ -1295,12 +1336,35 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(saved_ocr.engine, OcrEngineKind::AiVision);
+            assert_eq!(saved_ocr.ai_vision_base_url, "https://api.siliconflow.cn/v1");
+            assert!(saved_ocr.has_vision_api_key);
             assert_eq!(saved_ocr.ai_vision_model, "gpt-4o");
+
+            // Blank / masked API key preserves stored secret
+            let (kept_ocr, _) = settings
+                .save_or_test_ocr_async(
+                    OcrSaveRequest {
+                        enabled: true,
+                        engine: OcrEngineKind::AiVision,
+                        ai_vision_base_url: "https://api.siliconflow.cn/v1".to_string(),
+                        ai_vision_api_key_input: SECRET_MASK_SENTINEL.to_string(),
+                        clear_vision_api_key: false,
+                        ai_vision_model: "Qwen/Qwen3-VL-32B-Instruct".to_string(),
+                        auto_ocr: true,
+                        language: "chi_sim+eng".to_string(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(kept_ocr.has_vision_api_key);
         });
 
         let reloaded = settings.load_snapshot_sync().ocr;
         assert_eq!(reloaded.engine, OcrEngineKind::AiVision);
-        assert_eq!(reloaded.ai_vision_model, "gpt-4o");
+        assert_eq!(reloaded.ai_vision_base_url, "https://api.siliconflow.cn/v1");
+        assert!(reloaded.has_vision_api_key);
+        assert_eq!(reloaded.ai_vision_model, "Qwen/Qwen3-VL-32B-Instruct");
 
         rt.block_on(async {
             // Updating AI config rebuilds the cached AI Vision OCR service cleanly.

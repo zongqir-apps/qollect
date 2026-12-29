@@ -9,7 +9,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, MouseButton, MouseDownEvent, Pixels, Point,
-    Window, div, ease_out_quint, px,
+    TestSupportExt as _, Window, div, ease_out_quint, px,
 };
 use qollect_presenter::{CardViewModel, Locale, TransformRuleId, email_text, hud_text};
 
@@ -119,6 +119,7 @@ where
         let hover_bg = if danger { palette.danger_hover_bg } else { palette.hover_pill_bg };
         h_flex()
             .id(id)
+            .test_support()
             .w_full()
             .h(px(30.))
             .px(px(10.))
@@ -201,8 +202,8 @@ where
         rows.push(make_row("ctx-note".into(), "sticky-note", h.ctx_edit_note.into(), Some("F2"), false, ContextMenuCommand::EditNote, menu.clone(), &on_command, cx));
         if is_text_like {
             rows.push(make_row("ctx-edit".into(), "pencil", h.ctx_edit_raw.into(), None, false, ContextMenuCommand::EditContent, menu.clone(), &on_command, cx));
-            rows.push(make_row("ctx-share".into(), "qr-code", h.ctx_share_qr.into(), None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
         }
+        rows.push(make_row("ctx-share".into(), "qr-code", h.ctx_share_qr.into(), None, false, ContextMenuCommand::Share, menu.clone(), &on_command, cx));
         rows.push(make_row("ctx-email".into(), "mail", em.modal_title_send.into(), None, false, ContextMenuCommand::SendEmail, menu.clone(), &on_command, cx));
         if can_open {
             let open_label = if menu.item_type == "link" { h.tip_open_link } else { h.tip_open_file };

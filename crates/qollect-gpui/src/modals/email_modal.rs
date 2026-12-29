@@ -161,7 +161,7 @@ where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
     let primary_ev = if modal.config_mode { EmailModalEvent::SaveConfig } else { EmailModalEvent::SendNow };
     let body = if modal.config_mode {
         v_flex().w_full().gap(px(6.))
-            .child(h_flex().w_full().gap(px(6.)).child(div().flex_1().child(field_input_box(&modal.smtp_host, "em-host", None, p))).child(div().w(px(74.)).child(field_input_box(&modal.smtp_port, "em-port", None, p))))
+            .child(h_flex().w_full().min_w_0().gap(px(6.)).child(div().flex_1().min_w_0().child(field_input_box(&modal.smtp_host, "em-host", None, p))).child(div().w(px(74.)).flex_shrink_0().child(field_input_box(&modal.smtp_port, "em-port", None, p))))
             .child(field_input_box(&modal.from_address, "em-from", None, p)).child(field_input_box(&modal.username, "em-user", None, p))
             .child(field_input_box(&modal.password, "em-pass", None, p)).child(field_input_box(&modal.default_recipients, "em-def-recips", None, p))
             .child(h_flex().w_full().flex_wrap().gap(px(5.))

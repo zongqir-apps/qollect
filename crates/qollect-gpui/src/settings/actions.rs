@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::{Context, SharedString, Window};
 use parking_lot::Mutex;
 use qollect_presenter::{
-    AiSaveRequest, CollectorSaveRequest, UpdateCheckResult, UpdateDownloadProgress,
+    AiSaveRequest, CollectorSaveRequest, OcrSaveRequest, ShareRelaySaveRequest, UpdateCheckResult, UpdateDownloadProgress,
     build_merged_email_relay_config, i18n::settings as st_i18n, settings_text,
 };
 
@@ -206,16 +206,27 @@ impl SettingsWindowView {
         }).detach();
     }
 
-    pub(super) fn save_or_test_ocr(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut cfg = self.ocr.clone();
-        cfg.ai_vision_model = self.ocr_vision_model.read(cx).value().trim().to_string();
+    pub(super) fn save_or_test_ocr(&mut self, test_only: bool, clear_key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let req = OcrSaveRequest {
+            enabled: self.ocr.enabled,
+            engine: self.ocr.engine,
+            ai_vision_base_url: self.ocr_vision_url.read(cx).value().trim().to_string(),
+            ai_vision_api_key_input: self.ocr_vision_key.read(cx).value().to_string(),
+            clear_vision_api_key: clear_key,
+            ai_vision_model: self.ocr_vision_model.read(cx).value().trim().to_string(),
+            auto_ocr: self.ocr.auto_ocr,
+            language: self.ocr.language.clone(),
+        };
         let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_ocr_async(cfg, test_only).await;
+            let res = settings.save_or_test_ocr_async(req, test_only).await;
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok((saved, msg)) => {
                     if !test_only {
+                        let s = settings_text(view.locale());
+                        let ph = if saved.has_vision_api_key { s.ph_stored_secret } else { s.ph_ocr_vision_key };
                         view.ocr = saved;
+                        view.ocr_vision_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
                     }
                     view.show_toast(msg, window, cx);
                 }
@@ -252,6 +263,34 @@ impl SettingsWindowView {
                 Err(e) => {
                     let loc = view.locale();
                     view.show_error_toast(st_i18n::collector_action_failed(loc, &e.localized(loc)), window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn save_or_test_share_relay(&mut self, test_only: bool, clear_token: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let req = ShareRelaySaveRequest {
+            enabled: self.share_relay.enabled,
+            endpoint_input: self.share_endpoint.read(cx).value().to_string(),
+            token_input: self.share_token.read(cx).value().to_string(),
+            clear_token,
+        };
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = settings.save_or_test_share_relay_async(req, test_only).await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok((saved, msg)) => {
+                    if !test_only {
+                        let s = settings_text(view.locale());
+                        let ph = if saved.has_token { s.ph_stored_secret } else { "Bearer Token" };
+                        view.share_relay = saved;
+                        view.share_token.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
+                    }
+                    view.show_toast(msg, window, cx);
+                }
+                Err(e) => {
+                    let loc = view.locale();
+                    view.show_error_toast(st_i18n::share_relay_action_failed(loc, &e.localized(loc)), window, cx);
                 }
             });
         }).detach();

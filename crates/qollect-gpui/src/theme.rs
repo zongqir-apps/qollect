@@ -9,7 +9,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, BoxShadow, Div, ElementId, Hsla, SharedString, Stateful, TestSupportExt as _, Window, div, px, rgba};
+use gpui_kit::{App, BoxShadow, Div, ElementId, FontStyle, HighlightStyle, Hsla, SharedString, Stateful, TestSupportExt as _, Window, div, px, rgba};
 
 pub const MIN_GLASS_OPACITY: f32 = 0.40;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
@@ -407,7 +407,9 @@ impl MacHudPalette {
     pub fn search_highlight_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.28) } else { rgba_alpha(0x007AFF, 0.16) } }
     pub fn date_divider_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x8E8E96, 0.85) } else { rgba_alpha(0x6E6E77, 0.82) } }
     pub fn modal_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.46 } else { 0.20 }) }
-    pub fn drawer_strip_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.28 } else { 0.08 }) }
+    pub fn drawer_strip_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.38 } else { 0.18 }) }
+    pub fn segmented_active_bg(&self) -> Hsla { rgba_alpha(if self.is_dark { 0x32323A } else { 0xFFFFFF }, 1.0) }
+    pub fn segmented_active_shadows(&self) -> Vec<BoxShadow> { if self.is_dark { vec![BoxShadow::new(px(0.), px(1.), rgba_alpha(0x000000, 0.28)).blur_radius(px(2.)), BoxShadow::new(px(0.), px(1.), rgba_alpha(0xFFFFFF, 0.10)).inset()] } else { vec![BoxShadow::new(px(0.), px(1.), rgba_alpha(0x000000, 0.08)).blur_radius(px(2.))] } }
     pub fn accent_focus_border(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.42) } else { rgba_alpha(0x007AFF, 0.36) } }
     pub fn favorite_active_border(&self) -> Hsla { if self.is_dark { rgba_alpha(0xF5A623, 0.36) } else { rgba_alpha(0xD97706, 0.34) } }
     pub fn thumb_inner_border(&self) -> Hsla { if self.is_dark { rgba_alpha(0xFFFFFF, 0.11) } else { rgba_alpha(0x000000, 0.075) } }
@@ -485,6 +487,17 @@ impl MacHudPalette {
 
 fn mineral_tint_rgb(bg_id: Option<&str>) -> Option<u32> {
     match bg_id? { "amber" | "sand" => Some(0xC4A97D), "mint" => Some(0x6F9B82), "sky" => Some(0x6B8EB5), "rose" => Some(0xB87D7B), "violet" => Some(0x8A7FA8), _ => None }
+}
+
+/// Calm light-mode syntax palette aligned with Qollect's neutral paper UI (no screaming red/blue).
+pub fn light_syntax_highlight_style(name: &str) -> Option<HighlightStyle> {
+    let (color, font_style) = match name {
+        "property" => (0x36363C, None), "string" => (0x2E7D5B, None), "number" => (0x2B6CB0, None),
+        "boolean" | "constant" => (0x9A5B25, None), "keyword" | "tag" => (0x6D5BD0, None),
+        "attribute" | "variable" => (0x475569, None), "comment" => (0x86868F, Some(FontStyle::Italic)),
+        _ => return None,
+    };
+    Some(HighlightStyle { color: Some(rgba_alpha(color, 1.0)), font_style, ..Default::default() })
 }
 
 /// Unified 6-color low-saturation mineral paper palette shared by card tints and QuickNote.

@@ -167,6 +167,13 @@ pub struct HudText {
     pub share_offline_hint: &'static str,
     pub share_copy_text: &'static str,
     pub share_title: &'static str,
+    pub share_cloud_confirm_desc: &'static str,
+    pub share_cloud_btn_upload: &'static str,
+    pub share_cloud_btn_cancel: &'static str,
+    pub share_cloud_uploading: &'static str,
+    pub share_cloud_copy_link: &'static str,
+    pub share_open_settings: &'static str,
+    pub toast_share_link_copied: &'static str,
     pub ph_tag_batch: &'static str,
     pub ph_tag_single: &'static str,
     pub tag_title_single: &'static str,
@@ -321,10 +328,17 @@ pub static HUD_ZH: HudText = HudText {
     ms_batch_del_confirm: "再点确认批量删除",
     ms_batch_del: "批量删除 (Del)",
     ms_clear_sel: "取消多选 (Esc)",
-    share_generating: "正在生成离线二维码...",
+    share_generating: "正在准备二维码...",
     share_offline_hint: "纯本地离线生成，内容不经过任何服务器",
     share_copy_text: "复制文本",
-    share_title: "离线二维码分享",
+    share_title: "二维码分享",
+    share_cloud_confirm_desc: "内容超过 450 字节或为图片/文件。确认后将在本地 AES-256-GCM 加密，仅密文上传至你的自托管中继；解密密钥仅存在于二维码 # 片段中。",
+    share_cloud_btn_upload: "加密上传",
+    share_cloud_btn_cancel: "取消",
+    share_cloud_uploading: "正在本地加密并上传至中继...",
+    share_cloud_copy_link: "复制链接",
+    share_open_settings: "前往设置配置中继",
+    toast_share_link_copied: "已复制加密分享链接",
     ph_tag_batch: "输入要追加的标签（保留原有标签）...",
     ph_tag_single: "输入或点选标签，Enter 添加...",
     tag_title_single: "标签",
@@ -479,10 +493,17 @@ pub static HUD_EN: HudText = HudText {
     ms_batch_del_confirm: "Click again to delete",
     ms_batch_del: "Delete Selected (Del)",
     ms_clear_sel: "Clear Selection (Esc)",
-    share_generating: "Generating offline QR...",
+    share_generating: "Preparing QR code...",
     share_offline_hint: "Generated locally; content never leaves your device",
     share_copy_text: "Copy Text",
-    share_title: "Offline QR Share",
+    share_title: "QR Share",
+    share_cloud_confirm_desc: "This payload exceeds 450 bytes or is media. It will be AES-256-GCM encrypted locally before upload; the key stays strictly in the URL #fragment.",
+    share_cloud_btn_upload: "Encrypt & Upload",
+    share_cloud_btn_cancel: "Cancel",
+    share_cloud_uploading: "Encrypting locally and uploading...",
+    share_cloud_copy_link: "Copy Link",
+    share_open_settings: "Configure in Settings",
+    toast_share_link_copied: "Encrypted share link copied",
     ph_tag_batch: "Add tags (keeps existing)...",
     ph_tag_single: "Type or pick tag, Enter to add...",
     tag_title_single: "Tags",
@@ -619,47 +640,41 @@ pub fn preview_content_stats(locale: Locale, chars: usize, lines: usize) -> Stri
     }
 }
 
-pub fn titlebar_surface_status(
-    locale: Locale,
-    mode: SurfaceMode,
-    visible_count: usize,
-    filtered: bool,
-) -> String {
+pub fn share_cloud_ttl_hint(locale: Locale, ttl_seconds: u64) -> String {
+    let mins = (ttl_seconds / 60).max(1);
     match locale {
-        Locale::ZhCn => {
-            if filtered {
-                format!(
-                    "{} · {} 条",
-                    if mode == SurfaceMode::Collection { "收藏夹" } else { "筛选" },
-                    visible_count
-                )
-            } else if mode == SurfaceMode::Collection {
-                if visible_count > 0 {
-                    format!("收藏夹 · {visible_count}")
-                } else {
-                    "收藏夹".to_string()
-                }
-            } else {
-                "Qollect".to_string()
-            }
-        }
-        Locale::EnUs => {
-            if filtered {
-                format!(
-                    "{} · {}",
-                    if mode == SurfaceMode::Collection { "Favorites" } else { "Filtered" },
-                    visible_count
-                )
-            } else if mode == SurfaceMode::Collection {
-                if visible_count > 0 {
-                    format!("Favorites · {visible_count}")
-                } else {
-                    "Favorites".to_string()
-                }
-            } else {
-                "Qollect".to_string()
-            }
-        }
+        Locale::ZhCn => format!("端到端加密 · 约 {mins} 分钟后自动销毁"),
+        Locale::EnUs => format!("E2EE · auto-expires in ~{mins} min"),
+    }
+}
+
+pub fn share_relay_target_label(locale: Locale, endpoint: &str, bytes: usize) -> String {
+    let host = endpoint.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+    let size_label = format_share_size(bytes);
+    match locale {
+        Locale::ZhCn => format!("目标：{host} · {size_label}"),
+        Locale::EnUs => format!("Target: {host} · {size_label}"),
+    }
+}
+
+pub fn format_share_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn share_content_type_label(locale: Locale, content_type: &str) -> &'static str {
+    match (locale, content_type) {
+        (Locale::ZhCn, "image") => "图片",
+        (Locale::ZhCn, "file") => "文件",
+        (Locale::ZhCn, _) => "长文本",
+        (Locale::EnUs, "image") => "Image",
+        (Locale::EnUs, "file") => "File",
+        (Locale::EnUs, _) => "Long text",
     }
 }
 
@@ -875,6 +890,13 @@ impl HudText {
             ("share_offline_hint", self.share_offline_hint),
             ("share_copy_text", self.share_copy_text),
             ("share_title", self.share_title),
+            ("share_cloud_confirm_desc", self.share_cloud_confirm_desc),
+            ("share_cloud_btn_upload", self.share_cloud_btn_upload),
+            ("share_cloud_btn_cancel", self.share_cloud_btn_cancel),
+            ("share_cloud_uploading", self.share_cloud_uploading),
+            ("share_cloud_copy_link", self.share_cloud_copy_link),
+            ("share_open_settings", self.share_open_settings),
+            ("toast_share_link_copied", self.toast_share_link_copied),
             ("ph_tag_batch", self.ph_tag_batch),
             ("ph_tag_single", self.ph_tag_single),
             ("tag_title_single", self.tag_title_single),

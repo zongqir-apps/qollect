@@ -5975,7 +5975,7 @@ dependencies = [
 
 [[package]]
 name = "qollect-core"
-version = "1.4.4"
+version = "1.4.7"
 dependencies = [
  "arboard",
  "async-trait",
@@ -5991,6 +5991,7 @@ dependencies = [
  "proptest",
  "qrcode",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6004,7 +6005,7 @@ dependencies = [
 
 [[package]]
 name = "qollect-gpui"
-version = "1.4.4"
+version = "1.4.7"
 dependencies = [
  "async-trait",
  "embed-resource",
@@ -6021,7 +6022,7 @@ dependencies = [
 
 [[package]]
 name = "qollect-host"
-version = "1.4.4"
+version = "1.4.7"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
@@ -6032,7 +6033,7 @@ dependencies = [
 
 [[package]]
 name = "qollect-presenter"
-version = "1.4.4"
+version = "1.4.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

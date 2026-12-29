@@ -8,6 +8,7 @@ pub mod model;
 pub mod ports;
 pub mod presenter;
 pub mod settings;
+pub mod share_settings;
 pub mod transforms;
 
 pub use actions::{PresenterAction, ShellEffect, UndoAction};
@@ -46,9 +47,10 @@ pub use presenter::{
 pub use settings::{
     AiProviderKind, AiProviderProfileDto, AiSaveRequest, AiSettingsDto, BackupExportSummary,
     BackupImportSummary, CollectorSaveRequest, CollectorSettingsDto, CollectorSyncSummary,
-    GeneralSettingsDto, OcrEngineKind, OcrSettingsDto, SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot,
+    GeneralSettingsDto, OcrEngineKind, OcrSaveRequest, OcrSettingsDto, SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot,
     StorageSummaryDto, UpdateCheckResult, UpdateDownloadProgress, UpdateManifestDto,
 };
+pub use share_settings::{ShareRelaySaveRequest, ShareRelaySettingsDto};
 pub use transforms::{
     apply_transform, resolve_matching_transforms, TransformCategory, TransformContext,
     TransformOption, TransformRuleId, ALL_TRANSFORM_RULES, MAX_TRANSFORM_MATCH_LENGTH,

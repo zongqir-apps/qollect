@@ -43,6 +43,7 @@ Qollect 有意将 **Windows 10/11 作为唯一的一等桌面交付平台**，�
   - **本地 / AI OCR**：按需或自动识别截图文字。
   - **AI 助手与自动打标**：自带 API 凭据，本地敏感信息守卫默认生效。
   - **内网 SMTP 邮件中继**：直连企业/内网 SMTP 服务器发信，无需云端中转（项目保留的核心刚需能力）。
+  - **自托管加密分享中继**：位于 [`share-worker/`](share-worker/README.md) 的可选 Cloudflare Worker + KV 模板，用于 >450 字节长文本、图片与文件跨端分享（默认留空关闭，本地 AES-256-GCM 加密，10 分钟自动销毁，支持可选 Bearer Token 鉴权）。
   - **自托管 Collector**：位于 [`collector/`](collector/README.md) 的独立 Go 归档服务，强制 HTTPS 与令牌鉴权。
 
 ## 下载与安装

@@ -4,6 +4,7 @@ use crate::config::CollectorConfig;
 use crate::config::GeneralConfig;
 use crate::email::EmailRelayConfig;
 use crate::ocr::OcrConfig;
+use crate::share::ShareRelayConfig;
 use serde::Serialize;
 use sqlx::SqlitePool;
 
@@ -174,9 +175,9 @@ impl ConfigRepository {
         }
     }
 
-    /// 保存 OCR 配置（离线原生 OCR 不含密钥，以明文 JSON 存储）
+    /// 保存 OCR 配置（含可选独立 AI 视觉 API Key，使用系统安全凭据封装）
     pub async fn save_ocr_config(&self, config: &OcrConfig) -> Result<(), sqlx::Error> {
-        let value = encode_config_value(config, false)?;
+        let value = encode_config_value(config, true)?;
         let now = chrono::Utc::now().timestamp();
 
         sqlx::query(
@@ -196,7 +197,7 @@ impl ConfigRepository {
         Ok(())
     }
 
-    /// 加载 OCR 配置（兼容历史加密信封，若无法解封则回退默认原生 OCR）
+    /// 加载 OCR 配置（兼容历史明文或加密信封，遇到明文自动静默重封装）
     pub async fn load_ocr_config(&self) -> Result<Option<OcrConfig>, sqlx::Error> {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT value FROM app_config WHERE key = 'ocr_config'")
@@ -204,9 +205,8 @@ impl ConfigRepository {
                 .await?;
 
         if let Some((value,)) = row {
-            let decoded_value = match unseal_json(&value) {
-                Ok(Some(plain)) => plain,
-                Ok(None) => value,
+            let (decoded_value, was_plaintext) = match decode_config_value_with_status(&value, true) {
+                Ok(pair) => pair,
                 Err(err) => {
                     eprintln!(
                         "[ConfigRepo] Unable to unseal legacy ocr_config ({}), falling back to default native OCR",
@@ -216,7 +216,12 @@ impl ConfigRepository {
                 }
             };
             match serde_json::from_str::<OcrConfig>(&decoded_value) {
-                Ok(config) => Ok(Some(config)),
+                Ok(config) => {
+                    if was_plaintext {
+                        let _ = self.save_ocr_config(&config).await;
+                    }
+                    Ok(Some(config))
+                }
                 Err(e) => {
                     eprintln!("解析 OCR 配置失败: {}", e);
                     Ok(None)
@@ -393,6 +398,54 @@ impl ConfigRepository {
         } else {
             Ok(None)
         }
+    }
+
+    pub async fn load_share_relay_config(&self) -> Result<Option<ShareRelayConfig>, sqlx::Error> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM app_config WHERE key = 'share_config'")
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some((value,)) = row {
+            let (decoded, was_plain) = match decode_config_value_with_status(&value, true) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("[ConfigRepo] Unable to unseal share_config ({err}), falling back to default");
+                    return Ok(None);
+                }
+            };
+            let cfg: ShareRelayConfig = match serde_json::from_str(&decoded) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("[ConfigRepo] Invalid share_config JSON ({err}), falling back to default");
+                    return Ok(None);
+                }
+            };
+            if was_plain {
+                let _ = self.save_share_relay_config(&cfg).await;
+            }
+            Ok(Some(cfg))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn save_share_relay_config(&self, config: &ShareRelayConfig) -> Result<(), sqlx::Error> {
+        let value = encode_config_value(config, true)?;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            r#"
+            INSERT INTO app_config (key, value, updated_at)
+            VALUES ('share_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
+            "#,
+        )
+        .bind(&value)
+        .bind(now)
+        .bind(&value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn load_collector_config(&self) -> Result<Option<CollectorConfig>, sqlx::Error> {

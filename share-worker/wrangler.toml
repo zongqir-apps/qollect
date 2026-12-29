@@ -1,0 +1,25 @@
+name = "qollect-share-relay"
+main = "worker.js"
+compatibility_date = "2024-04-01"
+
+# Create your own KV namespace:
+#   wrangler kv namespace create SHARE_KV
+# Then replace the placeholder ID below.
+[[kv_namespaces]]
+binding = "SHARE_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# Recommended: bind a dedicated subdomain in Cloudflare Dashboard or uncomment:
+# routes = [
+#   { pattern = "share.example.com", custom_domain = true }
+# ]
+
+# Optional: configure a Cloudflare Rate Limiting binding (recommended for public endpoints)
+# [[unsafe.bindings]]
+# name = "SHARE_RATE_LIMITER"
+# type = "ratelimit"
+# namespace_id = "1001"
+# simple = { limit = 20, period = 60 }
+
+# Strongly recommended: require a private upload Bearer Token so anonymous users get HTTP 401:
+#   wrangler secret put SHARE_UPLOAD_TOKEN

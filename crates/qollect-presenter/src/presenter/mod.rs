@@ -11,7 +11,10 @@ use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::core::models::{ClipboardItem, TagFacet};
 use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 use qollect_core::events::{CoreEvent, CoreEventSink, SharedEventSink};
-use qollect_core::share::prepare_offline_qr;
+use qollect_core::share::{
+    lookup_cached_share, prepare_offline_qr, read_share_payload_for_item, upload_encrypted_share,
+    validate_share_relay_url, LOCAL_QR_TEXT_LIMIT,
+};
 use tokio::sync::{watch, Mutex};
 
 use crate::actions::{PresenterAction, ShellEffect};
@@ -33,11 +36,25 @@ pub const HIDDEN_RETAINED_ITEMS: usize = 16;
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
-/// Offline QR code payload prepared for the native GPUI Share Modal.
+/// Prepared share outcome for the native GPUI Share Modal (offline QR or opt-in E2EE relay).
 #[derive(Debug, Clone)]
-pub struct PreparedShareModal {
-    pub qr_png_bytes: Vec<u8>,
-    pub text: String,
+pub enum PreparedShareModal {
+    LocalQr {
+        qr_png_bytes: Vec<u8>,
+        text: String,
+    },
+    NeedsCloudConfirm {
+        content_type: String,
+        filename: Option<String>,
+        payload_bytes: usize,
+        relay_endpoint: String,
+    },
+    CloudReady {
+        qr_png_bytes: Vec<u8>,
+        download_url: String,
+        ttl_seconds: u64,
+        filename: Option<String>,
+    },
 }
 
 
@@ -450,7 +467,7 @@ impl QollectPresenter {
         Ok(item.content.unwrap_or_default())
     }
 
-    /// Prepare a purely offline QR PNG for short text, link, or code items (`<= 450B`).
+    /// Prepare offline QR for short text/link/code (`<= 450B`), or stage opt-in E2EE relay upload.
     pub async fn prepare_share_modal(
         &self,
         item_id: &str,
@@ -463,9 +480,96 @@ impl QollectPresenter {
             .ok_or_else(|| {
                 PresenterError::validation(ErrorMessageKey::ItemMissingOrDeleted, None)
             })?;
-        let (qr_png_bytes, text) = prepare_offline_qr(&full.type_, full.content.as_deref())
+        let trimmed = full.content.as_deref().unwrap_or("").trim();
+        if matches!(full.type_.as_str(), "text" | "link" | "code")
+            && !trimmed.is_empty()
+            && trimmed.len() <= LOCAL_QR_TEXT_LIMIT
+        {
+            let (qr_png_bytes, text) = prepare_offline_qr(&full.type_, full.content.as_deref())
+                .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
+            return Ok(PreparedShareModal::LocalQr { qr_png_bytes, text });
+        }
+
+        let relay_cfg = self.manager.load_share_relay_config().await.unwrap_or_default();
+        if !relay_cfg.is_configured() {
+            return Err(PresenterError::validation(
+                ErrorMessageKey::ShareRelayNotConfigured,
+                None,
+            ));
+        }
+        let base = validate_share_relay_url(relay_cfg.trimmed_endpoint())
             .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
-        Ok(PreparedShareModal { qr_png_bytes, text })
+        let image_dir = self.manager.image_dir().to_path_buf();
+        let item_for_io = full.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            read_share_payload_for_item(&item_for_io, &image_dir)
+        })
+        .await
+        .map_err(PresenterError::internal)?
+        .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
+
+        let cache_key = format!("{base}|{}:{}", full.id, full.updated_at);
+        if let Some(hit) = lookup_cached_share(&cache_key) {
+            return Ok(PreparedShareModal::CloudReady {
+                qr_png_bytes: hit.qr_png_bytes,
+                download_url: hit.download_url,
+                ttl_seconds: hit.ttl_seconds,
+                filename: payload.filename,
+            });
+        }
+
+        Ok(PreparedShareModal::NeedsCloudConfirm {
+            content_type: payload.content_type,
+            filename: payload.filename,
+            payload_bytes: payload.raw_bytes.len(),
+            relay_endpoint: base,
+        })
+    }
+
+    /// Encrypt locally with AES-256-GCM and upload to the user-configured HTTPS share relay.
+    pub async fn upload_share_item(&self, item_id: &str) -> PresenterResult<PreparedShareModal> {
+        let full = self
+            .manager
+            .get_item_by_id(item_id)
+            .await
+            .map_err(PresenterError::storage)?
+            .ok_or_else(|| {
+                PresenterError::validation(ErrorMessageKey::ItemMissingOrDeleted, None)
+            })?;
+        let relay_cfg = self.manager.load_share_relay_config().await.unwrap_or_default();
+        if !relay_cfg.is_configured() {
+            return Err(PresenterError::validation(
+                ErrorMessageKey::ShareRelayNotConfigured,
+                None,
+            ));
+        }
+        let image_dir = self.manager.image_dir().to_path_buf();
+        let item_for_io = full.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            read_share_payload_for_item(&item_for_io, &image_dir)
+        })
+        .await
+        .map_err(PresenterError::internal)?
+        .map_err(|e| PresenterError::validation_detail(ErrorMessageKey::InvalidInput, e))?;
+
+        let cache_key = format!("{}:{}", full.id, full.updated_at);
+        let uploaded = upload_encrypted_share(
+            relay_cfg.trimmed_endpoint(),
+            relay_cfg.trimmed_token(),
+            Some(&cache_key),
+            &payload.raw_bytes,
+            &payload.content_type,
+            payload.filename.clone(),
+        )
+        .await
+        .map_err(PresenterError::network)?;
+
+        Ok(PreparedShareModal::CloudReady {
+            qr_png_bytes: uploaded.qr_png_bytes,
+            download_url: uploaded.download_url,
+            ttl_seconds: uploaded.ttl_seconds,
+            filename: payload.filename,
+        })
     }
 
     /// Clear ephemeral plaintext search history, selections, and transient caches (for Clear All Data).
@@ -504,7 +608,17 @@ impl QollectPresenter {
             PresenterAction::ShareItem { item_id } => {
                 let locale = self.current_locale().await;
                 let prepared = self.prepare_share_modal(&item_id).await?;
-                let message = match self.manager.copy_plain_text(&prepared.text).await {
+                let copy_val = match prepared {
+                    PreparedShareModal::LocalQr { text, .. } => text,
+                    PreparedShareModal::CloudReady { download_url, .. } => download_url,
+                    PreparedShareModal::NeedsCloudConfirm { .. } => {
+                        return Err(PresenterError::validation(
+                            ErrorMessageKey::InvalidInput,
+                            Some("Confirm cloud share upload in the share modal".into()),
+                        ));
+                    }
+                };
+                let message = match self.manager.copy_plain_text(&copy_val).await {
                     Ok(()) => i18n::toasts::share_qr_copied(locale),
                     Err(err) => i18n::toasts::share_qr_copy_failed(locale, &err.to_string()),
                 };

@@ -7,12 +7,12 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    Sizable as _, Size, h_flex,
+    ActiveTheme as _, Sizable as _, Size, h_flex,
     input::{Input, InputState},
     v_flex,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, Window, div, px};
+use gpui_kit::{AnyElement, Context, Entity, SharedString, TestSupportExt as _, Window, div, px};
 use qollect_presenter::{i18n::settings as st_i18n, i18n_patterns, settings_text};
 
 use super::SettingsWindowView;
@@ -23,6 +23,7 @@ impl SettingsWindowView {
         let s = settings_text(self.locale());
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(section_heading(s.gen_title, s.gen_desc, p))
             .child(card_shell(
@@ -80,6 +81,7 @@ impl SettingsWindowView {
         let s = settings_text(self.locale());
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(section_heading(s.cap_title, s.cap_desc, p))
             .child(card_shell(
@@ -111,6 +113,7 @@ impl SettingsWindowView {
         let cheatsheet = st_i18n::shortcuts_cheatsheet_rows(loc);
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(section_heading(s.hk_title, s.hk_desc, p))
             .child(card_shell(
@@ -124,8 +127,8 @@ impl SettingsWindowView {
                     }))
                     .child(hairline(p))
                     .child(
-                        h_flex().w_full().items_end().gap(px(6.))
-                            .child(div().flex_1().child(labeled_input(s.hk_input_label, &self.shortcut_input, "st-hk-input", p)))
+                        h_flex().w_full().min_w_0().items_end().gap(px(6.))
+                            .child(div().flex_1().min_w_0().child(labeled_input(s.hk_input_label, &self.shortcut_input, "st-hk-input", p)))
                             .child(action_pill("st-hk-rec", if self.recording_shortcut { s.hk_btn_recording } else { s.hk_btn_record }, self.recording_shortcut, cx, |t, w, cx| t.toggle_shortcut_recording(w, cx)))
                             .child(action_pill("st-hk-reset", s.hk_btn_reset, false, cx, |t, w, cx| t.reset_default_hotkey(w, cx)))
                             .child(action_pill("st-hk-apply", s.hk_btn_apply, true, cx, |t, w, cx| t.apply_hotkey(w, cx))),
@@ -154,87 +157,134 @@ impl SettingsWindowView {
 
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(section_heading(s.int_title, s.int_desc, p))
             // 0. Intranet SMTP Email Relay [CORE MANDATORY FEATURE — DO NOT REMOVE]
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-em-en", s.em_title, s.em_desc, self.email.enabled, p, cx, |t, _, cx| { t.email.enabled = !t.email.enabled; cx.notify(); }))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input(s.em_host, &self.email_host, "st-em-host", p)))
-                        .child(div().w(px(90.)).child(labeled_input(s.em_port, &self.email_port, "st-em-port", p))))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input(s.em_from, &self.email_from, "st-em-from", p)))
-                        .child(div().flex_1().child(labeled_input(s.em_user, &self.email_user, "st-em-user", p))))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_secret_input(s.em_pass, &self.email_pass, "st-em-pass", p)))
-                        .child(div().flex_1().child(labeled_input(s.em_recips, &self.email_recips, "st-em-recips", p))))
-                    .child(toggle_row("st-em-insecure", s.em_insecure_title, s.em_insecure_desc, self.email.allow_insecure_certs, p, cx, |t, _, cx| { t.email.allow_insecure_certs = !t.email.allow_insecure_certs; cx.notify(); }))
-                    .child(h_flex().w_full().justify_between().items_center().gap(px(6.))
-                        .child(action_pill("st-em-enc", match self.email.encryption.as_str() { "starttls" => s.em_enc_starttls, "none" => s.em_enc_none, _ => s.em_enc_tls }, false, cx, |t, _, cx| {
-                            t.email.encryption = match t.email.encryption.as_str() { "tls" => "starttls", "starttls" => "none", _ => "tls" }.to_string();
-                            cx.notify();
-                        }))
-                        .child(h_flex().gap(px(6.))
-                            .child(action_pill("st-em-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_email(true, w, cx)))
-                            .child(action_pill("st-em-save", s.em_btn_save, true, cx, |t, w, cx| t.save_or_test_email(false, w, cx))))),
+                v_flex().w_full().min_w_0().gap(px(8.))
+                    .child(toggle_row("st-em-en", s.em_title, s.em_desc, self.email.enabled, p, cx, |t, w, cx| {
+                        t.email.enabled = !t.email.enabled;
+                        if !t.email.enabled { t.save_or_test_email(false, w, cx); } else { cx.notify(); }
+                    }))
+                    .when(self.email.enabled, |col| {
+                        col.child(h_flex().w_full().min_w_0().gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(labeled_input(s.em_host, &self.email_host, "st-em-host", p)))
+                            .child(div().id("st-em-port-wrap").test_support().flex_shrink_0().w(px(90.)).child(labeled_input(s.em_port, &self.email_port, "st-em-port", p))))
+                            .child(h_flex().w_full().min_w_0().gap(px(8.))
+                                .child(div().flex_1().min_w_0().child(labeled_input(s.em_from, &self.email_from, "st-em-from", p)))
+                                .child(div().flex_1().min_w_0().child(labeled_input(s.em_user, &self.email_user, "st-em-user", p))))
+                            .child(h_flex().w_full().min_w_0().gap(px(8.))
+                                .child(div().flex_1().min_w_0().child(labeled_secret_input(s.em_pass, &self.email_pass, "st-em-pass", p)))
+                                .child(div().flex_1().min_w_0().child(labeled_input(s.em_recips, &self.email_recips, "st-em-recips", p))))
+                            .child(toggle_row("st-em-insecure", s.em_insecure_title, s.em_insecure_desc, self.email.allow_insecure_certs, p, cx, |t, _, cx| { t.email.allow_insecure_certs = !t.email.allow_insecure_certs; cx.notify(); }))
+                            .child(h_flex().w_full().min_w_0().justify_between().items_center().gap(px(6.))
+                                .child(action_pill("st-em-enc", match self.email.encryption.as_str() { "starttls" => s.em_enc_starttls, "none" => s.em_enc_none, _ => s.em_enc_tls }, false, cx, |t, _, cx| {
+                                    t.email.encryption = match t.email.encryption.as_str() { "tls" => "starttls", "starttls" => "none", _ => "tls" }.to_string();
+                                    cx.notify();
+                                }))
+                                .child(h_flex().flex_shrink_0().gap(px(6.))
+                                    .child(action_pill("st-em-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_email(true, w, cx)))
+                                    .child(div().id("st-em-save-wrap").test_support().child(action_pill("st-em-save", s.em_btn_save, true, cx, |t, w, cx| t.save_or_test_email(false, w, cx))))))
+                    }),
             ))
             // 1. AI Config
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-ai-en", s.ai_title, s.ai_desc, self.ai.enabled, p, cx, |t, _, cx| { t.ai.enabled = !t.ai.enabled; cx.notify(); }))
-                    .child(h_flex().w_full().justify_between().items_center()
-                        .child(div().text_size(px(12.)).text_color(p.text_secondary).child(st_i18n::current_provider_label(loc, ai_provider_label)))
-                        .child(action_pill("st-ai-prov", s.ai_btn_cycle, false, cx, |t, w, cx| t.cycle_ai_provider(w, cx))))
-                    .when(is_custom_ai, |col| {
-                        col.child(labeled_input(s.ai_custom_url_label, &self.ai_custom_url, "st-ai-url", p))
-                    })
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_secret_input("API Key", &self.ai_key, "st-ai-key", p)))
-                        .child(div().flex_1().child(labeled_input(s.ai_model_label, &self.ai_model, "st-ai-model", p))))
-                    .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-ai-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
-                        .child(action_pill("st-ai-save", s.ai_btn_save, true, cx, |t, w, cx| t.save_or_test_ai(false, w, cx)))),
+                v_flex().w_full().min_w_0().gap(px(8.))
+                    .child(toggle_row("st-ai-en", s.ai_title, s.ai_desc, self.ai.enabled, p, cx, |t, w, cx| {
+                        t.ai.enabled = !t.ai.enabled;
+                        if !t.ai.enabled { t.save_or_test_ai(false, w, cx); } else { cx.notify(); }
+                    }))
+                    .when(self.ai.enabled, |col| {
+                        col.child(h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(p.text_secondary).child(st_i18n::current_provider_label(loc, ai_provider_label)))
+                            .child(div().flex_shrink_0().child(action_pill("st-ai-prov", s.ai_btn_cycle, false, cx, |t, w, cx| t.cycle_ai_provider(w, cx)))))
+                            .when(!is_custom_ai, |c| {
+                                c.child(div().w_full().min_w_0().truncate().text_size(px(11.)).text_color(p.text_tertiary).child(st_i18n::ai_effective_url(loc, self.ai.provider.default_base_url())))
+                            })
+                            .when(is_custom_ai, |c| {
+                                c.child(labeled_input(s.ai_custom_url_label, &self.ai_custom_url, "st-ai-url", p))
+                            })
+                            .child(h_flex().w_full().min_w_0().gap(px(8.))
+                                .child(div().flex_1().min_w_0().child(labeled_secret_input("API Key", &self.ai_key, "st-ai-key", p)))
+                                .child(div().flex_1().min_w_0().child(labeled_input(s.ai_model_label, &self.ai_model, "st-ai-model", p))))
+                            .child(h_flex().w_full().justify_end().gap(px(6.))
+                                .child(action_pill("st-ai-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_ai(true, w, cx)))
+                                .child(action_pill("st-ai-save", s.ai_btn_save, true, cx, |t, w, cx| t.save_or_test_ai(false, w, cx))))
+                    }),
             ))
-            // 2. OCR Config
+            // 2. OCR Config (with standalone AI Vision URL / Key / Model)
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-ocr-en", s.ocr_title, s.ocr_desc, self.ocr.enabled, p, cx, |t, _, cx| { t.ocr.enabled = !t.ocr.enabled; cx.notify(); }))
-                    .child(choice_row(
-                        "ocr",
-                        s.ocr_engine_label,
-                        s.ocr_engine_desc,
-                        &[("native", s.ocr_engine_native), ("ai_vision", s.ocr_engine_ai)],
-                        self.ocr.engine.as_str(),
-                        p,
-                        cx,
-                        |t, val, _, cx| {
-                            t.ocr.engine = qollect_presenter::OcrEngineKind::from_str_lossy(val);
-                            cx.notify();
-                        },
-                    ))
-                    .when(self.ocr.engine == qollect_presenter::OcrEngineKind::AiVision, |col| {
-                        col.child(labeled_input(s.ocr_vision_model_label, &self.ocr_vision_model, "st-ocr-vision-model", p))
-                    })
-                    .child(toggle_row("st-ocr-auto", s.ocr_auto_title, s.ocr_auto_desc, self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
-                    .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-ocr-test", s.ocr_btn_test, false, cx, |t, w, cx| t.save_or_test_ocr(true, w, cx)))
-                        .child(action_pill("st-ocr-save", s.ocr_btn_save, true, cx, |t, w, cx| t.save_or_test_ocr(false, w, cx)))),
+                v_flex().w_full().min_w_0().gap(px(8.))
+                    .child(toggle_row("st-ocr-en", s.ocr_title, s.ocr_desc, self.ocr.enabled, p, cx, |t, w, cx| {
+                        t.ocr.enabled = !t.ocr.enabled;
+                        if !t.ocr.enabled { t.save_or_test_ocr(false, false, w, cx); } else { cx.notify(); }
+                    }))
+                    .when(self.ocr.enabled, |col| {
+                        col.child(choice_row(
+                            "ocr",
+                            s.ocr_engine_label,
+                            s.ocr_engine_desc,
+                            &[("native", s.ocr_engine_native), ("ai_vision", s.ocr_engine_ai)],
+                            self.ocr.engine.as_str(),
+                            p,
+                            cx,
+                            |t, val, _, cx| {
+                                t.ocr.engine = qollect_presenter::OcrEngineKind::from_str_lossy(val);
+                                cx.notify();
+                            },
+                        ))
+                        .when(self.ocr.engine == qollect_presenter::OcrEngineKind::AiVision, |c| {
+                            c.child(labeled_input(s.ocr_vision_url_label, &self.ocr_vision_url, "st-ocr-vision-url", p))
+                                .child(h_flex().w_full().min_w_0().gap(px(8.))
+                                    .child(div().flex_1().min_w_0().child(labeled_secret_input(s.ocr_vision_key_label, &self.ocr_vision_key, "st-ocr-vision-key", p)))
+                                    .child(div().flex_1().min_w_0().child(labeled_input(s.ocr_vision_model_label, &self.ocr_vision_model, "st-ocr-vision-model", p))))
+                        })
+                        .child(toggle_row("st-ocr-auto", s.ocr_auto_title, s.ocr_auto_desc, self.ocr.auto_ocr, p, cx, |t, _, cx| { t.ocr.auto_ocr = !t.ocr.auto_ocr; cx.notify(); }))
+                        .child(h_flex().w_full().justify_end().gap(px(6.))
+                            .when(self.ocr.engine == qollect_presenter::OcrEngineKind::AiVision && self.ocr.has_vision_api_key, |r| {
+                                r.child(action_pill("st-ocr-clr", s.ocr_btn_clear_key, false, cx, |t, w, cx| t.save_or_test_ocr(false, true, w, cx)))
+                            })
+                            .child(action_pill("st-ocr-test", s.ocr_btn_test, false, cx, |t, w, cx| t.save_or_test_ocr(true, false, w, cx)))
+                            .child(div().id("st-ocr-save-wrap").test_support().child(action_pill("st-ocr-save", s.ocr_btn_save, true, cx, |t, w, cx| t.save_or_test_ocr(false, false, w, cx)))))
+                    }),
             ))
             // 3. Collector Config
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(8.))
-                    .child(toggle_row("st-col-en", s.col_title, s.col_desc, self.collector.enabled, p, cx, |t, _, cx| { t.collector.enabled = !t.collector.enabled; cx.notify(); }))
-                    .child(labeled_input(s.col_url_label, &self.collector_endpoint, "st-col-url", p))
-                    .child(labeled_secret_input(s.col_token_label, &self.collector_token, "st-col-tok", p))
-                    .child(h_flex().w_full().justify_end().gap(px(6.))
-                        .child(action_pill("st-col-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
-                        .child(action_pill("st-col-sync", s.col_btn_sync, false, cx, |t, w, cx| t.sync_collector_now(w, cx)))
-                        .child(action_pill("st-col-save", s.col_btn_save, true, cx, |t, w, cx| t.save_or_test_collector(false, w, cx)))),
+                v_flex().w_full().min_w_0().gap(px(8.))
+                    .child(toggle_row("st-col-en", s.col_title, s.col_desc, self.collector.enabled, p, cx, |t, w, cx| {
+                        t.collector.enabled = !t.collector.enabled;
+                        if !t.collector.enabled { t.save_or_test_collector(false, w, cx); } else { cx.notify(); }
+                    }))
+                    .when(self.collector.enabled, |col| {
+                        col.child(labeled_input(s.col_url_label, &self.collector_endpoint, "st-col-url", p))
+                            .child(labeled_secret_input(s.col_token_label, &self.collector_token, "st-col-tok", p))
+                            .child(h_flex().w_full().justify_end().gap(px(6.))
+                                .child(action_pill("st-col-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_collector(true, w, cx)))
+                                .child(action_pill("st-col-sync", s.col_btn_sync, false, cx, |t, w, cx| t.sync_collector_now(w, cx)))
+                                .child(action_pill("st-col-save", s.col_btn_save, true, cx, |t, w, cx| t.save_or_test_collector(false, w, cx))))
+                    }),
+            ))
+            // 4. Optional Self-Hosted E2EE Share Relay (default empty & disabled)
+            .child(card_shell(
+                p,
+                v_flex().w_full().min_w_0().gap(px(8.))
+                    .child(toggle_row("st-sr-en", s.sr_title, s.sr_desc, self.share_relay.enabled, p, cx, |t, w, cx| {
+                        t.share_relay.enabled = !t.share_relay.enabled;
+                        if !t.share_relay.enabled { t.save_or_test_share_relay(false, false, w, cx); } else { cx.notify(); }
+                    }))
+                    .when(self.share_relay.enabled, |col| {
+                        col.child(labeled_input(s.sr_url_label, &self.share_endpoint, "st-sr-url", p))
+                            .child(labeled_secret_input(s.sr_token_label, &self.share_token, "st-sr-tok", p))
+                            .child(h_flex().w_full().justify_end().gap(px(6.))
+                                .when(self.share_relay.has_token, |r| r.child(action_pill("st-sr-clr", s.sr_btn_clear_token, false, cx, |t, w, cx| t.save_or_test_share_relay(false, true, w, cx))))
+                                .child(action_pill("st-sr-test", s.btn_test_conn, false, cx, |t, w, cx| t.save_or_test_share_relay(true, false, w, cx)))
+                                .child(div().id("st-sr-save-wrap").test_support().child(action_pill("st-sr-save", s.sr_btn_save, true, cx, |t, w, cx| t.save_or_test_share_relay(false, false, w, cx)))))
+                    }),
             ))
             .into_any_element()
     }
@@ -247,25 +297,26 @@ impl SettingsWindowView {
 
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(section_heading(s.data_title, s.data_desc, p))
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(10.))
+                v_flex().w_full().min_w_0().gap(px(10.))
                     .child(
-                        h_flex().w_full().gap(px(12.))
-                            .child(stat_tile(s.stat_active_items, st_i18n::active_count_badge(loc, self.storage.active_count.max(0) as usize), p))
-                            .child(stat_tile(s.stat_db_size, format!("{mb:.1} MB"), p)),
+                        h_flex().w_full().min_w_0().gap(px(12.))
+                            .child(stat_tile(s.stat_active_items, st_i18n::active_count_badge(loc, self.storage.active_count.max(0) as usize), cx.theme().mono_font_family.clone(), p))
+                            .child(stat_tile(s.stat_db_size, format!("{mb:.1} MB"), cx.theme().mono_font_family.clone(), p)),
                     )
                     .child(
-                        h_flex().w_full().justify_between().items_center().gap(px(8.))
+                        h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(p.text_tertiary).child(st_i18n::data_dir_label(loc, dir_str)))
-                            .child(action_pill("st-open-dir", s.btn_open_dir, false, cx, |t, w, cx| t.open_data_folder(w, cx))),
+                            .child(div().flex_shrink_0().child(action_pill("st-open-dir", s.btn_open_dir, false, cx, |t, w, cx| t.open_data_folder(w, cx)))),
                     )
                     .child(hairline(p))
                     .child(
-                        h_flex().w_full().justify_between().items_center().gap(px(8.))
-                            .child(v_flex().gap(px(2.))
+                        h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
+                            .child(v_flex().flex_1().min_w_0().gap(px(2.))
                                 .child(div().text_size(px(12.5)).text_color(p.text_primary).child(s.backup_title))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.backup_desc)))
                             .child(
@@ -276,16 +327,16 @@ impl SettingsWindowView {
                     )
                     .child(hairline(p))
                     .child(
-                        h_flex().w_full().justify_between().items_center()
-                            .child(v_flex().gap(px(2.))
+                        h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
+                            .child(v_flex().flex_1().min_w_0().gap(px(2.))
                                 .child(div().text_size(px(12.5)).text_color(p.text_primary).child(s.compact_title))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.compact_desc)))
-                            .child(action_pill("st-compact-db", s.btn_compact_now, true, cx, |t, w, cx| t.compact_db(w, cx))),
+                            .child(div().flex_shrink_0().child(action_pill("st-compact-db", s.btn_compact_now, false, cx, |t, w, cx| t.compact_db(w, cx)))),
                     )
                     .child(hairline(p))
                     .child(
-                        h_flex().w_full().justify_between().items_center().gap(px(8.))
-                            .child(v_flex().gap(px(2.))
+                        h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
+                            .child(v_flex().flex_1().min_w_0().gap(px(2.))
                                 .child(div().text_size(px(12.5)).text_color(p.danger_fg).child(s.clear_title))
                                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.clear_desc)))
                             .child({
@@ -299,21 +350,21 @@ impl SettingsWindowView {
                                     .cursor_pointer()
                                     .danger();
                                 let btn = if self.clear_all_armed { btn } else { btn.outline() };
-                                btn.on_click(cx.listener(|t, _, w, cx| t.arm_or_confirm_clear_all_data(w, cx)))
+                                div().flex_shrink_0().child(btn.on_click(cx.listener(|t, _, w, cx| t.arm_or_confirm_clear_all_data(w, cx))))
                             }),
                     ),
             ))
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(10.))
+                v_flex().w_full().min_w_0().gap(px(10.))
                     .child(toggle_row("st-clean-en", s.cleanup_title, s.cleanup_desc, self.general.auto_cleanup_enabled, p, cx, |t, w, cx| {
                         t.general.auto_cleanup_enabled = !t.general.auto_cleanup_enabled;
                         let st = settings_text(t.locale());
                         t.save_general_now(if t.general.auto_cleanup_enabled { st.toast_cleanup_on } else { st.toast_cleanup_off }, w, cx);
                     }))
-                    .child(h_flex().w_full().gap(px(8.))
-                        .child(div().flex_1().child(labeled_input(s.cleanup_max_items, &self.cleanup_max_items_input, "st-clean-max", p)))
-                        .child(div().flex_1().child(labeled_input(s.cleanup_max_days, &self.cleanup_max_days_input, "st-clean-days", p))))
+                    .child(h_flex().w_full().min_w_0().gap(px(8.))
+                        .child(div().flex_1().min_w_0().child(labeled_input(s.cleanup_max_items, &self.cleanup_max_items_input, "st-clean-max", p)))
+                        .child(div().flex_1().min_w_0().child(labeled_input(s.cleanup_max_days, &self.cleanup_max_days_input, "st-clean-days", p))))
                     .child(h_flex().w_full().justify_end().child(action_pill("st-clean-save", s.btn_save_cleanup, true, cx, |t, w, cx| t.save_cleanup_policy(w, cx)))),
             ))
             .into_any_element()
@@ -328,13 +379,14 @@ impl SettingsWindowView {
         let pct = prog.and_then(|(d, tot)| tot.filter(|&t| t > 0).map(|t| ((d as f64 / t as f64) * 100.0).clamp(0.0, 100.0)));
         v_flex()
             .w_full()
+            .min_w_0()
             .gap(px(12.))
             .child(section_heading(s.about_title, s.about_desc, p))
             .child(card_shell(
                 p,
-                v_flex().w_full().gap(px(10.))
-                    .child(h_flex().w_full().justify_between().items_center()
-                        .child(v_flex().gap(px(2.))
+                v_flex().w_full().min_w_0().gap(px(10.))
+                    .child(h_flex().w_full().min_w_0().justify_between().items_center().gap(px(8.))
+                        .child(v_flex().flex_1().min_w_0().gap(px(2.))
                             .child(div().text_size(px(13.5)).font_medium().text_color(p.text_primary).child(format!("Qollect v{cur}")))
                             .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(s.about_tagline)))
                         .child(
@@ -383,7 +435,7 @@ fn section_heading(title: &'static str, subtitle: &'static str, p: &MacHudPalett
 }
 
 fn card_shell(p: &MacHudPalette, content: impl IntoElement) -> impl IntoElement {
-    div().w_full().p(px(14.)).rounded(px(RADIUS_LG)).bg(p.drawer_bg).border_1().border_color(p.hairline)
+    div().w_full().min_w_0().overflow_hidden().p(px(14.)).rounded(px(RADIUS_LG)).bg(p.drawer_bg).border_1().border_color(p.hairline)
         .shadow(p.collection_card_shadows()).child(content)
 }
 
@@ -391,26 +443,26 @@ fn hairline(p: &MacHudPalette) -> impl IntoElement {
     Separator::horizontal().w_full().h(px(1.)).color(p.hairline)
 }
 
-fn stat_tile(label: &'static str, value: String, p: &MacHudPalette) -> impl IntoElement {
-    v_flex().flex_1().p(px(10.)).rounded(px(RADIUS_MD)).bg(p.surface_inset_bg()).gap(px(2.))
+fn stat_tile(label: &'static str, value: String, mono_font: SharedString, p: &MacHudPalette) -> impl IntoElement {
+    v_flex().flex_1().min_w_0().p(px(10.)).rounded(px(RADIUS_MD)).bg(p.surface_inset_bg()).gap(px(2.))
         .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(label))
-        .child(div().text_size(px(15.)).font_medium().text_color(p.text_primary).child(value))
+        .child(div().font_family(mono_font).text_size(px(15.)).font_medium().text_color(p.text_primary).child(value))
 }
 
 fn labeled_input(label: &'static str, state: &Entity<InputState>, id: &'static str, p: &MacHudPalette) -> impl IntoElement {
-    v_flex().w_full().gap(px(4.))
-        .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(label))
+    v_flex().w_full().min_w_0().gap(px(4.))
+        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(p.text_secondary).child(label))
         .child(
-            div().w_full().h(px(30.)).px(px(8.)).rounded(px(RADIUS_MD)).bg(p.field_surface_bg()).border_1().border_color(p.input_border).flex().items_center()
+            div().w_full().min_w_0().overflow_hidden().h(px(30.)).px(px(8.)).rounded(px(RADIUS_MD)).bg(p.field_surface_bg()).border_1().border_color(p.input_border).flex().items_center()
                 .child(Input::new(state).id(id).appearance(false).bordered(false).small().w_full()),
         )
 }
 
 fn labeled_secret_input(label: &'static str, state: &Entity<InputState>, id: &'static str, p: &MacHudPalette) -> impl IntoElement {
-    v_flex().w_full().gap(px(4.))
-        .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(label))
+    v_flex().w_full().min_w_0().gap(px(4.))
+        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(p.text_secondary).child(label))
         .child(
-            div().w_full().h(px(30.)).px(px(8.)).rounded(px(RADIUS_MD)).bg(p.field_surface_bg()).border_1().border_color(p.input_border).flex().items_center()
+            div().w_full().min_w_0().overflow_hidden().h(px(30.)).px(px(8.)).rounded(px(RADIUS_MD)).bg(p.field_surface_bg()).border_1().border_color(p.input_border).flex().items_center()
                 .child(Input::new(state).id(id).mask_toggle().appearance(false).bordered(false).small().w_full()),
         )
 }
@@ -465,16 +517,14 @@ where
                 .child(div().text_size(px(11.)).text_color(p.text_tertiary).child(desc)),
         )
         .child(
-            h_flex().gap(px(4.)).flex_shrink_0().children(options.iter().enumerate().map(|(ix, &(val, label))| {
+            h_flex().p(px(2.)).gap(px(2.)).flex_shrink_0().rounded(px(RADIUS_MD)).bg(p.chip_bg).children(options.iter().enumerate().map(|(ix, &(val, label))| {
                 let active = current == val;
                 let cb = on_pick.clone();
-                let hover_bg = if active { p.accent_soft_bg } else { p.hover_pill_bg };
                 div()
-                    .id(gpui_kit::SharedString::from(format!("st-choice-{id_prefix}-{ix}"))).px(px(9.)).py(px(4.)).rounded(px(RADIUS_SM)).cursor_pointer()
+                    .id(SharedString::from(format!("st-choice-{id_prefix}-{ix}"))).px(px(9.)).py(px(3.5)).rounded(px(RADIUS_SM)).cursor_pointer()
                     .text_size(px(11.5))
-                    .bg(if active { p.accent_soft_bg } else { p.chip_bg })
-                    .text_color(if active { p.accent } else { p.text_secondary })
-                    .hover(move |s| s.bg(hover_bg))
+                    .when(active, |el| el.bg(p.segmented_active_bg()).font_medium().text_color(p.text_primary).shadow(p.segmented_active_shadows()))
+                    .when(!active, |el| el.bg(p.transparent_bg()).text_color(p.text_secondary).hover(|s| s.text_color(p.text_primary)))
                     .on_click(cx.listener(move |this, _, window, cx| cb(this, val, window, cx)))
                     .child(label)
             })),

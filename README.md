@@ -43,6 +43,7 @@ Rather than competing on cross-platform checkboxes or plugin ecosystems, Qollect
   - **Local / AI OCR**: Extract text from copied screenshots on demand or automatically.
   - **AI assistant & auto-tagging**: Bring your own API credentials; sensitive patterns are guarded locally.
   - **Intranet SMTP email relay**: Send clipboard items directly through a corporate/internal SMTP server (built-in core workflow, zero cloud dependency).
+  - **Self-hosted E2EE Share Relay**: Optional Cloudflare Worker + KV relay under [`share-worker/`](share-worker/README.md) for >450B text, images, and files (empty & disabled by default, local AES-256-GCM, 10-minute TTL, optional Bearer token auth).
   - **Self-hosted Collector**: Optional Go archive service under [`collector/`](collector/README.md) with HTTPS enforcement and token auth.
 
 ## Download & Installation

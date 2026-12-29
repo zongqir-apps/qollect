@@ -121,7 +121,7 @@ impl QollectHudView {
                     .rounded(px(RADIUS_PILL))
                     .bg(swatch_bg)
                     .border_1()
-                    .border_color(if is_active { palette.accent } else { palette.input_border })
+                    .border_color(if is_active { palette.accent_focus_border() } else { palette.input_border })
                     .flex()
                     .items_center()
                     .justify_center()

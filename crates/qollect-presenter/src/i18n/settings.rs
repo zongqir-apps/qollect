@@ -7,7 +7,6 @@ use crate::settings::AiProviderKind;
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsText {
     // Window chrome & tabs
-    pub btn_back: &'static str,
     pub window_title: &'static str,
     pub tab_general: &'static str,
     pub tab_capture: &'static str,
@@ -23,6 +22,7 @@ pub struct SettingsText {
     pub ph_email_recips: &'static str,
     pub ph_ai_model: &'static str,
     pub ph_ocr_vision_model: &'static str,
+    pub ph_ocr_vision_key: &'static str,
     // General tab
     pub gen_title: &'static str,
     pub gen_desc: &'static str,
@@ -102,7 +102,10 @@ pub struct SettingsText {
     pub ocr_engine_desc: &'static str,
     pub ocr_engine_native: &'static str,
     pub ocr_engine_ai: &'static str,
+    pub ocr_vision_url_label: &'static str,
+    pub ocr_vision_key_label: &'static str,
     pub ocr_vision_model_label: &'static str,
+    pub ocr_btn_clear_key: &'static str,
     pub ocr_auto_title: &'static str,
     pub ocr_auto_desc: &'static str,
     pub ocr_btn_test: &'static str,
@@ -113,6 +116,15 @@ pub struct SettingsText {
     pub col_token_label: &'static str,
     pub col_btn_sync: &'static str,
     pub col_btn_save: &'static str,
+    pub sr_title: &'static str,
+    pub sr_desc: &'static str,
+    pub sr_url_label: &'static str,
+    pub sr_token_label: &'static str,
+    pub sr_btn_save: &'static str,
+    pub sr_test_ok: &'static str,
+    pub sr_saved_ok: &'static str,
+    pub sr_url_required: &'static str,
+    pub sr_btn_clear_token: &'static str,
     // Data tab
     pub data_title: &'static str,
     pub data_desc: &'static str,
@@ -167,7 +179,6 @@ pub struct SettingsText {
 }
 
 pub static SETTINGS_ZH: SettingsText = SettingsText {
-    btn_back: "返回",
     window_title: "Qollect 设置",
     tab_general: "常规与行为",
     tab_capture: "采集与感知",
@@ -181,7 +192,8 @@ pub static SETTINGS_ZH: SettingsText = SettingsText {
     ph_email_pass: "授权码 / 密码",
     ph_email_recips: "默认收件人（逗号分隔）",
     ph_ai_model: "模型名称",
-    ph_ocr_vision_model: "留空复用上方 AI 模型",
+    ph_ocr_vision_model: "Qwen/Qwen3-VL-32B-Instruct",
+    ph_ocr_vision_key: "留空复用上方 AI Key",
     gen_title: "常规与行为",
     gen_desc: "界面外观、语言、启动方式与核心粘贴交互",
     gen_lang_title: "界面与托盘语言",
@@ -257,7 +269,10 @@ pub static SETTINGS_ZH: SettingsText = SettingsText {
     ocr_engine_desc: "本地离线免费快速；AI 视觉复用上方 AI 配置，复杂表格与代码图更准",
     ocr_engine_native: "本地离线",
     ocr_engine_ai: "AI 视觉",
-    ocr_vision_model_label: "视觉模型（留空复用上方 AI 模型）",
+    ocr_vision_url_label: "视觉 Base URL（留空复用上方 AI 地址，如 https://api.siliconflow.cn/v1）",
+    ocr_vision_key_label: "视觉 API Key（留空复用上方）",
+    ocr_vision_model_label: "视觉模型（留空复用上方，推荐 Qwen/Qwen3-VL-32B-Instruct）",
+    ocr_btn_clear_key: "清除 Key",
     ocr_auto_title: "新图片自动识别",
     ocr_auto_desc: "截屏或复制图片进入历史时自动提取可搜索文本",
     ocr_btn_test: "测试引擎",
@@ -268,6 +283,15 @@ pub static SETTINGS_ZH: SettingsText = SettingsText {
     col_token_label: "认证 Token",
     col_btn_sync: "立即同步",
     col_btn_save: "保存配置",
+    sr_title: "自托管加密分享中继（10 分钟销毁）",
+    sr_desc: "默认留空关闭。配置你自建的 Cloudflare Worker 地址后，长文本（>450B）与图片/文件将在本地 AES-256-GCM 加密后上传",
+    sr_url_label: "HTTPS 中继地址（留空关闭）",
+    sr_token_label: "上传 Bearer Token（可选，推荐开启）",
+    sr_btn_save: "保存中继配置",
+    sr_test_ok: "分享中继健康检查通过",
+    sr_saved_ok: "加密分享中继配置已保存",
+    sr_url_required: "请填写有效的 https:// 分享中继地址",
+    sr_btn_clear_token: "清除 Token",
     data_title: "数据与维护",
     data_desc: "本地 SQLite 资产状态、自动清理策略与一键压缩",
     stat_active_items: "活跃记录数",
@@ -318,7 +342,6 @@ pub static SETTINGS_ZH: SettingsText = SettingsText {
 };
 
 pub static SETTINGS_EN: SettingsText = SettingsText {
-    btn_back: "Back",
     window_title: "Qollect Settings",
     tab_general: "General",
     tab_capture: "Capture",
@@ -332,7 +355,8 @@ pub static SETTINGS_EN: SettingsText = SettingsText {
     ph_email_pass: "Password / Auth code",
     ph_email_recips: "Default recipients (comma-separated)",
     ph_ai_model: "Model name",
-    ph_ocr_vision_model: "Blank reuses AI model above",
+    ph_ocr_vision_model: "Qwen/Qwen3-VL-32B-Instruct",
+    ph_ocr_vision_key: "Blank reuses AI key above",
     gen_title: "General",
     gen_desc: "Appearance, language, startup, and paste behavior",
     gen_lang_title: "Language",
@@ -408,7 +432,10 @@ pub static SETTINGS_EN: SettingsText = SettingsText {
     ocr_engine_desc: "Local is offline & fast; AI Vision reuses AI credentials for tables & code",
     ocr_engine_native: "Local",
     ocr_engine_ai: "AI Vision",
-    ocr_vision_model_label: "Vision Model (blank reuses AI model)",
+    ocr_vision_url_label: "Vision Base URL (blank reuses AI above, e.g. https://api.siliconflow.cn/v1)",
+    ocr_vision_key_label: "Vision API Key (blank reuses AI)",
+    ocr_vision_model_label: "Vision Model (e.g. Qwen/Qwen3-VL-32B-Instruct)",
+    ocr_btn_clear_key: "Clear Key",
     ocr_auto_title: "Auto-OCR New Images",
     ocr_auto_desc: "Extract text automatically when screenshots arrive",
     ocr_btn_test: "Test",
@@ -419,6 +446,15 @@ pub static SETTINGS_EN: SettingsText = SettingsText {
     col_token_label: "Auth Token",
     col_btn_sync: "Sync Now",
     col_btn_save: "Save",
+    sr_title: "Self-Hosted E2EE Share Relay (10-min TTL)",
+    sr_desc: "Empty & disabled by default. Configure your own Worker to share >450B text or media with local AES-256-GCM encryption",
+    sr_url_label: "HTTPS Relay URL (leave blank to disable)",
+    sr_token_label: "Upload Bearer Token (optional, recommended)",
+    sr_btn_save: "Save Relay",
+    sr_test_ok: "Share relay health check passed",
+    sr_saved_ok: "Share relay settings saved",
+    sr_url_required: "Please enter a valid https:// relay URL",
+    sr_btn_clear_token: "Clear Token",
     data_title: "Data & Maintenance",
     data_desc: "Local SQLite status, retention policy, and compaction",
     stat_active_items: "Active Items",
@@ -554,6 +590,13 @@ pub fn ai_action_failed(locale: Locale, err: &str) -> String {
     }
 }
 
+pub fn ai_effective_url(locale: Locale, url: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("接口地址：{url}"),
+        Locale::EnUs => format!("Endpoint: {url}"),
+    }
+}
+
 pub fn ocr_action_failed(locale: Locale, err: &str) -> String {
     match locale {
         Locale::ZhCn => format!("OCR 操作失败: {err}"),
@@ -565,6 +608,13 @@ pub fn collector_action_failed(locale: Locale, err: &str) -> String {
     match locale {
         Locale::ZhCn => format!("Collector 失败: {err}"),
         Locale::EnUs => format!("Collector error: {err}"),
+    }
+}
+
+pub fn share_relay_action_failed(locale: Locale, err: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("分享中继操作失败: {err}"),
+        Locale::EnUs => format!("Share relay error: {err}"),
     }
 }
 
@@ -617,10 +667,10 @@ pub fn update_available_heading(locale: Locale, version: &str) -> String {
     }
 }
 
-pub fn up_to_date(locale: Locale, version: &str) -> String {
+pub fn up_to_date(locale: Locale, _version: &str) -> String {
     match locale {
-        Locale::ZhCn => format!("当前已是最新版本 v{version}"),
-        Locale::EnUs => format!("Up to date (v{version})"),
+        Locale::ZhCn => "已是最新版本".to_string(),
+        Locale::EnUs => "Up to date".to_string(),
     }
 }
 
@@ -679,7 +729,6 @@ pub fn current_provider_label(locale: Locale, label: &str) -> String {
 impl SettingsText {
     pub fn all_fields(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("btn_back", self.btn_back),
             ("window_title", self.window_title),
             ("tab_general", self.tab_general),
             ("tab_capture", self.tab_capture),
@@ -694,6 +743,7 @@ impl SettingsText {
             ("ph_email_recips", self.ph_email_recips),
             ("ph_ai_model", self.ph_ai_model),
             ("ph_ocr_vision_model", self.ph_ocr_vision_model),
+            ("ph_ocr_vision_key", self.ph_ocr_vision_key),
             ("gen_title", self.gen_title),
             ("gen_desc", self.gen_desc),
             ("gen_lang_title", self.gen_lang_title),
@@ -769,7 +819,10 @@ impl SettingsText {
             ("ocr_engine_desc", self.ocr_engine_desc),
             ("ocr_engine_native", self.ocr_engine_native),
             ("ocr_engine_ai", self.ocr_engine_ai),
+            ("ocr_vision_url_label", self.ocr_vision_url_label),
+            ("ocr_vision_key_label", self.ocr_vision_key_label),
             ("ocr_vision_model_label", self.ocr_vision_model_label),
+            ("ocr_btn_clear_key", self.ocr_btn_clear_key),
             ("ocr_auto_title", self.ocr_auto_title),
             ("ocr_auto_desc", self.ocr_auto_desc),
             ("ocr_btn_test", self.ocr_btn_test),
@@ -780,6 +833,15 @@ impl SettingsText {
             ("col_token_label", self.col_token_label),
             ("col_btn_sync", self.col_btn_sync),
             ("col_btn_save", self.col_btn_save),
+            ("sr_title", self.sr_title),
+            ("sr_desc", self.sr_desc),
+            ("sr_url_label", self.sr_url_label),
+            ("sr_token_label", self.sr_token_label),
+            ("sr_btn_save", self.sr_btn_save),
+            ("sr_test_ok", self.sr_test_ok),
+            ("sr_saved_ok", self.sr_saved_ok),
+            ("sr_url_required", self.sr_url_required),
+            ("sr_btn_clear_token", self.sr_btn_clear_token),
             ("data_title", self.data_title),
             ("data_desc", self.data_desc),
             ("stat_active_items", self.stat_active_items),

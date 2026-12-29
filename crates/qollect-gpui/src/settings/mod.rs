@@ -8,7 +8,6 @@ mod panels;
 pub use handles::SettingsRuntimeHandles;
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     input::{InputEvent, InputState},
@@ -21,7 +20,7 @@ use gpui_kit::{
 };
 use qollect_presenter::{
     AiSettingsDto, CollectorSettingsDto, EmailRelayConfig, GeneralSettingsDto, Locale,
-    OcrSettingsDto, StorageSummaryDto, settings_text,
+    OcrSettingsDto, ShareRelaySettingsDto, StorageSummaryDto, settings_text,
 };
 
 use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_MICRO, lucide_icon};
@@ -75,6 +74,7 @@ pub(crate) struct SettingsWindowView {
     pub(super) ai: AiSettingsDto,
     pub(super) ocr: OcrSettingsDto,
     pub(super) collector: CollectorSettingsDto,
+    pub(super) share_relay: ShareRelaySettingsDto,
     pub(super) storage: StorageSummaryDto,
     pub(super) recording_shortcut: bool,
     pub(super) clear_all_armed: bool,
@@ -103,10 +103,14 @@ pub(crate) struct SettingsWindowView {
     pub(super) ai_model: Entity<InputState>,
     pub(super) ai_custom_url: Entity<InputState>,
     // OCR inputs
+    pub(super) ocr_vision_url: Entity<InputState>,
+    pub(super) ocr_vision_key: Entity<InputState>,
     pub(super) ocr_vision_model: Entity<InputState>,
-    // Collector inputs
+    // Collector & Share Relay inputs
     pub(super) collector_endpoint: Entity<InputState>,
     pub(super) collector_token: Entity<InputState>,
+    pub(super) share_endpoint: Entity<InputState>,
+    pub(super) share_token: Entity<InputState>,
 }
 
 impl Drop for SettingsWindowView {
@@ -138,6 +142,7 @@ impl SettingsWindowView {
         let ai = snap.ai;
         let ocr = snap.ocr;
         let collector = snap.collector;
+        let share_relay = snap.share_relay;
         let storage = snap.storage;
         let s = settings_text(Locale::from_tag(&general.language));
 
@@ -195,15 +200,20 @@ impl SettingsWindowView {
             ai_key: mk_secret(ai.has_api_key, "API Key", window, cx),
             ai_model: mk(s.ph_ai_model, ai.model.clone(), window, cx),
             ai_custom_url: mk("https://api.example.com/v1", custom_url_init, window, cx),
+            ocr_vision_url: mk("https://api.siliconflow.cn/v1", ocr.ai_vision_base_url.clone(), window, cx),
+            ocr_vision_key: mk_secret(ocr.has_vision_api_key, s.ph_ocr_vision_key, window, cx),
             ocr_vision_model: mk(s.ph_ocr_vision_model, ocr.ai_vision_model.clone(), window, cx),
-            collector_endpoint: mk("https://collector.example.com/ingest", collector.endpoint.clone(), window, cx),
+            collector_endpoint: mk("https://collector.example.com", collector.endpoint.clone(), window, cx),
             collector_token: mk_secret(collector.has_token, "Bearer Token", window, cx),
+            share_endpoint: mk("https://share.example.com", share_relay.endpoint.clone(), window, cx),
+            share_token: mk_secret(share_relay.has_token, "Bearer Token", window, cx),
             general,
             email,
             autostart_actual,
             ai,
             ocr,
             collector,
+            share_relay,
             storage,
             recording_shortcut: false,
             clear_all_armed: false,
@@ -228,9 +238,13 @@ impl SettingsWindowView {
         let ap = if self.ai.has_api_key { s.ph_stored_secret } else { "API Key" };
         self.ai_key.update(cx, |i, cx| i.set_placeholder(ap, window, cx));
         self.ai_model.update(cx, |i, cx| i.set_placeholder(s.ph_ai_model, window, cx));
+        let op = if self.ocr.has_vision_api_key { s.ph_stored_secret } else { s.ph_ocr_vision_key };
+        self.ocr_vision_key.update(cx, |i, cx| i.set_placeholder(op, window, cx));
         self.ocr_vision_model.update(cx, |i, cx| i.set_placeholder(s.ph_ocr_vision_model, window, cx));
         let cp = if self.collector.has_token { s.ph_stored_secret } else { "Bearer Token" };
         self.collector_token.update(cx, |i, cx| i.set_placeholder(cp, window, cx));
+        let sp = if self.share_relay.has_token { s.ph_stored_secret } else { "Bearer Token" };
+        self.share_token.update(cx, |i, cx| i.set_placeholder(sp, window, cx));
     }
 }
 
@@ -298,19 +312,6 @@ impl Render for SettingsWindowView {
                     .border_b_1().border_color(palette.hairline)
                     .child(
                         h_flex().items_center().gap(px(8.))
-                            .child(
-                                h_flex()
-                                    .id("btn-settings-back")
-                                    .h(px(26.)).px(px(8.)).gap(px(4.)).items_center().rounded(px(RADIUS_SM))
-                                    .cursor_pointer().bg(palette.chip_bg)
-                                    .hover(|s| s.bg(palette.hover_pill_bg))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_and_return_to_hud(window, cx);
-                                    }))
-                                    .child(lucide_icon("arrow-left", 13.0, palette.text_primary))
-                                    .child(div().text_size(px(11.5)).text_color(palette.text_primary).child(s.btn_back)),
-                            )
-                            .child(Separator::vertical().w(px(1.)).h(px(14.)).color(palette.hairline))
                             .child(lucide_icon("settings", 14.0, palette.accent))
                             .child(div().text_size(px(13.)).font_medium().child(s.window_title)),
                     )
@@ -328,10 +329,12 @@ impl Render for SettingsWindowView {
             .child(
                 h_flex()
                     .flex_1()
+                    .min_w_0()
                     .w_full()
                     .overflow_hidden()
                     .child(
                         v_flex()
+                            .flex_shrink_0()
                             .w(px(164.))
                             .h_full()
                             .p(px(10.))
@@ -362,7 +365,7 @@ impl Render for SettingsWindowView {
                             }))
                             .child(div().flex_1())
                             .child(
-                                div().px(px(8.)).py(px(4.)).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary)
+                                div().px(px(8.)).py(px(4.)).font_family(cx.theme().mono_font_family.clone()).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary)
                                     .child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))),
                             ),
                     )
@@ -370,7 +373,9 @@ impl Render for SettingsWindowView {
                         div()
                             .id("settings-scroll-body")
                             .flex_1()
+                            .min_w_0()
                             .h_full()
+                            .overflow_hidden()
                             .overflow_y_scroll()
                             .p(px(18.))
                             .child(match self.active_tab {

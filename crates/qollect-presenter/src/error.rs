@@ -70,6 +70,16 @@ impl PresenterError {
         }
     }
 
+    pub fn is_share_relay_not_configured(&self) -> bool {
+        matches!(
+            self,
+            Self::Validation {
+                key: ErrorMessageKey::ShareRelayNotConfigured,
+                ..
+            }
+        )
+    }
+
     pub fn localized(&self, locale: Locale) -> String {
         match self {
             Self::NotFound { item_id } => {

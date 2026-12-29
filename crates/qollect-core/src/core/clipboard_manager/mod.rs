@@ -561,6 +561,23 @@ impl ClipboardManager {
         self.config_repo.save_collector_config(config).await
     }
 
+    pub async fn load_share_relay_config(
+        &self,
+    ) -> Result<crate::share::ShareRelayConfig, sqlx::Error> {
+        Ok(self
+            .config_repo
+            .load_share_relay_config()
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn save_share_relay_config(
+        &self,
+        config: &crate::share::ShareRelayConfig,
+    ) -> Result<(), sqlx::Error> {
+        self.config_repo.save_share_relay_config(config).await
+    }
+
     pub fn data_dir(&self) -> &std::path::Path {
         &self.app_dir
     }

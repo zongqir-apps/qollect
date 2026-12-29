@@ -179,6 +179,7 @@ impl QollectHudView {
                         .w_full()
                         .justify_end()
                         .pt(px(2.))
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_size(px(TEXT_MICRO))
                         .text_color(palette.text_tertiary)
                         .child(stats_label),

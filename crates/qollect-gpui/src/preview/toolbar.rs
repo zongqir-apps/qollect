@@ -41,14 +41,21 @@ impl QollectHudView {
         let sum_str = collapse_whitespace_snippet(&preview.body_text, 48);
         let email_sum = sum_str.clone();
         let gap_px = if is_compact { 2.0 } else { 3.0 };
+        let has_ai_or_tf = !preview.available_transforms.is_empty() || params.can_ai_text;
+        let keep_bright = self.more_actions_open || self.ai_modal.is_some() || self.share_modal.is_some()
+            || self.email_modal.is_some() || preview.active_transform_id.is_some() || params.ai_tags_busy;
+        let toolbar_opacity = if keep_bright { 1.0 } else { 0.78 };
+        let sep_color = palette.hairline;
+        let mk_sep = move || div().flex_shrink_0().w(px(1.)).h(px(12.)).mx(px(2.)).bg(sep_color);
 
-        h_flex().id("hud-preview-transforms").test_support().w_full()
+        h_flex().id("hud-preview-transforms").group("hud-preview-toolbar-group").test_support().w_full()
             .h(px(if is_compact { 34.0 } else { 38.0 }))
             .px(px(if is_compact { 6.0 } else { 10.0 }))
             .items_center().justify_between().gap(px(gap_px)).overflow_hidden()
             .border_t_1().border_color(palette.hairline)
             .child(
                 h_flex().min_w_0().flex_1().items_center().gap(px(gap_px)).overflow_hidden()
+                    .opacity(toolbar_opacity).group_hover("hud-preview-toolbar-group", |s| s.opacity(1.0))
                     .children(preview.available_transforms.iter().take(params.inline_tf_cap).enumerate().map(|(ix, opt)| {
                         let (rule_id, is_prev) = (opt.id, preview.active_transform_id == Some(opt.id));
                         let tip = if is_prev { qollect_presenter::i18n::hud::transform_revert_tooltip(loc, &opt.label) } else { qollect_presenter::i18n::hud::transform_copy_tooltip(loc, &opt.label) };
@@ -79,6 +86,7 @@ impl QollectHudView {
                             ))
                         })
                     })
+                    .when(has_ai_or_tf, |row| row.child(mk_sep()))
                     .when(params.is_text, |row| {
                         row.child(self.render_icon_btn_sized(
                             "btn-preview-edit-raw", "pencil", h.tip_edit_raw, false, palette.icon_muted, is_compact, palette,
@@ -102,12 +110,13 @@ impl QollectHudView {
                         if preview.user_note.is_some() { palette.accent } else { palette.icon_muted }, is_compact, palette,
                         cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickNote, window, cx)),
                     ))
-                    .when(preview.tags.is_empty() && preview.code_language.is_none(), |row| {
+                    .when(preview.tags.is_empty(), |row| {
                         row.child(self.render_icon_btn_sized(
                             "btn-preview-tag", "tag", h.tip_preview_tag, false, palette.icon_muted, is_compact, palette,
                             cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::RequestQuickTag, window, cx)),
                         ))
                     })
+                    .child(mk_sep())
                     .child(self.render_icon_btn_sized(
                         "btn-preview-share", "qr-code", h.tip_share_qr, self.share_modal.is_some(),
                         if self.share_modal.is_some() { palette.accent } else { palette.icon_muted }, is_compact, palette,
@@ -127,6 +136,7 @@ impl QollectHudView {
             )
             .child(
                 h_flex().flex_shrink_0().items_center().gap(px(gap_px))
+                    .opacity(toolbar_opacity).group_hover("hud-preview-toolbar-group", |s| s.opacity(1.0))
                     .when(!is_compact, |row| {
                         row.when_some(params.img_path_opt, |r, path| {
                             r.child(self.render_icon_btn_tip(

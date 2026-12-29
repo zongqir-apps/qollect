@@ -20,23 +20,32 @@ impl OcrService {
         let provider: Arc<dyn OcrProvider> = match config.engine {
             OcrEngineMode::Native => Arc::new(NativeOcr::new()),
             OcrEngineMode::AiVision => {
-                let ai = ai_config.ok_or_else(|| {
-                    OcrError::ConfigError("请先在上方 AI 配置中填入 API Key".to_string())
-                })?;
+                let base_url = config
+                    .ai_vision_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| ai_config.map(|a| a.current_provider.base_url().to_string()).filter(|s| !s.trim().is_empty()))
+                    .ok_or_else(|| OcrError::ConfigError("请填写 AI 视觉 Base URL（或在上方 AI 配置中选择供应商）".to_string()))?;
+                let api_key = config
+                    .ai_vision_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| ai_config.map(|a| a.get_current_api_key()).filter(|s| !s.trim().is_empty()))
+                    .ok_or_else(|| OcrError::ConfigError("请填写 AI 视觉 API Key（或在上方 AI 配置中填入）".to_string()))?;
                 let model = config
                     .ai_vision_model
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
-                    .unwrap_or_else(|| ai.get_current_model());
+                    .or_else(|| ai_config.map(|a| a.get_current_model()).filter(|s| !s.trim().is_empty()))
+                    .ok_or_else(|| OcrError::ConfigError("请填写视觉模型名称（例如 Qwen/Qwen3-VL-32B-Instruct）".to_string()))?;
                 let label = format!("AI 视觉 ({model})");
-                Arc::new(AiVisionOcr::new(
-                    ai.get_current_api_key(),
-                    ai.current_provider.base_url().to_string(),
-                    model,
-                    label,
-                )?)
+                Arc::new(AiVisionOcr::new(api_key, base_url, model, label)?)
             }
         };
         Ok(Self::with_provider(config, provider))

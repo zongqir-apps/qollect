@@ -1167,11 +1167,46 @@ async fn hydrates_untruncated_content_prepares_qr_share_and_respects_auto_paste_
         .prepare_share_modal(&short_id)
         .await
         .expect("prepare local qr");
-    assert_eq!(prepared.text, "https://qollect.app/quick");
-    assert!(prepared.qr_png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    match prepared {
+        crate::PreparedShareModal::LocalQr { qr_png_bytes, text } => {
+            assert_eq!(text, "https://qollect.app/quick");
+            assert!(qr_png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+        other => panic!("expected LocalQr, got {other:?}"),
+    }
 
-    // Long text (>450B) -> cleanly rejected offline without network upload
-    assert!(harness.presenter.prepare_share_modal(&long_id).await.is_err());
+    // Long text (>450B) with default empty relay -> ShareRelayNotConfigured
+    let unconfigured = harness.presenter.prepare_share_modal(&long_id).await.unwrap_err();
+    assert!(
+        unconfigured.is_share_relay_not_configured(),
+        "expected ShareRelayNotConfigured, got {unconfigured:?}"
+    );
+
+    // Configuring a self-hosted HTTPS relay stages NeedsCloudConfirm without uploading
+    let relay_cfg = qollect_core::share::ShareRelayConfig {
+        enabled: true,
+        endpoint: "https://share.example.com".to_string(),
+        upload_token: "secret-tok".to_string(),
+    };
+    harness.manager.save_share_relay_config(&relay_cfg).await.unwrap();
+    let staged = harness
+        .presenter
+        .prepare_share_modal(&long_id)
+        .await
+        .expect("stage cloud confirm");
+    match staged {
+        crate::PreparedShareModal::NeedsCloudConfirm {
+            content_type,
+            payload_bytes,
+            relay_endpoint,
+            ..
+        } => {
+            assert_eq!(content_type, "text");
+            assert_eq!(payload_bytes, long_body.len());
+            assert_eq!(relay_endpoint, "https://share.example.com");
+        }
+        other => panic!("expected NeedsCloudConfirm, got {other:?}"),
+    }
 
     // Disable auto_paste_on_double_click in general_config -> QuickPasteById copies & hides WITHOUT TriggerForegroundAutoPaste
     let mut cfg = qollect_core::config::GeneralConfig::default();
@@ -2116,12 +2151,4 @@ async fn preview_stats_and_titlebar_status_format_bilingually() {
     assert_eq!(hud::preview_content_stats(Locale::ZhCn, 20, 3), "20 字 · 3 行");
     assert_eq!(hud::preview_content_stats(Locale::EnUs, 12, 1), "12 chars · 1 line");
     assert_eq!(hud::preview_content_stats(Locale::EnUs, 20, 3), "20 chars · 3 lines");
-
-    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::History, 10, false), "Qollect");
-    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::History, 4, true), "筛选 · 4 条");
-    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::Collection, 7, false), "收藏夹 · 7");
-    assert_eq!(hud::titlebar_surface_status(Locale::ZhCn, SurfaceMode::Collection, 0, false), "收藏夹");
-    assert_eq!(hud::titlebar_surface_status(Locale::EnUs, SurfaceMode::History, 3, true), "Filtered · 3");
-    assert_eq!(hud::titlebar_surface_status(Locale::EnUs, SurfaceMode::Collection, 5, false), "Favorites · 5");
-    assert_eq!(hud::titlebar_surface_status(Locale::EnUs, SurfaceMode::Collection, 2, true), "Favorites · 2");
 }

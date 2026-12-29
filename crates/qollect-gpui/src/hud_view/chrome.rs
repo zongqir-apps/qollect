@@ -13,7 +13,6 @@ impl QollectHudView {
         let (title_h, title_px, search_px, search_pb) = if is_mini { (28.0, 8.0, 8.0, 6.0) } else { (34.0, 10.0, 12.0, 8.0) };
         let (search_gap, ctrl_h, ctrl_r, ctrl_icon) = if is_mini { (4.0, 24.0, RADIUS_SM, 11.5) } else { (6.0, 29.0, RADIUS_MD, 13.0) };
 
-        let title_anchor = qollect_presenter::i18n::hud::titlebar_surface_status(loc, self.snapshot.surface_mode, self.snapshot.cards.len(), self.snapshot.active_filter.has_user_applied_filters());
         let calm = |el: gpui_kit::AnyElement, keep_bright: bool| if keep_bright { el } else { div().opacity(if is_mini { 0.58 } else { 0.78 }).group_hover("hud-titlebar-group", |s| s.opacity(1.0)).child(el).into_any_element() };
         v_flex()
             .w_full()
@@ -49,8 +48,7 @@ impl QollectHudView {
                             this.dispatch_intent(PresenterAction::SetWindowDensity(target), window, cx);
                         }),
                     ), false))
-                    .child(div().id("hud-titlebar-drag-area").test_support().aria_label(SharedString::from(title_anchor.clone())).flex_1().min_w_0().h_full().px(px(6.)).flex().items_center().justify_center().window_control_area(WindowControlArea::Drag)
-                        .child(div().max_w_full().truncate().text_size(px(TEXT_MICRO)).font_medium().text_color(palette.text_tertiary).opacity(if is_mini { 0.72 } else { 0.82 }).child(title_anchor)))
+                    .child(div().id("hud-titlebar-drag-area").test_support().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                     .child(
                         h_flex().items_center().gap(px(if is_mini { 1. } else { 2. }))
                             .child(calm(self.render_icon_btn_sized(
@@ -112,7 +110,7 @@ impl QollectHudView {
                     .child(
                         div().id("tab-collection").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
                             .when(is_collection, |d| d.border_1().border_color(palette.favorite_active_border()))
-                            .bg(if is_collection { palette.favorite_soft_bg } else { palette.chip_bg })
+                            .bg(if is_collection { palette.favorite_soft_bg } else { palette.transparent_bg() })
                             .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(if is_collection { h.tip_back_history } else { h.tip_open_collection })).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, window, cx| this.dispatch_intent(PresenterAction::ToggleSurfaceMode, window, cx)))
                             .child(lucide_icon("star", ctrl_icon, if is_collection { palette.favorite_gold } else { palette.icon_muted })),
@@ -122,7 +120,7 @@ impl QollectHudView {
                         row.child(
                             div().id("btn-tag-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
                                 .when(tag_on, |d| d.border_1().border_color(palette.accent_focus_border()))
-                                .bg(if tag_on { palette.accent_soft_bg } else { palette.chip_bg })
+                                .bg(if tag_on { palette.accent_soft_bg } else { palette.transparent_bg() })
                                 .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_tag)).hover(|s| s.bg(palette.hover_pill_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.tag_filter_open = !this.tag_filter_open;
@@ -135,7 +133,7 @@ impl QollectHudView {
                     .child(
                         div().id("btn-type-filter-menu").test_support().w(px(ctrl_h)).h(px(ctrl_h)).rounded(px(ctrl_r))
                             .when(has_type_filter || self.type_filter_open, |d| d.border_1().border_color(palette.accent_focus_border()))
-                            .bg(if has_type_filter || self.type_filter_open { palette.accent_soft_bg } else { palette.chip_bg })
+                            .bg(if has_type_filter || self.type_filter_open { palette.accent_soft_bg } else { palette.transparent_bg() })
                             .flex().items_center().justify_center().cursor_pointer().tooltip(text_tooltip(h.tip_filter_type)).hover(|s| s.bg(palette.hover_pill_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.type_filter_open = !this.type_filter_open;

@@ -351,9 +351,14 @@ mod tests {
                         line_no + 1
                     );
                 }
+                let has_raw_accent_border = t.contains("border_color(")
+                    && ["palette.accent", "p.accent"].iter().any(|needle| {
+                        t.match_indices(needle).any(|(idx, _)| {
+                            t.as_bytes().get(idx + needle.len()).copied() != Some(b'_')
+                        })
+                    });
                 assert!(
-                    !t.contains("border_color(palette.accent)")
-                        && !t.contains("border_color(p.accent)"),
+                    !has_raw_accent_border,
                     "Neon border violation ('border_color(accent)'; use accent_focus_border()) in {}:{}",
                     path.display(),
                     line_no + 1
@@ -1093,12 +1098,16 @@ mod tests {
         for tab in [
             SettingsTab::General,
             SettingsTab::Shortcuts,
+            SettingsTab::Integrations,
             SettingsTab::Data,
             SettingsTab::About,
         ] {
             cx.update_window(window.into(), |_, window, cx| {
                 settings.update(cx, |v, cx| {
                     v.active_tab = tab;
+                    if tab == SettingsTab::Integrations {
+                        v.ocr.engine = qollect_presenter::OcrEngineKind::AiVision;
+                    }
                     if tab == SettingsTab::About {
                         v.update_progress = Some((50, Some(100)));
                     }
@@ -1107,6 +1116,36 @@ mod tests {
                 window.render_frame(cx);
             })
             .unwrap();
+            if tab == SettingsTab::Integrations {
+                cx.update_window(window.into(), |_, window, _| {
+                    assert!(window.try_find("st-em-save-wrap").is_none(), "disabled SMTP card should collapse");
+                    assert!(window.try_find("st-sr-save-wrap").is_none(), "disabled Share Relay card should collapse");
+                })
+                .unwrap();
+                cx.update_window(window.into(), |_, window, cx| {
+                    settings.update(cx, |v, cx| {
+                        v.email.enabled = true;
+                        v.ocr.enabled = true;
+                        v.share_relay.enabled = true;
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                })
+                .unwrap();
+                cx.update_window(window.into(), |_, window, _| {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    for id in ["st-em-port-wrap", "st-em-save-wrap", "st-ocr-save-wrap", "st-sr-save-wrap"] {
+                        let el = window.try_find(id).unwrap_or_else(|| panic!("missing {id}"));
+                        let b = el.bounds();
+                        let right = f32::from(b.origin.x) + f32::from(b.size.width);
+                        assert!(
+                            right <= vp_w + 0.5,
+                            "Settings control '{id}' clipped horizontally: right={right} > vp_w={vp_w}"
+                        );
+                    }
+                })
+                .unwrap();
+            }
         }
     }
 
@@ -1395,6 +1434,19 @@ mod tests {
                 && window.try_find(("filter-tag", 1usize)).is_none()
         })
         .await;
+        // Stream cards show manual tag pill on card 0 ("工作") and hide AI-only pill on card 1 ("AI:自动噪声").
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("card-tag-pill", 0usize)).is_some(),
+                "expected manual tag pill on card 0"
+            );
+            assert!(
+                window.try_find(("card-tag-pill", 10usize)).is_none(),
+                "expected AI-only tag pill on card 1 to be hidden"
+            );
+        })
+        .unwrap();
 
         // Searching the AI tag text still matches via FTS5.
         cx.update_window(window.into(), |_, window, cx| {
@@ -1616,6 +1668,11 @@ mod tests {
             light.accent_soft_hover_bg().a,
             light.accent_soft_bg.a
         );
+        assert!(
+            light.drawer_strip_scrim().a >= 0.15,
+            "light drawer_strip_scrim alpha {} must be >= 0.15 to calm underlying list text",
+            light.drawer_strip_scrim().a
+        );
     }
 
     #[test]
@@ -1665,6 +1722,11 @@ mod tests {
             "dark accent_soft_hover_bg alpha {} must gently exceed accent_soft_bg {} and stay < 0.35",
             dark.accent_soft_hover_bg().a,
             dark.accent_soft_bg.a
+        );
+        assert!(
+            dark.drawer_strip_scrim().a >= 0.34,
+            "dark drawer_strip_scrim alpha {} must be >= 0.34 to calm underlying list text",
+            dark.drawer_strip_scrim().a
         );
 
         assert_eq!(QuickNoteThemeId::default(), QuickNoteThemeId::Default);
@@ -1719,7 +1781,7 @@ mod tests {
         );
 
         cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
-            window.try_find(("hud-date-group", 0usize)).is_some()
+            window.try_find(("hud-date-group", 0usize)).is_none()
                 && window.try_find(("hud-date-group", older_ix)).is_some()
         })
         .await;
@@ -1749,6 +1811,7 @@ mod tests {
         cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
             hud.read(cx).snapshot().surface_mode == SurfaceMode::Collection
                 && window.try_find(("hud-date-group", 0usize)).is_none()
+                && window.try_find(("hud-date-group", older_ix)).is_none()
         })
         .await;
 
@@ -1952,7 +2015,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn titlebar_anchor_updates_across_history_favorites_and_filtered_states(
+    async fn titlebar_drag_area_remains_blank_across_surface_modes(
         cx: &mut TestAppContext,
     ) {
         let rig = build_populated_rig_with_visibility(true);
@@ -1962,19 +2025,17 @@ mod tests {
             Arc::clone(&rig.shell_host),
         );
 
-        // Default History view -> "Qollect"
+        // Default History view -> blank drag bar
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
         })
         .unwrap();
-        let got_initial = cx.update_window(window.into(), |_, window, _| {
-            window
-                .try_find("hud-titlebar-drag-area")
-                .and_then(|el| el.label().map(str::to_string))
+        let drag_el = cx.update_window(window.into(), |_, window, _| {
+            window.try_find("hud-titlebar-drag-area").map(|el| el.label().map(str::to_string))
         }).unwrap();
-        assert_eq!(got_initial.as_deref(), Some("Qollect"), "initial titlebar label mismatch");
+        assert_eq!(drag_el, Some(None), "initial titlebar drag area should have no text label");
 
-        // Close preview drawer so the search bar & Favorites button are uncovered, then switch to Favorites.
+        // Close preview drawer so Favorites button is uncovered, then verify blank drag bar in Favorites.
         cx.update_window(window.into(), |_, window, cx| {
             window.click("btn-preview-back", cx);
         })
@@ -1989,14 +2050,11 @@ mod tests {
         .unwrap();
         cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
             hud.read(cx).snapshot().surface_mode == SurfaceMode::Collection
-                && window.try_find("hud-titlebar-drag-area").is_some_and(|el| {
-                    el.label()
-                        .is_some_and(|l| l.contains('1') && (l.contains("收藏夹") || l.contains("Favorites")))
-                })
+                && window.try_find("hud-titlebar-drag-area").is_some_and(|el| el.label().is_none())
         })
         .await;
 
-        // Return to History first, then filter so ToggleSurfaceMode and SearchImmediate never race.
+        // Return to History and apply a filter -> still blank drag bar.
         cx.update_window(window.into(), |_, window, cx| {
             window.click("tab-collection", cx);
         })
@@ -2014,10 +2072,7 @@ mod tests {
         cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
             hud.read(cx).snapshot().surface_mode == SurfaceMode::History
                 && hud.read(cx).snapshot().active_filter.has_user_applied_filters()
-                && window.try_find("hud-titlebar-drag-area").is_some_and(|el| {
-                    el.label()
-                        .is_some_and(|l| l.contains('1') && (l.contains("筛选") || l.contains("Filtered")))
-                })
+                && window.try_find("hud-titlebar-drag-area").is_some_and(|el| el.label().is_none())
         })
         .await;
     }
@@ -2062,5 +2117,94 @@ mod tests {
             cjk_files.len(),
             cjk_files
         );
+    }
+
+    #[gpui_kit::test]
+    async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mini(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::context_menu::CardContextMenuState;
+        use crate::modals::{ShareModalPhase, ShareModalState};
+        use gpui_kit::point;
+
+        let rig = build_populated_rig_with_visibility(true);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_hud_keybindings(cx);
+        });
+        let mut hud_entity = None;
+        let window = cx.open_window(size(px(320.), px(450.)), |window, cx| {
+            let view = cx.new(|cx| {
+                let shell: Arc<dyn HudShellHost> = Arc::clone(&rig.shell_host) as Arc<dyn HudShellHost>;
+                QollectHudView::new(Arc::clone(&rig.presenter), shell, window, cx)
+            });
+            hud_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let hud = hud_entity.expect("mounted Mini HUD");
+
+        // 1. Copy source app is visible on history card WITHOUT hovering.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("hud-card-source-app", 0usize)).is_some(),
+                "expected hud-card-source-app on card 0 without hovering"
+            );
+        })
+        .unwrap();
+
+        // 2. Right-click context menu on an image card exposes QR share (`ctx-share`).
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |v, cx| {
+                let mut img_card = v.snapshot().cards[0].clone();
+                img_card.item_type = "image".to_string();
+                v.context_menu = Some(CardContextMenuState::from_card(
+                    0,
+                    &img_card,
+                    false,
+                    vec![],
+                    point(px(20.), px(40.)),
+                ));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("ctx-share").is_some(),
+                "expected ctx-share menu row on image card"
+            );
+            hud.update(cx, |v, cx| {
+                v.context_menu = None;
+                cx.notify();
+            });
+        })
+        .unwrap();
+
+        // 3. Share modal NeedsCloudConfirm card & upload button fit horizontally inside Mini (320px).
+        cx.update_window(window.into(), |_, window, cx| {
+            hud.update(cx, |v, cx| {
+                let mut modal = ShareModalState::loading(1, "item-1".into(), "long text".into());
+                modal.phase = ShareModalPhase::NeedsCloudConfirm {
+                    content_type: "text".into(),
+                    filename: None,
+                    payload_bytes: 939,
+                    relay_endpoint: "https://qollect-share.zongqir.com".into(),
+                };
+                v.share_modal = Some(modal);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let vp_w = f32::from(window.viewport_size().width);
+            for id in ["hud-share-modal-card", "btn-share-confirm-upload-wrap"] {
+                let el = window.try_find(id).unwrap_or_else(|| panic!("missing {id}"));
+                let b = el.bounds();
+                let right = f32::from(b.origin.x) + f32::from(b.size.width);
+                assert!(
+                    right <= vp_w + 0.5,
+                    "Mini share modal control '{id}' clipped: right={right} > vp_w={vp_w}"
+                );
+            }
+        })
+        .unwrap();
     }
 }

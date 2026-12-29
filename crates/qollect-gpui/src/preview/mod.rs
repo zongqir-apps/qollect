@@ -10,7 +10,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{Animation, AnimationExt as _, Context, MouseButton, div, ease_out_quint, px};
+use gpui_kit::{Animation, AnimationExt as _, Context, MouseButton, SharedString, div, ease_out_quint, px};
 use qollect_presenter::{PresenterAction, PreviewViewModel, TransformRuleId, hud_text};
 
 use self::overlays::render_swatch_chip;
@@ -41,6 +41,10 @@ impl QollectHudView {
         let h = hud_text(loc);
         let (item_id, copy_id, del_id) = (preview.id.clone(), preview.id.clone(), preview.id.clone());
         let type_label = MacHudPalette::type_display_label(&preview.item_type, preview.code_language.as_deref(), loc);
+        let header_type_badge: SharedString = preview.code_language.as_deref()
+            .map(str::trim).filter(|s| !s.is_empty())
+            .map(|l| SharedString::from(l.to_ascii_uppercase()))
+            .unwrap_or_else(|| SharedString::from(type_label));
         let img_path_opt = preview.raw_image_path.clone().or_else(|| preview.thumbnail_path.clone()).filter(|p| !p.trim().is_empty());
         let is_text = matches!(preview.item_type.as_str(), "text" | "link" | "code");
         let can_ai_text = preview.item_type != "file";
@@ -78,7 +82,7 @@ impl QollectHudView {
                                     .child(
                                         div().flex_shrink_0().px(px(6.5)).py(px(1.5)).rounded(px(RADIUS_SM))
                                             .bg(palette.chip_bg).text_size(px(TEXT_META)).font_medium().text_color(palette.text_secondary)
-                                            .child(type_label),
+                                            .child(header_type_badge),
                                     )
                                     .child(
                                         div().min_w_0().truncate().text_size(px(11.)).text_color(palette.text_tertiary).child(
@@ -135,17 +139,11 @@ impl QollectHudView {
                             ),
                     ),
             )
-            .when(!preview.tags.is_empty() || preview.code_language.is_some(), |drawer| {
+            .when(!preview.tags.is_empty(), |drawer| {
                 drawer.child(
                     h_flex().w_full().px(px(14.)).pt(px(8.)).pb(px(2.)).items_center().justify_between()
                         .child(
                             h_flex().flex_wrap().items_center().gap(px(4.))
-                                .when_some(preview.code_language.clone(), |r, lang| {
-                                    r.child(
-                                        div().px(px(6.)).py(px(1.)).rounded(px(RADIUS_SM)).bg(palette.chip_bg)
-                                            .text_size(px(TEXT_MICRO)).font_medium().text_color(palette.text_secondary).child(lang.to_uppercase()),
-                                    )
-                                })
                                 .children(preview.tags.iter().enumerate().map(|(t_ix, raw_t)| {
                                     let (lbl, is_ai) = parse_display_tag(raw_t);
                                     let (filter_tag, item_id_rem) = (lbl.to_string(), preview.id.clone());

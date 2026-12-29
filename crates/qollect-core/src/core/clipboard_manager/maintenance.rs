@@ -331,8 +331,9 @@ impl ClipboardManager {
             .await
             .map_err(|e| format!("Failed to commit clear transaction: {}", e))?;
 
-        // Purge transient in-memory transition state.
+        // Purge transient in-memory transition state and cached E2EE share keys.
         *self.transition_state.lock() = ClipboardTransitionState::default();
+        crate::share::relay::clear_share_cache();
 
         // Run VACUUM first so rebuilt pages are written, then checkpoint/truncate the WAL
         // so cleared plaintext cannot linger in qollect.db on disk.

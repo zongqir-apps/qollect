@@ -47,6 +47,10 @@ pub struct OcrConfig {
     #[serde(default)]
     pub engine: OcrEngineMode,
     #[serde(default)]
+    pub ai_vision_base_url: Option<String>,
+    #[serde(default)]
+    pub ai_vision_api_key: Option<String>,
+    #[serde(default)]
     pub ai_vision_model: Option<String>,
     #[serde(default = "default_ocr_language")]
     pub language: String,
@@ -59,6 +63,8 @@ impl Default for OcrConfig {
         Self {
             enabled: true,
             engine: OcrEngineMode::Native,
+            ai_vision_base_url: None,
+            ai_vision_api_key: None,
             ai_vision_model: None,
             language: default_ocr_language(),
             auto_ocr: true,
@@ -112,7 +118,10 @@ pub async fn ensure_ocr_service_ready(
     }
 
     let mut ai_cfg = ai_config_slot.lock().clone();
-    if config.engine == OcrEngineMode::AiVision && ai_cfg.get_current_api_key().trim().is_empty() {
+    let needs_ai_fallback = config.engine == OcrEngineMode::AiVision
+        && (config.ai_vision_api_key.as_deref().map(str::trim).unwrap_or("").is_empty()
+            || config.ai_vision_base_url.as_deref().map(str::trim).unwrap_or("").is_empty());
+    if needs_ai_fallback && ai_cfg.get_current_api_key().trim().is_empty() {
         if let Ok(Some(loaded)) = config_repo.load_ai_config().await {
             ai_cfg = loaded;
         }
@@ -165,6 +174,8 @@ mod tests {
         let cfg = OcrConfig {
             enabled: true,
             engine: OcrEngineMode::AiVision,
+            ai_vision_base_url: None,
+            ai_vision_api_key: None,
             ai_vision_model: Some("Qwen/Qwen3-VL-32B-Instruct".to_string()),
             language: "chi_sim+eng".to_string(),
             auto_ocr: true,
@@ -184,6 +195,19 @@ mod tests {
         valid_ai.set_current_credentials("sk-test".to_string(), "gpt-4o-mini".to_string());
         let svc = OcrService::new_with_ai(cfg, Some(&valid_ai)).expect("build ai vision svc");
         assert_eq!(svc.provider_name(), "AI 视觉 (Qwen/Qwen3-VL-32B-Instruct)");
+
+        // Standalone AI Vision OCR works even when main AI config has no API key
+        let standalone = OcrConfig {
+            enabled: true,
+            engine: OcrEngineMode::AiVision,
+            ai_vision_base_url: Some("https://api.siliconflow.cn/v1".to_string()),
+            ai_vision_api_key: Some("sk-ocr-only".to_string()),
+            ai_vision_model: Some("Qwen/Qwen3-VL-32B-Instruct".to_string()),
+            language: "chi_sim+eng".to_string(),
+            auto_ocr: true,
+        };
+        let svc2 = OcrService::new_with_ai(standalone, Some(&empty_ai)).expect("standalone ai vision svc");
+        assert_eq!(svc2.provider_name(), "AI 视觉 (Qwen/Qwen3-VL-32B-Instruct)");
     }
 
     #[test]

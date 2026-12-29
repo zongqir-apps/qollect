@@ -161,7 +161,7 @@ where
                 )
                 .child(
                     h_flex().w_full().gap(px(6.)).items_center()
-                        .child(div().flex_1().child(field_input_box(&modal.prompt_input, "ai-custom-prompt", None, palette)))
+                        .child(div().flex_1().min_w_0().child(field_input_box(&modal.prompt_input, "ai-custom-prompt", None, palette)))
                         .child(
                             Button::new("btn-ai-run-custom")
                                 .label(if modal.is_loading { h.ai_btn_running } else { h.ai_btn_run })
