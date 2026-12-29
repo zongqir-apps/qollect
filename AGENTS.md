@@ -148,7 +148,11 @@ cargo clippy --workspace --lib -- -D clippy::correctness
    - `https://github.com/zongqir-apps/qollector/releases/tag/gpui-v<version>`
    - `https://dl.zongqir.com/releases/latest/gpui-latest.json`（版本号与 SHA-256 正确）
    - `https://dl.zongqir.com/releases/gpui-v<version>/Qollect-Setup-<version>-x64.exe` 可下载。
-3. 历史 Tauri 代码已归档于远端标签 `legacy-tauri-final`，不再维护或执行旧 `npm` / Tauri 发版步骤。
+3. **发版节奏与 Release 保留策略**：
+   - **低频攒批发版**：纯内部重构、纯文档变更或无用户感知的小改动不单独发版，留待下一轮有实际功能或 Bug 修复时一并打包。
+   - **总量锁在 3–5 条**：GitHub Releases 保留小版本里程碑（如 `gpui-v1.x.0`）；同一小版本线发布新补丁（如 `gpui-v1.4.8`）并通过上述第 2 步验收后，顺手删除被替代的同线旧补丁 Release 与 Tag（如 `gpui-v1.4.7`），避免补丁墙堆积。
+   - **安全红线**：严禁删除当前生效的 `Latest`、`gpui-latest.json` 或 Scoop 清单正在引用的 Release；清理旧补丁必须在**新版验收完全通过后**再执行。
+4. 历史 Tauri 代码已归档于远端标签 `legacy-tauri-final`，不再维护或执行旧 `npm` / Tauri 发版步骤。
 
 ## 通用开发与提交前自检
 
