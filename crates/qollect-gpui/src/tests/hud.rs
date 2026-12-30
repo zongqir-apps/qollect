@@ -1111,7 +1111,7 @@ async fn preview_drawer_hides_duplicate_entity_pill_on_pure_link_and_keeps_mixed
             is_self: false,
         };
         let mut pure_link = ClipboardItem::new_text(
-            "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.2".to_string(),
+            "https://github.com/zongqir-apps/qollect/releases/tag/gpui-v1.4.2".to_string(),
             meta.clone(),
         );
         pure_link.type_ = "link".to_string();

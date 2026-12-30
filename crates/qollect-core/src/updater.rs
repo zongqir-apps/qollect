@@ -13,7 +13,7 @@ pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
 
 /// Unauthenticated GitHub Releases redirect endpoint (avoids `api.github.com` 403 rate limits).
 pub const DEFAULT_GITHUB_LATEST_RELEASE_URL: &str =
-    "https://github.com/zongqir-apps/qollector/releases/latest";
+    "https://github.com/zongqir-apps/qollect/releases/latest";
 
 /// Hard ceiling (120 MB) on downloaded Windows installer binaries.
 pub const MAX_INSTALLER_DOWNLOAD_BYTES: u64 = 120 * 1024 * 1024;
@@ -235,7 +235,7 @@ pub fn github_installer_fallback_url(manifest: &UpdateManifest) -> Option<String
         return None;
     }
     let candidate = format!(
-        "https://github.com/zongqir-apps/qollector/releases/download/{tag}/Qollect-Setup-{version}-x64.exe"
+        "https://github.com/zongqir-apps/qollect/releases/download/{tag}/Qollect-Setup-{version}-x64.exe"
     );
     validate_update_url(&candidate).ok().map(|u| u.to_string())
 }
@@ -542,7 +542,7 @@ mod tests {
     fn update_url_allowlist_enforces_https_and_official_hosts() {
         assert!(validate_update_url(DEFAULT_UPDATE_MANIFEST_URL).is_ok());
         assert!(validate_update_url(
-            "https://github.com/zongqir-apps/qollector/releases/download/gpui-v1.2.0/Qollect-Setup-1.2.0-x64.exe"
+            "https://github.com/zongqir-apps/qollect/releases/download/gpui-v1.2.0/Qollect-Setup-1.2.0-x64.exe"
         )
         .is_ok());
         assert!(validate_update_url("http://dl.zongqir.com/releases/latest/gpui-latest.json").is_err());
@@ -562,38 +562,38 @@ mod tests {
     fn parses_github_release_location_and_rejects_non_gpui_or_untrusted_hosts() {
         assert_eq!(
             parse_github_release_tag_from_location(
-                "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.3"
+                "https://github.com/zongqir-apps/qollect/releases/tag/gpui-v1.4.3"
             )
             .unwrap(),
             (
-                "https://github.com/zongqir-apps/qollector/releases".to_string(),
+                "https://github.com/zongqir-apps/qollect/releases".to_string(),
                 "gpui-v1.4.3".to_string(),
             )
         );
         assert_eq!(
             parse_github_release_tag_from_location(
-                "/zongqir-apps/qollector/releases/tag/gpui-v1.4.3"
+                "/zongqir-apps/qollect/releases/tag/gpui-v1.4.3"
             )
             .unwrap(),
             (
-                "https://github.com/zongqir-apps/qollector/releases".to_string(),
+                "https://github.com/zongqir-apps/qollect/releases".to_string(),
                 "gpui-v1.4.3".to_string(),
             )
         );
         assert!(parse_github_release_tag_from_location(
-            "https://github.com/zongqir-apps/qollector/releases/tag/collector-v1.0.0"
+            "https://github.com/zongqir-apps/qollect/releases/tag/collector-v1.0.0"
         )
         .is_err());
         assert!(parse_github_release_tag_from_location(
-            "https://evil.example.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.3"
+            "https://evil.example.com/zongqir-apps/qollect/releases/tag/gpui-v1.4.3"
         )
         .is_err());
         assert!(parse_github_release_tag_from_location(
-            "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.3..bad"
+            "https://github.com/zongqir-apps/qollect/releases/tag/gpui-v1.4.3..bad"
         )
         .is_err());
         assert!(parse_github_release_tag_from_location(
-            "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.3?foo=bar"
+            "https://github.com/zongqir-apps/qollect/releases/tag/gpui-v1.4.3?foo=bar"
         )
         .is_err());
     }
@@ -633,12 +633,12 @@ mod tests {
         assert_eq!(
             github_installer_fallback_url(&primary).as_deref(),
             Some(
-                "https://github.com/zongqir-apps/qollector/releases/download/gpui-v1.4.3/Qollect-Setup-1.4.3-x64.exe"
+                "https://github.com/zongqir-apps/qollect/releases/download/gpui-v1.4.3/Qollect-Setup-1.4.3-x64.exe"
             )
         );
 
         let gh_primary = UpdateManifest {
-            url: "https://github.com/zongqir-apps/qollector/releases/download/gpui-v1.4.3/Qollect-Setup-1.4.3-x64.exe"
+            url: "https://github.com/zongqir-apps/qollect/releases/download/gpui-v1.4.3/Qollect-Setup-1.4.3-x64.exe"
                 .to_string(),
             ..primary.clone()
         };

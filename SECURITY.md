@@ -21,7 +21,7 @@ Security fixes are delivered on the latest `gpui-v1.x` release line. Older versi
 
 Qollect is an independent open-source project and its Windows builds (`Qollect-Setup-<version>-x64.exe` and `Qollect-Portable-<version>-x64.zip`) are currently **unsigned** (no commercial EV/OV code-signing certificate). As a result, Windows SmartScreen may show an "Unknown publisher" prompt on first launch, and heuristic scanners may occasionally flag global hotkey, clipboard listener, or auto-paste behavior.
 
-Before running a downloaded artifact, verify its SHA-256 checksum against the matching `SHA256SUMS.txt` attached to the [GitHub Release](https://github.com/zongqir-apps/qollector/releases):
+Before running a downloaded artifact, verify its SHA-256 checksum against the matching `SHA256SUMS.txt` attached to the [GitHub Release](https://github.com/zongqir-apps/qollect/releases):
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\Qollect-Setup-<version>-x64.exe
@@ -34,6 +34,6 @@ Compare the uppercase/lowercase hex digest printed by PowerShell with the entry 
 
 Please report suspected security issues privately through GitHub Security Advisories instead of opening a public issue:
 
-- <https://github.com/zongqir-apps/qollector/security/advisories/new>
+- <https://github.com/zongqir-apps/qollect/security/advisories/new>
 
 When reporting, include the Qollect version (`gpui-v*`), Windows build, reproduction steps, and potential impact. Please allow time for triage and a fix release before public disclosure.

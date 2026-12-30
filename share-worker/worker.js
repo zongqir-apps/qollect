@@ -980,7 +980,7 @@ function renderDocsHtml() {
         <div class="brand-icon">Q</div>
         <span>Qollect Share</span>
       </a>
-      <a href="https://github.com/zongqir-apps/qollector" target="_blank" rel="noopener" class="github-link">
+      <a href="https://github.com/zongqir-apps/qollect" target="_blank" rel="noopener" class="github-link">
         GitHub 源码 ↗
       </a>
     </header>
@@ -1037,7 +1037,7 @@ function renderDocsHtml() {
     </div>
 
     <div class="footer">
-      Powered by Cloudflare Workers · <a href="https://github.com/zongqir-apps/qollector" target="_blank" rel="noopener">Qollect 开源项目</a>
+      Powered by Cloudflare Workers · <a href="https://github.com/zongqir-apps/qollect" target="_blank" rel="noopener">Qollect 开源项目</a>
     </div>
   </div>
 </body>

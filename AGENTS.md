@@ -145,7 +145,7 @@ cargo clippy --workspace --lib -- -D clippy::correctness
 
 1. **唯一触发方式**：合并/提交代码至主开发分支（当前 `main`）且前置业务提交已按 **T1/T2** 通过对应本地门禁后，纯升版提交走 **T0 零重编**——更新 `Cargo.toml` 中 `[workspace.package].version` 并执行 `cargo update --workspace --offline` 秒级同步 `Cargo.lock`（无需重跑全仓单测、Windows 交叉检查或未改动的 Collector Go 测试），提交并推送分支及带注释标签 `gpui-v<version>` 至远端（`origin`），由 [`.github/workflows/release-gpui.yml`](.github/workflows/release-gpui.yml) 自动注入版本号编译、生成 Inno Setup 安装包与 Portable ZIP、上传 GitHub Release 与 R2。
 2. **发布后必验收**：
-   - `https://github.com/zongqir-apps/qollector/releases/tag/gpui-v<version>`
+   - `https://github.com/zongqir-apps/qollect/releases/tag/gpui-v<version>`
    - `https://dl.zongqir.com/releases/latest/gpui-latest.json`（版本号与 SHA-256 正确）
    - `https://dl.zongqir.com/releases/gpui-v<version>/Qollect-Setup-<version>-x64.exe` 可下载。
 3. **发版节奏与 Release 保留策略**：

@@ -13,7 +13,7 @@ English
      start "" "%~dp0qollect-gpui.exe"
 5. Integrity check:
    Verify the ZIP checksum against `SHA256SUMS.txt` from the matching GitHub Release:
-     https://github.com/zongqir-apps/qollector/releases
+     https://github.com/zongqir-apps/qollect/releases
    PowerShell command:
      Get-FileHash -Algorithm SHA256 .\Qollect-Portable-<version>-x64.zip
 
@@ -29,6 +29,6 @@ English
      start "" "%~dp0qollect-gpui.exe"
 5. 完整性校验：
    运行前建议对照对应 GitHub Release 中的 `SHA256SUMS.txt` 校验哈希：
-     https://github.com/zongqir-apps/qollector/releases
+     https://github.com/zongqir-apps/qollect/releases
    PowerShell 校验命令：
      Get-FileHash -Algorithm SHA256 .\Qollect-Portable-<version>-x64.zip

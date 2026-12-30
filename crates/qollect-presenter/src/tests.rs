@@ -2065,7 +2065,7 @@ async fn preview_skips_duplicate_quick_entities_for_links_and_bare_values() {
     };
 
     let mut plain_link = ClipboardItem::new_text(
-        "https://github.com/zongqir-apps/qollector/releases/tag/gpui-v1.4.2".to_string(),
+        "https://github.com/zongqir-apps/qollect/releases/tag/gpui-v1.4.2".to_string(),
         meta.clone(),
     );
     plain_link.type_ = "link".to_string();

@@ -1,4 +1,4 @@
-English | [简体中文](README.zh-CN.md) · [Website](https://qollect.zongqir.com) · [Releases](https://github.com/zongqir-apps/qollector/releases)
+English | [简体中文](README.zh-CN.md) · [Website](https://qollect.zongqir.com) · [Releases](https://github.com/zongqir-apps/qollect/releases)
 
 # Qollect
 
@@ -51,12 +51,12 @@ Qollect is designed for users who outgrow Windows' built-in clipboard history (`
 - **100% local storage**: Clipboard history, tags, notes, and thumbnails stay inside a local SQLite/FTS5 database. There are no accounts, no analytics, and no forced telemetry.
 - **Sensitive clipboard guard (on by default)**: Respects Windows clipboard exclusion flags (`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`) used by password managers.
 - **Zero idle outbound traffic**: Every optional integration (OCR AI Vision, AI Assistant, intranet SMTP, E2EE Share Relay, Go `collector/`) is disabled by default and never connects unless you configure it.
-- **Source builds have zero personal-domain calls**: Community and source builds query GitHub Releases directly (`github.com/zongqir-apps/qollector/releases/latest`). The `dl.zongqir.com` mirror is only enabled at compile time in official CI releases via `QOLLECT_UPDATE_MANIFEST_URL`, with automatic fallback to GitHub Releases.
+- **Source builds have zero personal-domain calls**: Community and source builds query GitHub Releases directly (`github.com/zongqir-apps/qollect/releases/latest`). The `dl.zongqir.com` mirror is only enabled at compile time in official CI releases via `QOLLECT_UPDATE_MANIFEST_URL`, with automatic fallback to GitHub Releases.
 - **Local-only diagnostics**: Crashes and fatal startup errors write to `crash.log` / `runtime.log` in your data folder (bounded size, credentials/tokens redacted, never auto-uploaded).
 
 ## Download & Installation
 
-Visit the [Qollect Website](https://qollect.zongqir.com) for an overview, or download the latest Windows x64 builds from [GitHub Releases](https://github.com/zongqir-apps/qollector/releases):
+Visit the [Qollect Website](https://qollect.zongqir.com) for an overview, or download the latest Windows x64 builds from [GitHub Releases](https://github.com/zongqir-apps/qollect/releases):
 
 - **Installer (zero-UAC)**: `Qollect-Setup-<version>-x64.exe` (installs under `%LOCALAPPDATA%\Qollect-GPUI`).
 - **Portable ZIP**: `Qollect-Portable-<version>-x64.zip` (extract with `fonts\` beside `qollect-gpui.exe`; set `QOLLECT_DATA_DIR` for self-contained data storage; available from `gpui-v1.4.8` onward).

@@ -58,11 +58,11 @@ scoop checkver -dir .\packaging\windows\scoop
 After publishing a `gpui-v*` GitHub Release:
 
 ```powershell
-wingetcreate new https://github.com/zongqir-apps/qollector/releases/download/gpui-v<version>/Qollect-Setup-<version>-x64.exe
+wingetcreate new https://github.com/zongqir-apps/qollect/releases/download/gpui-v<version>/Qollect-Setup-<version>-x64.exe
 ```
 
 Verify the generated manifests locally (`winget validate --manifest <dir>`), confirm the installer is silent-compatible (`/VERYSILENT /NORESTART`), and open a PR against `microsoft/winget-pkgs`. For subsequent versions, run:
 
 ```powershell
-wingetcreate update --urls https://github.com/zongqir-apps/qollector/releases/download/gpui-v<version>/Qollect-Setup-<version>-x64.exe --version <version> <PackageIdentifier>
+wingetcreate update --urls https://github.com/zongqir-apps/qollect/releases/download/gpui-v<version>/Qollect-Setup-<version>-x64.exe --version <version> <PackageIdentifier>
 ```
