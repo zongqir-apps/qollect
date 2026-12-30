@@ -19,6 +19,17 @@ mod stream;
 
 pub(crate) use image_cache::BoundedImageCache;
 
+pub(crate) const NORMAL_TITLE_BAR_HEIGHT_PX: f32 = 34.0;
+pub(crate) const PREVIEW_DRAWER_INDENT_PX: f32 = 58.0;
+
+pub(crate) fn preview_drawer_geometry(is_compact: bool) -> (f32, f32) {
+    if is_compact {
+        (0.0, 0.0)
+    } else {
+        (NORMAL_TITLE_BAR_HEIGHT_PX, PREVIEW_DRAWER_INDENT_PX)
+    }
+}
+
 pub(super) const HISTORY_ROW_COMPACT_PX: f32 = 60.0;
 pub(super) const HISTORY_ROW_IMAGE_PX: f32 = 122.0;
 pub(super) const HISTORY_ROW_EXTRA_PX: f32 = 84.0;
@@ -196,7 +207,8 @@ impl QollectHudView {
         let init_lang = initial_snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref()); let last_synced_preview_lang = init_lang.map(str::to_ascii_lowercase);
         let preview_textarea = crate::preview::highlighter::new_preview_editor_state(init_lang, initial_preview_text.clone(), window, cx);
 
-        let preview_drawer_open = initial_snapshot.density == WindowDensity::Normal;
+        // List-first startup: never obscure 86% of the HUD with an unrequested preview drawer.
+        let preview_drawer_open = false;
         let focus_handle = cx.focus_handle();
         let image_cache = BoundedImageCache::new(MAX_HUD_CACHED_IMAGES, cx);
         focus_handle.focus(window, cx);
@@ -410,8 +422,7 @@ impl Render for QollectHudView {
         let show_drawer = self.preview_drawer_open && self.snapshot.preview.is_some();
         let os_r = self.presenter.window_corner_radius_px();
         let corner_r = if is_compact { os_r.min(10.0) } else { os_r };
-        let drawer_top = if is_compact { 0.0 } else { 34.0 };
-        let drawer_indent = if is_compact { 0.0 } else { 58.0 };
+        let (drawer_top, drawer_indent) = preview_drawer_geometry(is_compact);
 
         let mut root = v_flex()
             .id("qollect-hud-root")

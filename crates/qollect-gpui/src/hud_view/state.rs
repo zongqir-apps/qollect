@@ -90,9 +90,8 @@ impl QollectHudView {
             window.resize(size(px(win_w), px(win_h)));
             self.shell_host.clamp_to_work_area(win_w, win_h);
             self.last_shown_at = Instant::now();
-            self.preview_drawer_open = self.snapshot.density == WindowDensity::Normal;
-            if self.preview_drawer_open {
-                self.preview_open_seq = self.preview_open_seq.wrapping_add(1);
+            if self.snapshot.density == WindowDensity::Mini {
+                self.preview_drawer_open = false;
             }
             self.more_actions_open = false;
             self.type_filter_open = false;

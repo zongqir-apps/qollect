@@ -68,7 +68,7 @@ pub enum SurfaceMode {
     Collection,
 }
 
-/// Window layout density (`800x600` Normal split-view vs `320x450` Mini single-column HUD).
+/// Window layout density (`420x540` Normal HUD vs `340x460` Mini compact HUD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WindowDensity {
     #[default]

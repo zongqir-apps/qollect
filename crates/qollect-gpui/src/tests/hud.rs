@@ -37,7 +37,10 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
             status.label(),
             Some("History|cards=2|selected=0|density=Normal")
         );
-        assert!(window.try_find("hud-preview-pane").is_some());
+        assert!(
+            window.try_find("hud-preview-pane").is_none(),
+            "preview drawer must start closed on initial mount (list-first)"
+        );
 
         // Click 1-click OTP quick entity button on top card (`839204`) -> copies WITHOUT hiding HUD!
         window.click(("card-entity", 0usize), cx);
@@ -199,7 +202,7 @@ async fn rapid_three_cycle_toggle_and_stale_epoch_sync_events_never_stall(
     cx: &mut TestAppContext,
 ) {
     let rig = build_populated_rig_with_visibility(false);
-    qollect_host::init_hud_lifecycle(false, 480, 560);
+    qollect_host::init_hud_lifecycle(false, 420, 540);
     let hk = parse_global_hotkey("Alt+X").expect("parse Alt+X");
     let tray_daemon = TrayDaemonHandle::headless_for_test(
         Some(hk),
@@ -411,6 +414,10 @@ async fn renders_local_png_thumbnail_and_full_preview_and_evicts_gpu_cache_on_tr
         Arc::clone(&rig.presenter),
         Arc::clone(&rig.shell_host),
     );
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
 
     // Verify card thumbnail container, split-pane preview reusing thumbnail (NO raw image decode yet!), and OCR drawer!
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
@@ -577,6 +584,10 @@ async fn renders_smart_transform_buttons_in_preview_supports_preview_toggle_and_
         Arc::clone(&rig.presenter),
         Arc::clone(&rig.shell_host),
     );
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
 
     cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("hud-preview-transforms").is_some()
@@ -640,6 +651,10 @@ async fn undo_toast_restores_deleted_card_and_hud_omits_permanent_key_hint_bar(
     })
     .await;
 
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
     // Trigger delete via preview delete button twice (arm -> confirm)
     cx.update_window(window.into(), |_, window, cx| {
         window.click("btn-preview-delete", cx);
@@ -851,10 +866,6 @@ async fn tag_filter_dropdown_excludes_ai_only_tags_while_preserving_fts_search(
             && window.try_find("btn-tag-filter-menu").is_some()
     })
     .await;
-    cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-preview-back", cx);
-    })
-    .unwrap();
     cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("hud-preview-pane").is_none()
     })
@@ -1138,6 +1149,10 @@ async fn preview_drawer_hides_duplicate_entity_pill_on_pure_link_and_keeps_mixed
         Arc::clone(&rig.presenter),
         Arc::clone(&rig.shell_host),
     );
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
 
     // Index 0 is the pure link item -> no redundant quick-entity chip.
     cx.update_window(window.into(), |_, window, cx| {
@@ -1188,11 +1203,7 @@ async fn titlebar_drag_area_remains_blank_across_surface_modes(
     }).unwrap();
     assert_eq!(drag_el, Some(None), "initial titlebar drag area should have no text label");
 
-    // Close preview drawer so Favorites button is uncovered, then verify blank drag bar in Favorites.
-    cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-preview-back", cx);
-    })
-    .unwrap();
+    // Favorites button is immediately uncovered because the preview drawer starts closed.
     cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("hud-preview-pane").is_none()
     })

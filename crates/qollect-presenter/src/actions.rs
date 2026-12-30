@@ -17,7 +17,7 @@ pub enum PresenterAction {
     Initialize,
     /// Notification from OS hotkey / tray that the panel visibility changed.
     SetPanelVisible(bool),
-    /// Switch between `Normal` (`800x600`) and `Mini` (`320x450`) density.
+    /// Switch between `Normal` (`420x540`) and `Mini` (`340x460`) density.
     SetWindowDensity(WindowDensity),
     /// Toggle `History <-> Collection` (`Tab` shortcut).
     ToggleSurfaceMode,

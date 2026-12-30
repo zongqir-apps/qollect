@@ -147,11 +147,15 @@ async fn email_relay_modal_opens_from_preview_and_saves_smtp_config(
     cx: &mut TestAppContext,
 ) {
     let rig = build_populated_rig_with_visibility(true);
-    let (window, _hud) = mount_hud_window(
+    let (window, hud) = mount_hud_window(
         cx,
         Arc::clone(&rig.presenter),
         Arc::clone(&rig.shell_host),
     );
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
 
     cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("btn-preview-email").is_some()
@@ -189,6 +193,10 @@ async fn switches_locale_live_across_hud_preview_modals_and_mini(cx: &mut TestAp
         Arc::clone(&rig.presenter),
         Arc::clone(&rig.shell_host),
     );
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
 
     cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("btn-preview-email").is_some()
@@ -438,7 +446,7 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
         register_hud_keybindings(cx);
     });
     let mut hud_entity = None;
-    let window = cx.open_window(size(px(320.), px(450.)), |window, cx| {
+    let window = cx.open_window(size(px(340.), px(460.)), |window, cx| {
         let view = cx.new(|cx| {
             let shell: Arc<dyn HudShellHost> = Arc::clone(&rig.shell_host) as Arc<dyn HudShellHost>;
             QollectHudView::new(Arc::clone(&rig.presenter), shell, window, cx)
@@ -520,8 +528,8 @@ fn resolves_hud_window_size_and_quick_note_theme_aliases() {
     };
     use crate::theme::QuickNoteThemeId;
 
-    assert_eq!(resolve_hud_window_size(WindowDensity::Mini, Some(700.0), Some(800.0)), (320.0, 450.0));
-    assert_eq!(resolve_hud_window_size(WindowDensity::Normal, None, None), (480.0, 560.0));
+    assert_eq!(resolve_hud_window_size(WindowDensity::Mini, Some(700.0), Some(800.0)), (340.0, 460.0));
+    assert_eq!(resolve_hud_window_size(WindowDensity::Normal, None, None), (420.0, 540.0));
     assert_eq!(
         resolve_hud_window_size(WindowDensity::Normal, Some(100.0), Some(200.0)),
         (MIN_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX)
@@ -600,4 +608,37 @@ async fn macos_theme_overrides_assign_all_semantic_roles_in_light_and_dark(cx: &
             assert_eq!(c.background.a, 0.0, "{mode} root background transparent");
         }
     });
+}
+
+#[gpui_kit::test]
+async fn preview_drawer_geometry_and_window_scoped_theme_switch_stay_consistent(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+    use crate::hud_view::{
+        NORMAL_TITLE_BAR_HEIGHT_PX, PREVIEW_DRAWER_INDENT_PX, preview_drawer_geometry,
+    };
+    use crate::theme;
+
+    assert_eq!(preview_drawer_geometry(true), (0.0, 0.0));
+    assert_eq!(
+        preview_drawer_geometry(false),
+        (NORMAL_TITLE_BAR_HEIGHT_PX, PREVIEW_DRAWER_INDENT_PX)
+    );
+    assert_eq!(preview_drawer_geometry(false), (34.0, 58.0));
+
+    cx.update(|cx| gpui_kit::init(cx));
+    let win = cx.open_window(size(px(720.), px(560.)), |window, cx| {
+        let view = cx.new(|_| gpui_kit::Empty);
+        Root::new(view, window, cx)
+    });
+    cx.update_window(win.into(), |_, window, cx| {
+        theme::apply_theme_mode("dark", Some(window), cx);
+        assert!(cx.theme().is_dark());
+        assert_eq!(cx.theme().tokens.background.color.a, 0.0);
+        theme::apply_theme_mode("light", Some(window), cx);
+        assert!(!cx.theme().is_dark());
+        assert_eq!(cx.theme().tokens.background.color.a, 0.0);
+    })
+    .unwrap();
 }

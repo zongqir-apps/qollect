@@ -8,7 +8,7 @@
 
 ## 界面预览
 
-| 浅色 · Normal (`480×560`) | 深色 · Normal (`480×560`) | 浅色 · Mini (`320×450`) |
+| 浅色 · Normal (`420×540`) | 深色 · Normal (`420×540`) | 浅色 · Mini (`340×460`) |
 | :---: | :---: | :---: |
 | <img src="docs/screenshots/hud-light-normal.png" alt="Qollect 浅色 Normal 视图与 JSON 语法高亮" width="270" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect 深色 Normal 视图与 JSON 语法高亮" width="270" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect 浅色 Mini 紧凑视图" width="180" /> |
 
@@ -35,7 +35,7 @@ Qollect 面向觉得 Windows 自带剪贴板历史（`Win+V`）不够用、希�
 ## 核心特性
 
 - **零配置主链路**：按下 `Alt+X` 唤出即可直接键入检索（SQLite FTS5），按 `Enter` 粘贴并自动隐藏回托盘。
-- **双形态与双主题**：支持 `Mini (320×450)` 与 `Normal (480×560)` 两种窗口密度、历史流与收藏区双视图，以及校准过的浅/深双色矿物主题。
+- **双形态与双主题**：支持 `Mini (340×460)` 与 `Normal (420×540)` 两种窗口密度、历史流与收藏区双视图，以及校准过的浅/深双色矿物主题。
 - **高速检索与整理**：行内 `#标签` 补全、类型筛选、`AND/OR` 标签组合、时间分段（`Alt+1..4`）、内联快捷备注（`F2`）、多选以及 FIFO/LIFO 粘贴队列（`Alt+Q`）。
 - **智能预览与本地转换**：支持色块预览、URL 解码、Base64 解码、JSON 美化/压缩、时间戳换算、混合文本与图片 OCR 快捷实体胶囊（验证码、邮箱、会议号、内嵌链接）及离线二维码分享。
 - **克制的缓存纪律**：入库缩略图封顶 `640px`，原图仅在打开灯箱时按需解码；隐藏回托盘立即清空图片缓存并触发工作集回收。

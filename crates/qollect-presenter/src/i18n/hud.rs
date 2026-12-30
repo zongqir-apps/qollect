@@ -180,8 +180,8 @@ pub struct HudText {
 }
 
 pub static HUD_ZH: HudText = HudText {
-    tip_expand_normal: "放大至 480×560 (Ctrl+M)",
-    tip_shrink_mini: "缩小至 320×450 (Ctrl+M)",
+    tip_expand_normal: "放大至 420×540 (Ctrl+M)",
+    tip_shrink_mini: "缩小至 340×460 (Ctrl+M)",
     tip_quick_note: "快捷记录笔记",
     tip_settings: "设置 (Ctrl+,)",
     tip_unpin: "取消置顶（失焦自动隐藏）",
@@ -345,8 +345,8 @@ pub static HUD_ZH: HudText = HudText {
 };
 
 pub static HUD_EN: HudText = HudText {
-    tip_expand_normal: "Expand to 480×560 (Ctrl+M)",
-    tip_shrink_mini: "Shrink to 320×450 (Ctrl+M)",
+    tip_expand_normal: "Expand to 420×540 (Ctrl+M)",
+    tip_shrink_mini: "Shrink to 340×460 (Ctrl+M)",
     tip_quick_note: "Quick Note",
     tip_settings: "Settings (Ctrl+,)",
     tip_unpin: "Unpin (auto-hide on blur)",
@@ -570,7 +570,7 @@ pub const fn shortcut_help_rows(locale: Locale) -> [(&'static str, &'static str)
             ("直接打字 · Ctrl+F", "即时搜索（支持 #标签）"),
             ("F2 / Ctrl+T", "快速备注 / 管理标签"),
             ("Alt+F / Del×2", "收藏 / 二次确认删除"),
-            ("Ctrl+M / Alt+D", "切换 320×450 ↔ 480×560"),
+            ("Ctrl+M / Alt+D", "切换 340×460 ↔ 420×540"),
             ("Ctrl+, / F1 / Esc", "设置 / 速查 / 逐层退出"),
         ],
         Locale::EnUs => [
@@ -585,7 +585,7 @@ pub const fn shortcut_help_rows(locale: Locale) -> [(&'static str, &'static str)
             ("Type · Ctrl+F", "Instant search (#tag supported)"),
             ("F2 / Ctrl+T", "Quick note / Edit tags"),
             ("Alt+F / Del×2", "Favorite / Confirm delete"),
-            ("Ctrl+M / Alt+D", "Toggle 320×450 ↔ 480×560"),
+            ("Ctrl+M / Alt+D", "Toggle 340×460 ↔ 420×540"),
             ("Ctrl+, / F1 / Esc", "Settings / Help / Dismiss"),
         ],
     }

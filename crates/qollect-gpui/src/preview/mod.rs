@@ -52,7 +52,7 @@ impl QollectHudView {
         let can_reveal = matches!(preview.item_type.as_str(), "image" | "file");
         let delete_armed = self.pending_delete_id.as_deref() == Some(preview.id.as_str());
         let ai_tags_busy = self.in_flight_ai_tag_ids.contains(&preview.id);
-        let (top_px, indent_px) = if is_compact { (0.0, 0.0) } else { (34.0, 58.0) };
+        let (top_px, indent_px) = crate::hud_view::preview_drawer_geometry(is_compact);
         let inline_tf_cap = if is_compact { 2usize } else { 4usize };
         let overflow_tfs: Vec<_> = preview.available_transforms.iter().skip(inline_tf_cap).cloned().collect();
         let has_overflow_menu = !overflow_tfs.is_empty() || is_compact;

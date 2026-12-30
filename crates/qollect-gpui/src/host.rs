@@ -74,18 +74,18 @@ impl SystemIntegrationPort for NativeSystemIntegrationPort {
     fn trim_working_set(&self) { trim_win32_working_set(); }
 }
 
-pub const MIN_NORMAL_WIDTH_PX: f32 = 360.0;
+pub const MIN_NORMAL_WIDTH_PX: f32 = 380.0;
 pub const MAX_NORMAL_WIDTH_PX: f32 = 760.0;
 pub const MIN_NORMAL_HEIGHT_PX: f32 = 400.0;
 pub const MAX_NORMAL_HEIGHT_PX: f32 = 900.0;
 
 /// Window pixel dimensions `(width, height)` for each HUD density mode:
-/// - `Mini`: exact legacy compact dimensions (`320x450`, matching `windowLayoutStorage.js`)
-/// - `Normal`: refined drawer-capable HUD (`480x560`, resizable via native Win11 edges)
+/// - `Mini`: sleek compact portrait (`340x460`, W/H `0.74`)
+/// - `Normal`: balanced drawer-capable HUD (`420x540`, W/H `0.78`, resizable via native edges)
 pub fn window_size_for_density(density: WindowDensity) -> (f32, f32) {
     match density {
-        WindowDensity::Normal => (480.0, 560.0),
-        WindowDensity::Mini => (320.0, 450.0),
+        WindowDensity::Normal => (420.0, 540.0),
+        WindowDensity::Mini => (340.0, 460.0),
     }
 }
 
@@ -95,10 +95,13 @@ pub fn resolve_hud_window_size(
     normal_height: Option<f32>,
 ) -> (f32, f32) {
     match density {
-        WindowDensity::Normal => (
-            normal_width.unwrap_or(480.0).clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
-            normal_height.unwrap_or(560.0).clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
-        ),
+        WindowDensity::Normal => {
+            let (def_w, def_h) = window_size_for_density(WindowDensity::Normal);
+            (
+                normal_width.unwrap_or(def_w).clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
+                normal_height.unwrap_or(def_h).clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
+            )
+        }
         WindowDensity::Mini => window_size_for_density(WindowDensity::Mini),
     }
 }
@@ -146,9 +149,23 @@ pub fn apply_window_rounding_for_gpui_window(window: &Window, is_dark: bool) {
     }
 }
 
+/// Refresh Win32 rounded corners + dark-mode frame tint for a non-HUD window (e.g. Settings)
+/// during a live theme switch; skips the HUD HWND already updated by `apply_macos_theme_overrides`.
+pub fn apply_window_rounding_for_secondary_window(window: &Window, is_dark: bool) {
+    if let Ok(wh) = HasWindowHandle::window_handle(window) {
+        if let RawWindowHandle::Win32(win32) = wh.as_raw() {
+            let raw = win32.hwnd.get() as usize;
+            if raw != 0 && raw != qollect_host::registered_hud_hwnd() {
+                apply_win32_rounded_corners(raw, is_dark);
+            }
+        }
+    }
+}
+
 impl NativeShellHost {
     pub fn new(presenter: Arc<QollectPresenter>, initial_visible: bool) -> Arc<Self> {
-        init_hud_lifecycle(initial_visible, 480, 560);
+        let (def_w, def_h) = window_size_for_density(WindowDensity::Normal);
+        init_hud_lifecycle(initial_visible, def_w as i32, def_h as i32);
         Arc::new(Self {
             presenter,
             native_hwnd: AtomicUsize::new(0),

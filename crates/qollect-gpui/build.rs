@@ -65,6 +65,10 @@ fn main() {
         let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
         let rc_path = out_dir.join("qollect-gpui-version.rc");
         std::fs::write(&rc_path, rc_content).expect("write generated .rc");
-        let _ = embed_resource::compile(&rc_path, embed_resource::NONE);
+        embed_resource::compile(&rc_path, embed_resource::NONE)
+            .manifest_required()
+            .unwrap_or_else(|err| {
+                panic!("failed to compile Windows resource {}: {err}", rc_path.display())
+            });
     }
 }

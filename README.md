@@ -8,7 +8,7 @@ A fast, native **Windows 10/11** clipboard manager built with **Rust + GPUI** (z
 
 ## Screenshots
 
-| Light · Normal (`480×560`) | Dark · Normal (`480×560`) | Light · Mini (`320×450`) |
+| Light · Normal (`420×540`) | Dark · Normal (`420×540`) | Light · Mini (`340×460`) |
 | :---: | :---: | :---: |
 | <img src="docs/screenshots/hud-light-normal.png" alt="Qollect Light Normal with JSON syntax highlighting" width="270" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect Dark Normal with JSON syntax highlighting" width="270" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect Light Mini compact stream" width="180" /> |
 
@@ -35,7 +35,7 @@ Qollect is designed for users who outgrow Windows' built-in clipboard history (`
 ## Key Features
 
 - **Zero-config core workflow**: Press `Alt+X`, type immediately to filter via SQLite FTS5, hit `Enter` to paste and hide back to the tray.
-- **Dual density modes & dual themes**: Switch between compact `Mini (320×450)` and `Normal (480×560)` layouts across History and Favorites views, with calibrated Light and Dark mineral palettes.
+- **Dual density modes & dual themes**: Switch between compact `Mini (340×460)` and `Normal (420×540)` layouts across History and Favorites views, with calibrated Light and Dark mineral palettes.
 - **Fast retrieval & organization**: Inline `#tag` autocomplete, type filters, `AND/OR` tag facets, date buckets (`Alt+1..4`), quick inline notes (`F2`), multi-select, and FIFO/LIFO paste queues (`Alt+Q`).
 - **Smart preview & local transforms**: Syntax-aware previews, color swatches, URL decode, Base64 decode, JSON pretty/compact, timestamp conversion, mixed-text/OCR quick-entity pills (OTP codes, emails, meeting IDs, embedded links), and offline QR sharing.
 - **Strict cache discipline**: Thumbnails are capped at `640px`, full-resolution images decode only inside the Lightbox, and hiding the HUD clears image caches and trims the working set.

@@ -31,7 +31,7 @@ pub struct HudLifecycleState {
 
 impl Default for HudLifecycleState {
     fn default() -> Self {
-        Self::new(false, 480, 560)
+        Self::new(false, 420, 540)
     }
 }
 

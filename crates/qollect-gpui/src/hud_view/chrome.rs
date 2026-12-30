@@ -10,7 +10,7 @@ impl QollectHudView {
         let has_manual_tags = self.snapshot.tag_facets.iter().any(|f| !f.is_ai_only);
         let update_badge = self.settings_handles.as_ref().and_then(|h| h.available_update());
 
-        let (title_h, title_px, search_px, search_pb) = if is_mini { (28.0, 8.0, 8.0, 6.0) } else { (34.0, 10.0, 12.0, 8.0) };
+        let (title_h, title_px, search_px, search_pb) = if is_mini { (28.0, 8.0, 8.0, 6.0) } else { (NORMAL_TITLE_BAR_HEIGHT_PX, 10.0, 12.0, 8.0) };
         let (search_gap, ctrl_h, ctrl_r, ctrl_icon) = if is_mini { (4.0, 24.0, RADIUS_SM, 11.5) } else { (6.0, 29.0, RADIUS_MD, 13.0) };
 
         let calm = |el: gpui_kit::AnyElement, keep_bright: bool| if keep_bright { el } else { div().opacity(if is_mini { 0.58 } else { 0.78 }).group_hover("hud-titlebar-group", |s| s.opacity(1.0)).child(el).into_any_element() };

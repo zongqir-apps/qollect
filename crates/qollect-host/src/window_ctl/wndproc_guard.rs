@@ -12,12 +12,16 @@ use super::REGISTERED_HUD_HWND;
 /// Extending exactly 1px on the top eliminates the 1px white non-client strip exposed behind
 /// rounded top corners under `WS_CAPTION | WS_THICKFRAME` + `WM_NCCALCSIZE(saved_top)`,
 /// without introducing the white corner halo caused by `{-1, -1, -1, -1}`.
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
 pub(super) const WIN11_TOP_FRAME_MARGINS: (i32, i32, i32, i32) = (0, 0, 1, 0);
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
 const WIN32_SC_MAXIMIZE: usize = 0xF030;
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
 const WIN32_SC_KEYMENU: usize = 0xF100;
 
 /// Suppress `SC_KEYMENU` (Alt-release invisible menu loop) and `SC_MAXIMIZE` (accidental popup
 /// maximization via double-click drag bar or Win+Up when GPUI forces `WS_MAXIMIZEBOX`).
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
 pub(super) fn should_block_hud_syscommand(wparam: usize) -> bool {
     matches!(wparam & 0xFFF0, WIN32_SC_KEYMENU | WIN32_SC_MAXIMIZE)
 }

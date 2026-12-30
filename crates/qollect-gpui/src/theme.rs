@@ -125,13 +125,16 @@ fn resolve_puhuiti_family(cx: &App) -> Option<SharedString> {
 }
 
 /// Apply user-selected `theme_mode` (`"light"` | `"dark"` | `"system"`) live across all GPUI windows.
-pub fn apply_theme_mode(mode: &str, window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_theme_mode(mode: &str, mut window: Option<&mut Window>, cx: &mut App) {
     match mode.trim().to_ascii_lowercase().as_str() {
-        "light" => Theme::change(ThemeMode::Light, window, cx),
-        "dark" => Theme::change(ThemeMode::Dark, window, cx),
-        _ => Theme::sync_system_appearance(window, cx),
+        "light" => Theme::change(ThemeMode::Light, window.as_deref_mut(), cx),
+        "dark" => Theme::change(ThemeMode::Dark, window.as_deref_mut(), cx),
+        _ => Theme::sync_system_appearance(window.as_deref_mut(), cx),
     }
     apply_macos_theme_overrides(cx);
+    if let Some(w) = window {
+        crate::host::apply_window_rounding_for_secondary_window(w, Theme::global(cx).is_dark());
+    }
     cx.refresh_windows();
 }
 

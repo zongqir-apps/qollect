@@ -13,8 +13,8 @@ const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_800;
 /// 2) Total non-test source lines across `crates/qollect-gpui/src/` must stay strictly `< 4,000` LOC (target `< 2,800` LOC).
 #[test]
 fn enforces_thin_shell_dependency_zero_unsafe_and_loc_budget_firewall() {
-    assert_eq!(window_size_for_density(WindowDensity::Normal), (480.0, 560.0));
-    assert_eq!(window_size_for_density(WindowDensity::Mini), (320.0, 450.0));
+    assert_eq!(window_size_for_density(WindowDensity::Normal), (420.0, 540.0));
+    assert_eq!(window_size_for_density(WindowDensity::Mini), (340.0, 460.0));
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
