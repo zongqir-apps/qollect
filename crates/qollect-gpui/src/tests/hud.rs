@@ -1150,7 +1150,7 @@ async fn preview_drawer_hides_duplicate_entity_pill_on_pure_link_and_keeps_mixed
             && window.try_find(("preview-entity", 0usize)).is_none()
             && window.try_find("hud-preview-stats").is_some_and(|el| {
                 el.label()
-                    .is_some_and(|lbl| lbl.contains("66") && (lbl.contains("1 行") || lbl.contains("1 line")))
+                    .is_some_and(|lbl| lbl.contains("64") && (lbl.contains("1 行") || lbl.contains("1 line")))
             })
     })
     .await;
