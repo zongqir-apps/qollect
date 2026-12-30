@@ -140,8 +140,9 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
     use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+        IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOP,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_RESTORE, SW_SHOW,
     };
 
     if raw_hwnd == 0 {
@@ -149,7 +150,7 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
     }
     let hwnd = HWND(raw_hwnd as *mut _);
     unsafe {
-        if IsIconic(hwnd).as_bool() {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
 

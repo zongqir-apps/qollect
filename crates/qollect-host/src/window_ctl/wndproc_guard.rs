@@ -8,6 +8,20 @@ pub enum HudWindowCommand {
 #[cfg(not(target_os = "windows"))]
 use super::REGISTERED_HUD_HWND;
 
+/// Win11 DWM frame margins extended into the client area for frameless rounded windows.
+/// Extending exactly 1px on the top eliminates the 1px white non-client strip exposed behind
+/// rounded top corners under `WS_CAPTION | WS_THICKFRAME` + `WM_NCCALCSIZE(saved_top)`,
+/// without introducing the white corner halo caused by `{-1, -1, -1, -1}`.
+pub(super) const WIN11_TOP_FRAME_MARGINS: (i32, i32, i32, i32) = (0, 0, 1, 0);
+const WIN32_SC_MAXIMIZE: usize = 0xF030;
+const WIN32_SC_KEYMENU: usize = 0xF100;
+
+/// Suppress `SC_KEYMENU` (Alt-release invisible menu loop) and `SC_MAXIMIZE` (accidental popup
+/// maximization via double-click drag bar or Win+Up when GPUI forces `WS_MAXIMIZEBOX`).
+pub(super) fn should_block_hud_syscommand(wparam: usize) -> bool {
+    matches!(wparam & 0xFFF0, WIN32_SC_KEYMENU | WIN32_SC_MAXIMIZE)
+}
+
 #[cfg(target_os = "windows")]
 mod hud_wndproc_guard {
     use std::collections::HashMap;
@@ -17,9 +31,10 @@ mod hud_wndproc_guard {
     use parking_lot::Mutex;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_BORDER_COLOR,
+        DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     };
+    use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn,
     };
@@ -35,9 +50,9 @@ mod hud_wndproc_guard {
         CallWindowProcW, DefWindowProcW, GetClientRect, GetWindowRect, IsZoomed, PeekMessageW,
         PostMessageW, SendMessageW, SetWindowLongPtrW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MSG, PM_REMOVE,
-        SC_KEYMENU, SIZE_MAXIMIZED, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DEADCHAR, WM_DPICHANGED,
-        WM_HOTKEY, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYUP,
-        WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
+        SC_KEYMENU, SC_MAXIMIZE, SIZE_MAXIMIZED, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DEADCHAR,
+        WM_DPICHANGED, WM_HOTKEY, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
+        WM_KEYUP, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
         WM_SYSKEYUP,
     };
 
@@ -107,6 +122,14 @@ mod hud_wndproc_guard {
                 (&raw const color_none).cast(),
                 std::mem::size_of_val(&color_none) as u32,
             );
+            let (cx_left, cx_right, cy_top, cy_bottom) = super::WIN11_TOP_FRAME_MARGINS;
+            let margins = MARGINS {
+                cxLeftWidth: cx_left,
+                cxRightWidth: cx_right,
+                cyTopHeight: cy_top,
+                cyBottomHeight: cy_bottom,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             return;
         }
 
@@ -438,8 +461,13 @@ mod hud_wndproc_guard {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            // Suppress Alt-released invisible system-menu modal loop on frameless HUD windows.
-            WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize => return LRESULT(0),
+            // Suppress Alt-released invisible system-menu modal loop and accidental maximization
+            // on frameless HUD popups (GPUI adds WS_MAXIMIZEBOX whenever is_resizable = true).
+            WM_SYSCOMMAND if super::should_block_hud_syscommand(wparam.0) => {
+                debug_assert_eq!(SC_KEYMENU as usize, super::WIN32_SC_KEYMENU);
+                debug_assert_eq!(SC_MAXIMIZE as usize, super::WIN32_SC_MAXIMIZE);
+                return LRESULT(0);
+            }
             // Never allow Alt+<key> system characters or system-menu beeps into the HUD.
             WM_SYSCHAR | WM_SYSDEADCHAR => return LRESULT(0),
             WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
@@ -653,5 +681,27 @@ pub fn hud_window_corner_radius_px() -> f32 {
     #[cfg(not(target_os = "windows"))]
     {
         10.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win11_top_frame_margins_only_extend_single_top_pixel() {
+        assert_eq!(WIN11_TOP_FRAME_MARGINS, (0, 0, 1, 0));
+    }
+
+    #[test]
+    fn hud_syscommand_guard_blocks_keymenu_and_maximize_only() {
+        assert!(should_block_hud_syscommand(WIN32_SC_KEYMENU));
+        assert!(should_block_hud_syscommand(WIN32_SC_KEYMENU | 0x0002));
+        assert!(should_block_hud_syscommand(WIN32_SC_MAXIMIZE));
+        assert!(should_block_hud_syscommand(WIN32_SC_MAXIMIZE | 0x0002));
+        assert!(!should_block_hud_syscommand(0xF010)); // SC_MOVE
+        assert!(!should_block_hud_syscommand(0xF000)); // SC_SIZE
+        assert!(!should_block_hud_syscommand(0xF060)); // SC_CLOSE
+        assert!(!should_block_hud_syscommand(0xF120)); // SC_RESTORE
     }
 }
