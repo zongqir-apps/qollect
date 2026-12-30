@@ -612,6 +612,9 @@ mod tests {
                 assert!(dib.len() == 40 + 16 * 16 * 4 + 16 * 4);
                 let xor_pixels = &dib[40..40 + 16 * 16 * 4];
                 assert!(xor_pixels.iter().any(|&b| b != 0));
+                // Outer corners must stay fully transparent so the icon adapts to any taskbar.
+                assert_eq!(xor_pixels[3], 0, "bottom-left corner alpha must be 0");
+                assert_eq!(xor_pixels[(15 * 16) * 4 + 3], 0, "top-left corner alpha must be 0");
                 rendered.push(dib);
             }
         }
