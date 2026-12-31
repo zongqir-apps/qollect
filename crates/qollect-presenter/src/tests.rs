@@ -227,11 +227,58 @@ fn enforces_presenter_dependency_firewall() {
             continue;
         }
         let content = std::fs::read_to_string(&path).expect("read presenter rs file");
-        let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-        let loc = prod.lines().count();
+        let mut prod_lines = 0usize;
+        let mut in_test_tail = false;
+        let mut test_brace_depth: usize = 0;
+        let mut expecting_test_item = false;
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if !in_test_tail {
+                if trimmed == "#[cfg(test)]" {
+                    assert!(
+                        line.starts_with("#[cfg(test)]"),
+                        "Inline indented #[cfg(test)] at {}:{} hides production code from LOC firewall; move #[cfg(test)] blocks to EOF",
+                        path.display(),
+                        line_no + 1
+                    );
+                    in_test_tail = true;
+                    expecting_test_item = true;
+                    continue;
+                }
+                prod_lines += 1;
+            } else if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            } else if test_brace_depth == 0 {
+                if trimmed == "#[cfg(test)]" {
+                    expecting_test_item = true;
+                    continue;
+                }
+                if expecting_test_item && trimmed.starts_with("#[") {
+                    continue;
+                }
+                assert!(
+                    expecting_test_item,
+                    "Production code after #[cfg(test)] at {}:{} bypasses LOC firewall; move #[cfg(test)] blocks to EOF",
+                    path.display(),
+                    line_no + 1
+                );
+                let opens = line.chars().filter(|&c| c == '{').count();
+                let closes = line.chars().filter(|&c| c == '}').count();
+                if opens > closes {
+                    test_brace_depth = opens - closes;
+                    expecting_test_item = false;
+                } else if trimmed.ends_with(';') || (opens > 0 && opens == closes) {
+                    expecting_test_item = false;
+                }
+            } else {
+                let opens = line.chars().filter(|&c| c == '{').count();
+                let closes = line.chars().filter(|&c| c == '}').count();
+                test_brace_depth = test_brace_depth.saturating_add(opens).saturating_sub(closes);
+            }
+        }
         assert!(
-            loc < 1_000,
-            "Single-file LOC limit exceeded in {}: {loc} >= 1000",
+            prod_lines < 1_000,
+            "Single-file LOC limit exceeded in {}: {prod_lines} >= 1000",
             path.display()
         );
     }
@@ -526,13 +573,13 @@ async fn keyboard_navigation_timeline_jumps_and_three_stage_escape() {
         "#34C759"
     );
 
-    // Move focus down and up with boundary clamping
+    // Move focus down and up with boundary clamping (nearest scroll avoids viewport jump)
     let eff_down = harness
         .presenter
         .dispatch(PresenterAction::MoveFocusDown)
         .await
         .unwrap();
-    assert_eq!(eff_down, vec![ShellEffect::ScrollToCardIndex(1)]);
+    assert_eq!(eff_down, vec![ShellEffect::EnsureCardVisible(1)]);
     assert_eq!(harness.presenter.snapshot().cards[1].id.as_ref(), yesterday_id.as_str());
 
     // Jump directly to Last7Days via Alt+3 timeline bucket
@@ -743,6 +790,7 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
     );
 
     // Drain FIFO queue across 3 ConfirmPaste calls
+    let loc = crate::i18n::Locale::from_tag(&harness.presenter.snapshot().language);
     let p1 = harness
         .presenter
         .dispatch(PresenterAction::ConfirmPaste {
@@ -750,7 +798,15 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
         })
         .await
         .unwrap();
-    assert_eq!(p1, vec![ShellEffect::TriggerForegroundAutoPaste]);
+    assert_eq!(
+        p1,
+        vec![
+            ShellEffect::ToastFeedback {
+                message: crate::i18n::toasts::queue_item_remaining(loc, 2),
+            },
+            ShellEffect::TriggerForegroundAutoPaste,
+        ]
+    );
     assert!(harness.presenter.snapshot().is_panel_visible);
 
     let p2 = harness
@@ -760,7 +816,15 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
         })
         .await
         .unwrap();
-    assert_eq!(p2, vec![ShellEffect::TriggerForegroundAutoPaste]);
+    assert_eq!(
+        p2,
+        vec![
+            ShellEffect::ToastFeedback {
+                message: crate::i18n::toasts::queue_item_remaining(loc, 1),
+            },
+            ShellEffect::TriggerForegroundAutoPaste,
+        ]
+    );
 
     let p3 = harness
         .presenter
@@ -844,19 +908,32 @@ async fn fifo_lifo_paste_queues_merged_paste_and_quick_entity_paste() {
         vec!["STEP_ONE | STEP_THREE"]
     );
 
-    // Quick entity click (e.g. OTP 1-click) copies without hiding the HUD window!
-    let otp_eff = harness
+    // Quick entity click (e.g. OTP 1-click): auto_paste=true hides HUD and auto-pastes; auto_paste=false copies only.
+    let otp_copy_eff = harness
         .presenter
         .dispatch(PresenterAction::PasteQuickEntity {
             value: "839204".to_string(),
+            auto_paste: false,
         })
         .await
         .unwrap();
-    assert!(!otp_eff.contains(&ShellEffect::HideWindow));
+    assert!(!otp_copy_eff.contains(&ShellEffect::HideWindow));
     assert!(matches!(
-        otp_eff.as_slice(),
+        otp_copy_eff.as_slice(),
         [ShellEffect::ToastFeedback { .. }]
     ));
+    assert_eq!(harness.clipboard.take_written(), vec!["839204"]);
+
+    let otp_paste_eff = harness
+        .presenter
+        .dispatch(PresenterAction::PasteQuickEntity {
+            value: "839204".to_string(),
+            auto_paste: true,
+        })
+        .await
+        .unwrap();
+    assert!(otp_paste_eff.contains(&ShellEffect::HideWindow));
+    assert!(otp_paste_eff.contains(&ShellEffect::TriggerForegroundAutoPaste));
     assert_eq!(harness.clipboard.take_written(), vec!["839204"]);
 
     // Ensure generic tech text mentioning "code" + "1000" is NEVER misclassified as an OTP
@@ -1031,6 +1108,11 @@ async fn hydrates_truncated_large_item_in_preview_and_supports_load_more_paginat
     harness
         .presenter
         .dispatch(PresenterAction::SetPanelVisible(true))
+        .await
+        .unwrap();
+    harness
+        .presenter
+        .dispatch(PresenterAction::SetPreviewOpen(true))
         .await
         .unwrap();
 
@@ -2186,4 +2268,517 @@ async fn preview_stats_and_titlebar_status_format_bilingually() {
     assert_eq!(hud::preview_content_stats(Locale::ZhCn, 20, 3), "20 字 · 3 行");
     assert_eq!(hud::preview_content_stats(Locale::EnUs, 12, 1), "12 chars · 1 line");
     assert_eq!(hud::preview_content_stats(Locale::EnUs, 20, 3), "20 chars · 3 lines");
+}
+
+#[tokio::test]
+async fn idle_trim_delays_keep_sqlite_warm_for_120s_and_tag_facets_cache_tracks_dirty_state() {
+    use crate::ports::{
+        DEEP_IDLE_MEMORY_TRIM_DELAY, IDLE_MEMORY_TRIM_DELAY, WORKING_SET_EMPTY_IDLE_DELAY,
+    };
+
+    assert_eq!(IDLE_MEMORY_TRIM_DELAY, Duration::from_secs(120));
+    assert_eq!(DEEP_IDLE_MEMORY_TRIM_DELAY, Duration::from_secs(600));
+    assert_eq!(WORKING_SET_EMPTY_IDLE_DELAY, Duration::from_secs(3600));
+
+    let fixed_now = 1_775_170_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    for i in 0..25 {
+        let tags = if i == 0 { &["init"][..] } else { &[][..] };
+        insert_timed_text(&harness.manager, &format!("item-{i:02}"), fixed_now - i, false, tags)
+            .await;
+    }
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().tag_facets.len(), 1);
+    assert!(!harness.presenter.state.lock().await.tag_facets_dirty);
+
+    // Search, type filter, LoadMore, and clean hide/show roundtrip keep tag_facets cache clean.
+    harness.presenter.dispatch(PresenterAction::SearchImmediate("item-0".into())).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetTypeFilter(ContentTypeFilter::Text)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ClearActiveFilters).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(false)).await.unwrap();
+    assert!(!harness.presenter.state.lock().await.tag_facets_dirty);
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    assert!(!harness.presenter.state.lock().await.tag_facets_dirty);
+
+    // Insert a tagged item directly in DB and signal RefreshFromCore while hidden:
+    // - retains <= HIDDEN_RETAINED_ITEMS
+    // - updates today_count and latest_capture_seq
+    // - defers tag_facets refresh until SetPanelVisible(true)
+    let real_now = chrono::Utc::now().timestamp();
+    let before_seq = harness.presenter.snapshot().latest_capture_seq;
+    let before_today = harness.presenter.snapshot().today_count;
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(false)).await.unwrap();
+    insert_timed_text(&harness.manager, "fresh-tagged", real_now, false, &["urgent"]).await;
+    harness.presenter.dispatch(PresenterAction::RefreshFromCore).await.unwrap();
+
+    let hidden_snap = harness.presenter.snapshot();
+    assert!(hidden_snap.cards.len() <= crate::presenter::HIDDEN_RETAINED_ITEMS);
+    assert_eq!(hidden_snap.today_count, before_today + 1);
+    assert!(hidden_snap.latest_capture_seq > before_seq);
+    assert!(harness.presenter.state.lock().await.tag_facets_dirty);
+    assert!(
+        !hidden_snap.tag_facets.iter().any(|f| f.tag == "urgent"),
+        "hidden RefreshFromCore should defer get_tag_facets until wake"
+    );
+
+    // Waking restores full list and refreshes tag_facets.
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    let woken = harness.presenter.snapshot();
+    assert_eq!(woken.cards.len(), 26);
+    assert!(woken.tag_facets.iter().any(|f| f.tag == "urgent"));
+    assert!(!harness.presenter.state.lock().await.tag_facets_dirty);
+
+    // Direct tag mutation invalidates and refreshes facets immediately when visible.
+    let top_id = woken.cards[0].id.to_string();
+    harness
+        .presenter
+        .dispatch(PresenterAction::SetItemTags {
+            item_id: top_id,
+            tags: vec!["urgent".into(), "followup".into()],
+        })
+        .await
+        .unwrap();
+    let updated = harness.presenter.snapshot();
+    assert!(updated.tag_facets.iter().any(|f| f.tag == "followup"));
+    assert!(!harness.presenter.state.lock().await.tag_facets_dirty);
+
+    // Switching surface refreshes facets for Collection surface.
+    harness.presenter.dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::Collection)).await.unwrap();
+    assert_eq!(
+        harness.presenter.state.lock().await.tag_facets_surface,
+        Some(SurfaceMode::Collection)
+    );
+    assert!(harness.presenter.snapshot().tag_facets.is_empty());
+}
+
+#[tokio::test]
+async fn focus_navigation_skips_full_hydration_when_preview_closed_and_hydrates_on_open() {
+    let fixed_now = 1_775_170_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let long_body = "LONG_BODY_PREFIX_".to_string() + &"x".repeat(4_000) + "_UNIQUE_TAIL_MARKER";
+    insert_timed_text(&harness.manager, "short top item", fixed_now, false, &[]).await;
+    insert_timed_text(&harness.manager, &long_body, fixed_now - 10, false, &[]).await;
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    // Closing preview drawer does not bump revision or trigger DB read on MoveFocusDown.
+    let rev_before_close = harness.presenter.snapshot().revision;
+    harness.presenter.dispatch(PresenterAction::SetPreviewOpen(false)).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().revision, rev_before_close);
+
+    harness.presenter.dispatch(PresenterAction::MoveFocusDown).await.unwrap();
+    let light_snap = harness.presenter.snapshot();
+    assert_eq!(light_snap.focused_index, Some(1));
+    assert!(!light_snap.cards[0].is_focused);
+    assert!(light_snap.cards[1].is_focused);
+    let light_preview = light_snap.preview.as_ref().expect("light preview exists");
+    assert!(
+        !light_preview.body_text.contains("_UNIQUE_TAIL_MARKER"),
+        "closed preview must skip full DB hydration during arrow navigation"
+    );
+
+    // Opening preview drawer immediately hydrates the full untruncated item body.
+    harness.presenter.dispatch(PresenterAction::SetPreviewOpen(true)).await.unwrap();
+    let full_snap = harness.presenter.snapshot();
+    let full_preview = full_snap.preview.as_ref().expect("full preview exists");
+    assert!(
+        full_preview.body_text.contains("_UNIQUE_TAIL_MARKER"),
+        "opening preview must hydrate full body on demand"
+    );
+}
+
+#[tokio::test]
+async fn initialize_for_startup_minimized_skips_tag_facets_and_hydrates_on_first_reveal() {
+    let now_ts = chrono::Utc::now().timestamp();
+    let harness_min = setup_harness_at_clock(now_ts).await;
+    for idx in 0..25 {
+        insert_timed_text(
+            &harness_min.manager,
+            &format!("startup item {idx}"),
+            now_ts - idx,
+            false,
+            &["work"],
+        )
+        .await;
+    }
+    let cfg = qollect_core::config::GeneralConfig::default();
+    harness_min
+        .presenter
+        .initialize_for_startup(false, &cfg)
+        .await
+        .unwrap();
+    let min_snap = harness_min.presenter.snapshot();
+    assert_eq!(min_snap.revision, 1);
+    assert_eq!(min_snap.cards.len(), 16);
+    assert!(min_snap.tag_facets.is_empty());
+    assert!(min_snap.preview.is_none());
+    assert_eq!(min_snap.today_count, 25);
+
+    harness_min
+        .presenter
+        .dispatch(PresenterAction::SetPanelVisible(true))
+        .await
+        .unwrap();
+    let woken = harness_min.presenter.snapshot();
+    assert_eq!(woken.cards.len(), 25);
+    assert!(!woken.tag_facets.is_empty());
+    assert!(woken.preview.is_some());
+
+    let harness_vis = setup_harness_at_clock(now_ts).await;
+    for idx in 0..25 {
+        insert_timed_text(
+            &harness_vis.manager,
+            &format!("visible item {idx}"),
+            now_ts - idx,
+            false,
+            &["work"],
+        )
+        .await;
+    }
+    harness_vis
+        .presenter
+        .initialize_for_startup(true, &cfg)
+        .await
+        .unwrap();
+    let vis_snap = harness_vis.presenter.snapshot();
+    assert_eq!(vis_snap.revision, 1);
+    assert_eq!(vis_snap.cards.len(), 25);
+    assert!(vis_snap.preview.is_some());
+    assert!(!vis_snap.tag_facets.is_empty());
+}
+
+#[tokio::test]
+async fn hiding_panel_clears_selection_when_queue_off_and_preserves_when_queue_active() {
+    let fixed_now = 1_775_190_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    insert_timed_text(&harness.manager, "item a", fixed_now, false, &[]).await;
+    insert_timed_text(&harness.manager, "item b", fixed_now - 10, false, &[]).await;
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    let id_a = harness.presenter.snapshot().cards[0].id.to_string();
+
+    // Queue Off: accidental multi-select clears on hide.
+    harness.presenter.dispatch(PresenterAction::ToggleSelectItem(id_a.clone())).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id_a.clone()]);
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(false)).await.unwrap();
+    assert!(harness.presenter.snapshot().selected_ids.is_empty());
+
+    // Queue Fifo: active sequential paste queue survives hide/re-open.
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPasteQueueMode(PasteQueueMode::Fifo)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ToggleSelectItem(id_a.clone())).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(false)).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id_a]);
+}
+
+#[tokio::test]
+async fn arrow_navigation_emits_ensure_visible_and_zero_hit_search_skips_recent_history() {
+    let fixed_now = 1_775_200_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    insert_timed_text(&harness.manager, "alpha record", fixed_now, false, &[]).await;
+    insert_timed_text(&harness.manager, "beta record", fixed_now - 86_400, false, &[]).await;
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    let fx_down = harness.presenter.dispatch(PresenterAction::MoveFocusDown).await.unwrap();
+    assert!(fx_down.contains(&ShellEffect::EnsureCardVisible(1)));
+    assert!(!fx_down.contains(&ShellEffect::ScrollToCardIndex(1)));
+
+    let fx_up = harness.presenter.dispatch(PresenterAction::MoveFocusUp).await.unwrap();
+    assert!(fx_up.contains(&ShellEffect::EnsureCardVisible(0)));
+
+    let fx_jump = harness
+        .presenter
+        .dispatch(PresenterAction::JumpToTimelineBucket(TimelineBucket::Yesterday))
+        .await
+        .unwrap();
+    assert!(fx_jump.contains(&ShellEffect::ScrollToCardIndex(1)));
+
+    // Zero-hit typos must not pollute recent_searches.
+    harness
+        .presenter
+        .dispatch(PresenterAction::SearchImmediate("nonexistent_typo_xyz".into()))
+        .await
+        .unwrap();
+    assert!(harness.presenter.snapshot().active_filter.recent_searches.is_empty());
+
+    // Matching query records cleanly.
+    harness
+        .presenter
+        .dispatch(PresenterAction::SearchImmediate("alpha".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.presenter.snapshot().active_filter.recent_searches,
+        vec!["alpha"]
+    );
+}
+
+#[tokio::test]
+async fn copy_item_only_plain_text_does_not_overwrite_clipboard_with_empty_string_for_unocrd_image() {
+    let fixed_now = 1_775_205_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+
+    let img_path = harness.manager.image_dir().join("sample_no_ocr.png");
+    std::fs::create_dir_all(img_path.parent().unwrap()).unwrap();
+    std::fs::write(&img_path, b"fake-png-bytes").unwrap();
+
+    let mut img_item = ClipboardItem::new_text(
+        String::new(),
+        WindowMetadata {
+            source_app: "SnippingTool".into(),
+            window_title: String::new(),
+            source_url: None,
+            is_self: false,
+        },
+    );
+    img_item.type_ = "image".into();
+    img_item.image_paths = Some(serde_json::json!({ "original": img_path.to_string_lossy() }).to_string());
+    img_item.created_at = fixed_now;
+    img_item.updated_at = fixed_now;
+    let img_id = img_item.id.clone();
+    harness.manager.insert_item(&img_item).await.unwrap();
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    let fx = harness
+        .presenter
+        .dispatch(PresenterAction::CopyItemOnly {
+            item_id: img_id,
+            plain_text_only: true,
+        })
+        .await
+        .unwrap();
+    let toast = fx.iter().find_map(|e| match e {
+        ShellEffect::ToastFeedback { message } => Some(message.as_str()),
+        _ => None,
+    });
+    assert!(
+        toast.is_some_and(|m| !m.contains("纯文本") && !m.contains("plain text")),
+        "un-OCR'd image should fall back to standard image copy instead of empty plain text: {toast:?}"
+    );
+}
+
+#[tokio::test]
+async fn cross_search_selection_survives_queue_resets_on_drain_and_shift_range_narrows_cleanly() {
+    let fixed_now = 1_775_210_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let id1 = insert_timed_text(&harness.manager, "contract alpha", fixed_now, false, &[]).await;
+    let id2 = insert_timed_text(&harness.manager, "middle beta", fixed_now - 10, false, &[]).await;
+    let id3 = insert_timed_text(&harness.manager, "account gamma", fixed_now - 20, false, &[]).await;
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    // Cross-search multi-select: select id1 under "contract", then search "account" and add id3.
+    harness.presenter.dispatch(PresenterAction::SearchImmediate("contract".into())).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ToggleSelectItem(id1.clone())).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SearchImmediate("account".into())).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id1.clone()]);
+    harness.presenter.dispatch(PresenterAction::ToggleSelectItem(id3.clone())).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id1.clone(), id3.clone()]);
+
+    // Unified default merge separator is "\n".
+    harness.presenter.dispatch(PresenterAction::CopyMergedSelected { separator: None }).await.unwrap();
+    let written = harness.clipboard.take_written();
+    assert_eq!(
+        written.last().map(String::as_str),
+        Some("contract alpha\naccount gamma")
+    );
+
+    // Queue drain resets queue_mode back to Off so future multi-select never gets stuck pinned.
+    harness.presenter.dispatch(PresenterAction::SetPasteQueueMode(PasteQueueMode::Fifo)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ConfirmPaste { plain_text_only: false }).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().queue_mode, PasteQueueMode::Fifo);
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id3.clone()]);
+    harness.presenter.dispatch(PresenterAction::ConfirmPaste { plain_text_only: false }).await.unwrap();
+    assert!(harness.presenter.snapshot().selected_ids.is_empty());
+    assert_eq!(harness.presenter.snapshot().queue_mode, PasteQueueMode::Off);
+
+    // Shift+Click range from fixed anchor can both expand (0..=2) and narrow back (0..=1).
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ClearActiveFilters).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ToggleSelectItem(id1.clone())).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().focused_index, Some(0));
+    harness.presenter.dispatch(PresenterAction::SelectRangeTo { item_id: id3.clone() }).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id1.clone(), id2.clone(), id3.clone()]);
+    harness.presenter.dispatch(PresenterAction::SelectRangeTo { item_id: id2.clone() }).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids, vec![id1.clone(), id2.clone()]);
+}
+
+#[test]
+fn extract_quick_entities_prioritizes_otp_and_meeting_before_url() {
+    let msg = "访问 https://login.example.com/auth 或联系 help@example.com ，本次验证码 482913 ，会议号 987-654-321";
+    let entities = crate::format::extract_quick_entities(msg);
+    assert_eq!(entities.first().map(|e| e.kind), Some(QuickEntityKind::VerificationCode));
+    assert_eq!(entities.first().map(|e| e.value.as_str()), Some("482913"));
+    assert_eq!(entities.get(1).map(|e| e.kind), Some(QuickEntityKind::MeetingId));
+    assert!(entities.iter().any(|e| e.kind == QuickEntityKind::Url));
+    assert!(entities.iter().any(|e| e.kind == QuickEntityKind::Email));
+}
+
+#[test]
+fn extract_quick_entities_handles_unspaced_cjk_mixed_email_and_url() {
+    let msg = "联系help@example.com，详情https://login.example.com/guide。本次验证码482913！";
+    let entities = crate::format::extract_quick_entities(msg);
+    assert_eq!(entities.first().map(|e| e.kind), Some(QuickEntityKind::VerificationCode));
+    assert_eq!(entities.first().map(|e| e.value.as_str()), Some("482913"));
+    assert!(entities.iter().any(|e| e.kind == QuickEntityKind::Email && e.value == "help@example.com"));
+    assert!(entities.iter().any(|e| e.kind == QuickEntityKind::Url && e.value == "https://login.example.com/guide"));
+}
+
+#[tokio::test]
+async fn refresh_preserves_focus_while_preview_open_and_clear_ephemeral_bumps_seq() {
+    let fixed_now = 1_775_220_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let id1 = insert_timed_text(&harness.manager, "older record", fixed_now - 20, false, &[]).await;
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPreviewOpen(true)).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().focused_index, Some(0));
+
+    // New item arrives while user is inspecting id1 in the preview drawer: focus stays on id1.
+    insert_timed_text(&harness.manager, "brand new record", fixed_now, false, &[]).await;
+    harness.presenter.dispatch(PresenterAction::RefreshFromCore).await.unwrap();
+    let snap = harness.presenter.snapshot();
+    assert_eq!(
+        snap.focused_index.and_then(|i| snap.cards.get(i)).map(|c| c.id.as_ref()),
+        Some(id1.as_str())
+    );
+
+    // clear_ephemeral_ui_state resets filters/queue and bumps data_cleared_seq for UI cache wipe.
+    let seq_before = snap.data_cleared_seq;
+    harness.presenter.dispatch(PresenterAction::SetPasteQueueMode(PasteQueueMode::Fifo)).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SearchImmediate("record".into())).await.unwrap();
+    harness.presenter.clear_ephemeral_ui_state().await;
+    harness.presenter.dispatch(PresenterAction::RefreshFromCore).await.unwrap();
+    let after = harness.presenter.snapshot();
+    assert!(after.data_cleared_seq > seq_before);
+    assert_eq!(after.queue_mode, PasteQueueMode::Off);
+    assert!(after.active_filter.input_query.is_empty());
+}
+
+#[tokio::test]
+async fn keyboard_paging_range_select_source_filter_pin_fav_and_timeline_toast() {
+    let fixed_now = 1_775_230_000;
+    let harness = setup_harness_at_clock(fixed_now).await;
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let mut item = ClipboardItem::new_text(
+            format!("item-{i}"),
+            WindowMetadata {
+                source_app: if i % 2 == 0 { "VSCode".into() } else { "Chrome".into() },
+                window_title: String::new(),
+                source_url: None,
+                is_self: false,
+            },
+        );
+        item.created_at = fixed_now - (10 - i) as i64 * 10;
+        item.updated_at = item.created_at;
+        item.is_favorite = i < 3;
+        harness.manager.insert_item(&item).await.unwrap();
+        if i < 3 {
+            harness.manager.set_favorite(&item.id, true).await.unwrap();
+        }
+        ids.push(item.id);
+    }
+
+    harness.presenter.dispatch(PresenterAction::Initialize).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::SetPanelVisible(true)).await.unwrap();
+
+    // PageDown / PageUp / First / Last
+    harness.presenter.dispatch(PresenterAction::MoveFocusPageDown).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().focused_index, Some(8));
+    harness.presenter.dispatch(PresenterAction::MoveFocusLast).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().focused_index, Some(9));
+    harness.presenter.dispatch(PresenterAction::MoveFocusFirst).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().focused_index, Some(0));
+
+    // Shift+Down range selection
+    harness.presenter.dispatch(PresenterAction::ExtendSelectionDown).await.unwrap();
+    harness.presenter.dispatch(PresenterAction::ExtendSelectionDown).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids.len(), 3);
+    harness.presenter.dispatch(PresenterAction::ExtendSelectionUp).await.unwrap();
+    assert_eq!(harness.presenter.snapshot().selected_ids.len(), 2);
+
+    // Source app filter
+    harness.presenter.dispatch(PresenterAction::SetSourceFilter(Some("VSCode".into()))).await.unwrap();
+    let src_snap = harness.presenter.snapshot();
+    assert_eq!(src_snap.active_filter.source_app.as_deref(), Some("VSCode"));
+    assert_eq!(src_snap.cards.len(), 5);
+    assert!(src_snap.cards.iter().all(|c| c.source_app == "VSCode"));
+    harness.presenter.dispatch(PresenterAction::SetSourceFilter(None)).await.unwrap();
+
+    // Empty timeline bucket shows toast instead of silent no-op
+    let eff = harness.presenter.dispatch(PresenterAction::JumpToTimelineBucket(TimelineBucket::Yesterday)).await.unwrap();
+    assert!(eff.iter().any(|e| matches!(e, ShellEffect::ToastFeedback { .. })));
+
+    // Pin favorite to top in Collection
+    harness.presenter.dispatch(PresenterAction::SetSurfaceMode(SurfaceMode::Collection)).await.unwrap();
+    let target_pin = ids[0].clone();
+    harness.presenter.dispatch(PresenterAction::PinFavoriteToTop { item_id: target_pin.clone() }).await.unwrap();
+    let coll_snap = harness.presenter.snapshot();
+    assert_eq!(coll_snap.cards.first().map(|c| c.id.as_ref()), Some(target_pin.as_str()));
+}
+
+#[tokio::test]
+async fn set_system_port_replays_cold_start_hud_position_mode_and_last_coords() {
+    use parking_lot::Mutex as SyncMutex;
+
+    struct RecordingPositionPort {
+        modes: SyncMutex<Vec<String>>,
+        coords: SyncMutex<Option<(i32, i32)>>,
+    }
+
+    impl crate::SystemIntegrationPort for RecordingPositionPort {
+        fn set_hud_position_mode(&self, mode: &str) {
+            self.modes.lock().push(mode.to_string());
+        }
+        fn record_last_hud_position(&self, x: i32, y: i32) {
+            *self.coords.lock() = Some((x, y));
+        }
+        fn last_hud_position(&self) -> Option<(i32, i32)> {
+            *self.coords.lock()
+        }
+    }
+
+    let harness = setup_harness_at_clock(1_775_240_000).await;
+    // Persist saved last HUD position in UI prefs before startup
+    let saved_prefs = crate::UiLayoutPrefs {
+        last_hud_x: Some(640),
+        last_hud_y: Some(220),
+        ..crate::UiLayoutPrefs::default()
+    };
+    harness
+        .manager
+        .config_repo()
+        .save_raw_config_value(
+            crate::UI_PREFS_CONFIG_KEY,
+            &serde_json::to_string(&saved_prefs).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Simulate AppRuntime::start calling initialize_for_startup BEFORE main.rs injects NativeSystemIntegrationPort
+    let mut cfg = qollect_core::config::GeneralConfig::default();
+    cfg.hud_position_mode = "last".to_string();
+    harness
+        .presenter
+        .initialize_for_startup(false, &cfg)
+        .await
+        .unwrap();
+
+    // Inject the real platform port after startup initialization
+    let port = Arc::new(RecordingPositionPort {
+        modes: SyncMutex::new(Vec::new()),
+        coords: SyncMutex::new(None),
+    });
+    harness.presenter.set_system_port(port.clone());
+
+    assert_eq!(port.modes.lock().as_slice(), &["last".to_string()]);
+    assert_eq!(*port.coords.lock(), Some((640, 220)));
 }

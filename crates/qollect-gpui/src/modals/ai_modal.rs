@@ -11,13 +11,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, Entity, MouseButton, Subscription, Window,
-    div, ease_out_quint, px,
+    Animation, AnimationExt as _, AnyElement, Context, Entity, Focusable as _, MouseButton,
+    Subscription, Window, div, ease_out_quint, px,
 };
 
 use qollect_presenter::{Locale, hud_text};
 use crate::keymap::{HudSaveQuickNote, HudSmartEscape};
-use crate::modals::{field_input_box, modal_backdrop, modal_card, modal_close_btn, modal_header};
+use crate::modals::{
+    field_input_box, modal_backdrop, modal_card, modal_card_max_height, modal_close_btn,
+    modal_header,
+};
 use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, TEXT_META, action_button};
 
 fn ai_presets(locale: Locale) -> [(&'static str, &'static str); 5] {
@@ -41,6 +44,7 @@ pub struct AiModalState {
     pub output_textarea: Entity<TextareaState>,
     pub _sub: Subscription,
     pub is_loading: bool,
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub output: Option<String>,
     pub error: Option<String>,
 }
@@ -48,6 +52,7 @@ pub struct AiModalState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiModalEvent {
     Close,
+    Cancel,
     RunPreset(&'static str),
     RunCustom,
     Retry,
@@ -86,9 +91,17 @@ impl AiModalState {
             output_textarea,
             _sub: sub,
             is_loading: false,
+            cancel_flag: None,
             output: None,
             error: None,
         }
+    }
+
+    pub fn cancel_in_flight(&mut self) {
+        if let Some(flag) = self.cancel_flag.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.is_loading = false;
     }
 
     pub fn set_output(&mut self, text: Option<String>, window: &mut Window, cx: &mut gpui_kit::App) {
@@ -103,6 +116,7 @@ pub fn render_ai_modal<V: 'static, F>(
     locale: Locale,
     corner_r: f32,
     palette: &MacHudPalette,
+    window: &Window,
     cx: &mut Context<V>,
     on_event: F,
 ) -> AnyElement
@@ -110,11 +124,11 @@ where
     F: Fn(&mut V, AiModalEvent, &mut Window, &mut Context<V>) + Clone + 'static,
 {
     let h = hud_text(locale);
-    let on_bg = on_event.clone();
     let on_esc = on_event.clone();
     let on_ctrl_enter = on_event.clone();
     let on_x = on_event.clone();
     let on_custom = on_event.clone();
+    let on_cancel = on_event.clone();
     let on_retry = on_event.clone();
     let on_copy = on_event.clone();
     let on_replace = on_event.clone();
@@ -124,14 +138,22 @@ where
 
     let close_btn = modal_close_btn("btn-ai-modal-close", None, palette)
         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, AiModalEvent::Close, w, cx); }));
+    let output_focused = modal.output_textarea.read(cx).focus_handle(cx).is_focused(window);
+    let canvas_max_h = if f32::from(window.viewport_size().height) < 420.0 { 116.0 } else { 170.0 };
 
     modal_backdrop("hud-ai-modal-backdrop", corner_r, palette)
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, AiModalEvent::Close, w, cx); }))
-        .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| { cx.stop_propagation(); on_ctrl_enter(v, AiModalEvent::RunCustom, w, cx); }))
-        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, AiModalEvent::Close, w, cx); }))
+        .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| {
+            if output_focused {
+                return;
+            }
+            cx.stop_propagation();
+            on_ctrl_enter(v, AiModalEvent::RunCustom, w, cx);
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             modal_card("hud-ai-modal-card", 410.0, palette)
-                .max_h(px(415.))
+                .max_h(px(modal_card_max_height(window)))
                 .overflow_y_scroll()
                 .child(modal_header("bot", h.ai_title, close_btn, palette))
                 .child(
@@ -143,17 +165,22 @@ where
                 .child(
                     h_flex().w_full().flex_wrap().gap(px(5.)).children(ai_presets(locale).into_iter().enumerate().map(|(ix, (key, label))| {
                         let active = modal.active_preset == key;
+                        let busy = modal.is_loading;
                         let cb = on_event.clone();
                         let hbg = if active { palette.accent_soft_bg } else { palette.hover_pill_bg };
                         div()
                             .id(("btn-ai-preset", ix))
-                            .px(px(9.)).py(px(4.)).rounded(px(RADIUS_SM)).cursor_pointer()
+                            .px(px(9.)).py(px(4.)).rounded(px(RADIUS_SM))
+                            .when(busy, |d| d.cursor_default().opacity(0.6))
+                            .when(!busy, |d| d.cursor_pointer().hover(move |s| s.bg(hbg)))
                             .bg(if active { palette.accent_soft_bg } else { palette.chip_bg })
                             .text_size(px(11.5)).text_color(if active { palette.accent } else { palette.text_primary })
-                            .hover(move |s| s.bg(hbg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 cx.stop_propagation();
+                                if busy {
+                                    return;
+                                }
                                 cb(v, AiModalEvent::RunPreset(key), w, cx);
                             }))
                             .child(label)
@@ -162,12 +189,26 @@ where
                 .child(
                     h_flex().w_full().gap(px(6.)).items_center()
                         .child(div().flex_1().min_w_0().child(field_input_box(&modal.prompt_input, "ai-custom-prompt", None, palette)))
-                        .child(
+                        .child(if modal.is_loading {
+                            Button::new("btn-ai-stop")
+                                .label(h.ai_btn_stop)
+                                .danger()
+                                .xsmall()
+                                .rounded(ButtonRounded::Size(px(RADIUS_MD)))
+                                .h(px(30.))
+                                .px(px(12.))
+                                .font_medium()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    cx.stop_propagation();
+                                    on_cancel(v, AiModalEvent::Cancel, w, cx);
+                                }))
+                                .into_any_element()
+                        } else {
                             Button::new("btn-ai-run-custom")
-                                .label(if modal.is_loading { h.ai_btn_running } else { h.ai_btn_run })
+                                .label(h.ai_btn_run)
                                 .primary()
                                 .xsmall()
-                                .loading(modal.is_loading)
                                 .rounded(ButtonRounded::Size(px(RADIUS_MD)))
                                 .h(px(30.))
                                 .px(px(12.))
@@ -176,16 +217,17 @@ where
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     cx.stop_propagation();
                                     on_custom(v, AiModalEvent::RunCustom, w, cx);
-                                })),
-                        ),
+                                }))
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     div()
                         .id("ai-result-canvas")
-                        .w_full().h(px(150.)).p(px(8.)).rounded(px(RADIUS_MD))
+                        .w_full().flex_1().min_h(px(90.)).max_h(px(canvas_max_h)).p(px(8.)).rounded(px(RADIUS_MD))
                         .bg(palette.surface_inset_bg()).border_1().border_color(palette.hairline)
                         .overflow_hidden()
-                        .child(if modal.is_loading {
+                        .child(if modal.is_loading && modal.output.as_deref().unwrap_or("").is_empty() {
                             h_flex().w_full().py(px(30.)).justify_center().items_center().gap(px(6.))
                                 .child(Spinner::new().with_size(Size::Small).color(palette.accent))
                                 .child(div().text_size(px(12.)).text_color(palette.text_secondary).child(h.ai_thinking))
@@ -201,7 +243,7 @@ where
                             div().text_size(px(11.5)).text_color(palette.text_tertiary).child(h.ai_empty_hint).into_any_element()
                         }),
                 )
-                .when(modal.output.is_some(), |col| {
+                .when(modal.output.is_some() && !modal.is_loading, |col| {
                     col.child(
                         h_flex().w_full().justify_end().gap(px(6.))
                             .child(foot_btn("btn-ai-replace", h.ai_btn_replace, false, cx, move |v, w, cx| on_replace(v, AiModalEvent::ReplaceOriginal, w, cx)))
@@ -211,7 +253,7 @@ where
                 })
                 .with_animation(
                     "hud-ai-card-anim",
-                    Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    Animation::new(crate::theme::anim_duration(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()),
                     |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
                 ),
         )

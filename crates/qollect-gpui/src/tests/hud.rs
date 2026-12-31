@@ -42,17 +42,27 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
             "preview drawer must start closed on initial mount (list-first)"
         );
 
-        // Click 1-click OTP quick entity button on top card (`839204`) -> copies WITHOUT hiding HUD!
+        // Click 1-click OTP quick entity button on top card (`839204`) -> hides HUD & auto-pastes!
         window.click(("card-entity", 0usize), cx);
     })
     .unwrap();
 
-    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
-        !rig.clipboard.take_written().is_empty()
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !rig.clipboard.take_written().is_empty() && !hud.read(cx).snapshot().is_panel_visible
     })
     .await;
-    assert_eq!(rig.shell_host.hide_count(), 0);
-    assert_eq!(rig.shell_host.auto_paste_count(), 0);
+    assert_eq!(rig.shell_host.hide_count(), 1);
+    assert_eq!(rig.shell_host.auto_paste_count(), 1);
+
+    // Re-show HUD before switching to Collection tab and toggling Mini density
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx));
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
 
     // Switch to Collection tab and toggle Mini density via real GPUI button clicks
     cx.update_window(window.into(), |_, window, cx| {
@@ -79,9 +89,11 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
     })
     .await;
 
-    // Unified single-window layout: clicking a card in Mini density still opens preview drawer!
+    // Unified single-window layout: clicking a card focuses immediately without 160ms auto-drawer lag,
+    // and Space/Right opens the preview drawer cleanly in Mini density.
     cx.update_window(window.into(), |_, window, cx| {
         window.click(("hud-card", 0usize), cx);
+        window.press("space", cx);
     })
     .unwrap();
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
@@ -113,35 +125,18 @@ async fn spotlight_keyboard_navigation_debounced_search_and_quick_note_roundtrip
         Arc::clone(&rig.shell_host),
     );
 
-    // Regression proof: on HUD wake, focus rests on root (no active input_handler / IME),
-    // so stray hotkey characters like 'x' cannot leak into the search box until the user
-    // explicitly enters search via click, '/', or Ctrl+F.
+    // Wake focuses the search input directly so CJK IME / Latin typing work immediately,
+    // while keeping recent-search chips collapsed until the user explicitly opens search.
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         hud.update(cx, |v, _| v.mark_shown_now());
-        window.input("x", cx);
+        window.input("34C759", cx);
         window.render_frame(cx);
     })
     .unwrap();
     cx.update(|cx| {
-        assert_eq!(hud.read(cx).snapshot().active_filter.input_query, "");
+        assert_eq!(hud.read(cx).search.input.read(cx).value().as_ref(), "34C759");
     });
-
-    cx.update_window(window.into(), |_, window, cx| {
-        window.press("ctrl-f", cx);
-    })
-    .unwrap();
-
-    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
-        window.try_find("hud-preview-pane").is_none()
-    })
-    .await;
-
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.input("34C759", cx);
-    })
-    .unwrap();
 
     cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window
@@ -164,8 +159,34 @@ async fn spotlight_keyboard_navigation_debounced_search_and_quick_note_roundtrip
     })
     .await;
 
+    // Recent-search chips remain suppressed on wake, even when query is empty.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("recent-search", 0usize)).is_none());
+    })
+    .unwrap();
+
+    // Empty search box forwards `space` to toggle the preview drawer, and `ctrl-o` closes it.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("space", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-preview-pane").is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("ctrl-o", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-preview-pane").is_none()
+    })
+    .await;
+
     cx.update_window(window.into(), |_, window, cx| {
         window.click(("hud-card", 0usize), cx);
+        window.press("space", cx);
     })
     .unwrap();
 
@@ -422,6 +443,7 @@ async fn renders_local_png_thumbnail_and_full_preview_and_evicts_gpu_cache_on_tr
     // Verify card thumbnail container, split-pane preview reusing thumbnail (NO raw image decode yet!), and OCR drawer!
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
         window.try_find(("hud-card-thumb-box", 0usize)).is_some()
+            && window.try_find(("btn-card-paste", 0usize)).is_none()
             && window.try_find("hud-preview-image-box").is_some()
             && window.try_find("hud-preview-ocr-drawer").is_some()
             && hud.read(cx).cached_image_count(cx) == 1
@@ -448,8 +470,26 @@ async fn renders_local_png_thumbnail_and_full_preview_and_evicts_gpu_cache_on_tr
     })
     .await;
 
-    // Closing Lightbox clears the image cache immediately (evicting `shot_raw.png`); the next
-    // visible frame reloads only the thumbnail (`shot_thumb.png`), dropping cache count 2 -> 1.
+    // Keyboard zoom (`+`, `-`, `0`) and `Ctrl+C` work while Lightbox is open without closing it.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("=", cx);
+        assert!((hud.read(cx).overlays.modal.lightbox().unwrap().zoom - 1.25).abs() < 1e-4);
+        window.press("-", cx);
+        assert!((hud.read(cx).overlays.modal.lightbox().unwrap().zoom - 1.0).abs() < 1e-4);
+        window.press("=", cx);
+        window.press("0", cx);
+        assert!((hud.read(cx).overlays.modal.lightbox().unwrap().zoom - 1.0).abs() < 1e-4);
+        let _ = rig.clipboard.take_written();
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        !rig.clipboard.take_written().is_empty() && window.try_find("hud-lightbox-backdrop").is_some()
+    })
+    .await;
+    assert_eq!(rig.shell_host.hide_count(), 0);
+
+    // Closing Lightbox evicts ONLY `shot_raw.png`, keeping `shot_thumb.png` warm (cache 2 -> 1).
     cx.update_window(window.into(), |_, window, cx| {
         window.click("btn-lb-close", cx);
     })
@@ -457,27 +497,132 @@ async fn renders_local_png_thumbnail_and_full_preview_and_evicts_gpu_cache_on_tr
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
         window.try_find("hud-lightbox-backdrop").is_none()
             && hud.read(cx).cached_image_count(cx) == 1
+            && !hud.read(cx).image_cache_contains_path(&raw_png_path, cx)
+            && hud.read(cx).image_cache_contains_path(&thumb_png_path, cx)
     })
     .await;
 
-    // 1-click OCR OTP extracted directly from the screenshot (`718293`) -> copies WITHOUT hiding HUD!
+    // 1-click OCR OTP extracted directly from the screenshot (`718293`) -> hides HUD & auto-pastes!
     cx.update_window(window.into(), |_, window, cx| {
         window.click(("preview-entity", 0usize), cx);
     })
     .unwrap();
 
-    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
-        !rig.clipboard.take_written().is_empty()
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !rig.clipboard.take_written().is_empty() && !hud.read(cx).snapshot().is_panel_visible
     })
     .await;
-    assert_eq!(rig.shell_host.hide_count(), 0);
+    assert_eq!(rig.shell_host.hide_count(), 1);
+    assert_eq!(rig.shell_host.auto_paste_count(), 1);
 
-    // Hiding the HUD via SetPanelVisible(false) must purge 100% of decoded images from RetainAllImageCache!
+    // Re-show HUD so the Option B warm-cache hide grace flow starts from visible state with warm thumbnail.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx));
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && hud.read(cx).cached_image_count(cx) == 1
+    })
+    .await;
+
+    // Option B warm cache: hiding keeps decoded thumbnail warm during grace window,
+    // re-showing within the grace cancels eviction, and hiding past grace clears to 0.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.set_hidden_image_cache_grace_for_test(Duration::from_secs(10));
+            v.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    cx.update(|cx| {
+        assert_eq!(
+            hud.read(cx).cached_image_count(cx),
+            1,
+            "thumbnail must stay warm immediately after hide"
+        );
+    });
+
+    // Re-show before the 10s grace elapses -> cancels pending eviction even after advancing clock past 10s.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx));
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    cx.executor().advance_clock(Duration::from_secs(15));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            hud.read(cx).cached_image_count(cx),
+            1,
+            "re-show inside grace must cancel deferred eviction"
+        );
+    });
+
+    // Hide again and advance past the 10s grace -> cache must drop to 0.
     cx.update_window(window.into(), |_, window, cx| {
         hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx));
     })
     .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    cx.update(|cx| {
+        assert_eq!(
+            hud.read(cx).cached_image_count(cx),
+            1,
+            "thumbnail must remain cached while grace timer has not expired"
+        );
+    });
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).cached_image_count(cx) == 0
+    })
+    .await;
 
+    // Hiding while Lightbox is open must purge image_cache immediately even with 30s grace.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.set_hidden_image_cache_grace_for_test(Duration::from_secs(30));
+            v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        hud.read(cx).snapshot().is_panel_visible
+            && window.try_find("hud-preview-image-box").is_some()
+            && hud.read(cx).cached_image_count(cx) == 1
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("hud-preview-image-box", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("hud-lightbox-backdrop").is_some()
+            && hud.read(cx).cached_image_count(cx) == 2
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(false), window, cx));
+    })
+    .unwrap();
     cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
         !hud.read(cx).snapshot().is_panel_visible && hud.read(cx).cached_image_count(cx) == 0
     })
@@ -707,7 +852,7 @@ async fn undo_toast_restores_deleted_card_and_hud_omits_permanent_key_hint_bar(
     })
     .unwrap();
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
-        hud.read(cx).shortcut_help_open
+        hud.read(cx).overlays.modal.is_shortcut_help()
             && window.try_find("hud-shortcut-help-backdrop").is_some()
     })
     .await;
@@ -716,7 +861,7 @@ async fn undo_toast_restores_deleted_card_and_hud_omits_permanent_key_hint_bar(
     })
     .unwrap();
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
-        !hud.read(cx).shortcut_help_open
+        !hud.read(cx).overlays.modal.is_shortcut_help()
             && window.try_find("hud-shortcut-help-backdrop").is_none()
     })
     .await;
@@ -1237,6 +1382,646 @@ async fn titlebar_drag_area_remains_blank_across_surface_modes(
         hud.read(cx).snapshot().surface_mode == SurfaceMode::History
             && hud.read(cx).snapshot().active_filter.has_user_applied_filters()
             && window.try_find("hud-titlebar-drag-area").is_some_and(|el| el.label().is_none())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn smart_escape_hides_sync_when_clean_and_dedups_snapshot_revision_and_wake_timestamp(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    // Wait for initial populated snapshot while visible.
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && hud.read(cx).snapshot().revision > 0
+    })
+    .await;
+
+    // 1. Active filter/query: HudSmartEscape clears the filter without hiding the HUD.
+    let hides_before = rig.shell_host.hide_count();
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::SearchImmediate("34C759".to_string()), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().active_filter.has_user_applied_filters()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::keymap::HudSmartEscape), cx);
+    })
+    .unwrap();
+    assert_eq!(
+        rig.shell_host.hide_count(),
+        hides_before,
+        "escape with active filter must not hide synchronously"
+    );
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !hud.read(cx).snapshot().active_filter.has_user_applied_filters()
+    })
+    .await;
+    assert_eq!(rig.shell_host.hide_count(), hides_before);
+
+    // 2. Same snapshot revision is ignored (no-op) and never mutates visible state.
+    cx.update_window(window.into(), |_, window, cx| {
+        let mut duplicate = (*hud.read(cx).snapshot()).clone();
+        duplicate.is_panel_visible = false;
+        let rev = duplicate.revision;
+        hud.update(cx, |v, cx| {
+            v.apply_snapshot_for_test(Arc::new(duplicate), window, cx);
+        });
+        assert_eq!(hud.read(cx).snapshot().revision, rev);
+        assert!(hud.read(cx).snapshot().is_panel_visible);
+    })
+    .unwrap();
+
+    // 3. Clean state: HudSmartEscape hides synchronously on UI thread before async roundtrip.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::keymap::HudSmartEscape), cx);
+    })
+    .unwrap();
+    assert_eq!(
+        rig.shell_host.hide_count(),
+        hides_before + 1,
+        "clean escape must call on_hide_window synchronously"
+    );
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+
+    // 4. Re-show via SetPanelVisible(true) after mark_shown_now() does not overwrite last_shown_at.
+    let marked_at = cx
+        .update_window(window.into(), |_, _, cx| {
+            hud.update(cx, |v, _| {
+                v.mark_shown_now();
+                v.last_shown_at()
+            })
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    cx.update(|cx| {
+        assert_eq!(
+            hud.read(cx).last_shown_at(),
+            marked_at,
+            "SetPanelVisible(true) must not reset last_shown_at stamped at wake time"
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn confirm_paste_prepares_foreground_before_hide_and_preserves_queue_mid_drain(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && hud.read(cx).snapshot().cards.len() >= 2
+    })
+    .await;
+
+    // 1. Normal ConfirmPaste: prepare foreground handoff -> hide -> trigger auto-paste.
+    let _ = rig.shell_host.take_events();
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(
+                PresenterAction::ConfirmPaste {
+                    plain_text_only: false,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    assert_eq!(
+        rig.shell_host.take_events(),
+        vec!["prepare_auto_paste", "hide", "trigger_auto_paste"],
+        "normal ConfirmPaste must hand off foreground before hiding"
+    );
+
+    // 2. Re-show HUD, select 2 items in FIFO paste queue, confirm first paste without hiding.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && hud.read(cx).snapshot().cards.len() >= 2
+    })
+    .await;
+    let (id1, id2) = cx
+        .update(|cx| {
+            let snap = hud.read(cx).snapshot();
+            (snap.cards[0].id.to_string(), snap.cards[1].id.to_string())
+        });
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(
+                PresenterAction::SetPasteQueueMode(qollect_presenter::PasteQueueMode::Fifo),
+                window,
+                cx,
+            );
+            v.dispatch_intent(PresenterAction::ToggleSelectItem(id1), window, cx);
+            v.dispatch_intent(PresenterAction::ToggleSelectItem(id2), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        let snap = hud.read(cx).snapshot();
+        snap.queue_mode == qollect_presenter::PasteQueueMode::Fifo
+            && snap.selected_ids.len() == 2
+    })
+    .await;
+
+    let _ = rig.shell_host.take_events();
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(
+                PresenterAction::ConfirmPaste {
+                    plain_text_only: true,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().selected_ids.len() == 1
+    })
+    .await;
+    assert_eq!(
+        rig.shell_host.take_events(),
+        vec!["prepare_auto_paste", "trigger_auto_paste"],
+        "paste queue mid-drain must prepare and trigger auto-paste without hiding"
+    );
+}
+
+#[gpui_kit::test]
+async fn preview_editor_focus_unlocks_enter_paste_and_non_tag_tab_switches_surface(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && hud.read(cx).snapshot().cards.len() >= 2
+    })
+    .await;
+
+    // 1. Open preview drawer via Space, focus readonly preview Editor, press Enter -> pastes & hides.
+    let _ = rig.clipboard.take_written();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("space", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-preview-pane").is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.preview.textarea.update(cx, |ed, cx| ed.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        !hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    assert_eq!(rig.clipboard.take_written().len(), 1);
+
+    // 2. Re-show HUD, type non-tag query in search box, press Tab -> switches to Collection surface.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx);
+            v.focus_search_box_for_wake(window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.input("34C759", cx);
+        window.render_frame(cx);
+        window.press("tab", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().surface_mode == qollect_presenter::SurfaceMode::Collection
+    })
+    .await;
+
+    // 3. Switch back to History with empty search box focused; Ctrl+C copies focused card without hiding.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(
+                PresenterAction::SetSurfaceMode(qollect_presenter::SurfaceMode::History),
+                window,
+                cx,
+            );
+            v.dispatch_intent(PresenterAction::ClearActiveFilters, window, cx);
+            v.focus_search_box_for_wake(window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().surface_mode == qollect_presenter::SurfaceMode::History
+            && hud.read(cx).snapshot().active_filter.input_query.is_empty()
+            && !hud.read(cx).snapshot().cards.is_empty()
+    })
+    .await;
+    let _ = rig.clipboard.take_written();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+        !rig.clipboard.take_written().is_empty()
+    })
+    .await;
+    assert!(cx.update(|cx| hud.read(cx).snapshot().is_panel_visible));
+}
+
+#[gpui_kit::test]
+async fn preview_more_menu_dismisses_on_backdrop_click(cx: &mut TestAppContext) {
+    let rig = build_populated_rig_with_visibility(true);
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_hud_keybindings(cx);
+    });
+    let mut hud_entity = None;
+    let window = cx.open_window(size(px(340.), px(460.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let shell: Arc<dyn HudShellHost> = Arc::clone(&rig.shell_host) as Arc<dyn HudShellHost>;
+            QollectHudView::new(Arc::clone(&rig.presenter), shell, window, cx)
+        });
+        hud_entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let hud = hud_entity.expect("mounted Mini HUD");
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.open_preview_drawer(window, cx);
+            v.overlays.more_actions_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("hud-preview-more-backdrop").is_some());
+        window.click("hud-preview-more-backdrop", cx);
+        window.render_frame(cx);
+        assert!(!hud.read(cx).overlays.more_actions_open);
+        assert!(window.try_find("hud-preview-more-backdrop").is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+fn lightbox_pan_release_suppresses_accidental_backdrop_close_and_search_window_centers_late_hit() {
+    use crate::modals::{LightboxEvent, LightboxLocalOutcome, LightboxState};
+    use crate::preview::overlays::window_snippet_around_first_hit;
+
+    let mut lb = LightboxState::new("img-1".into(), "/tmp/a.png".into());
+    lb.zoom = 2.0;
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragStart(100.0, 100.0), 420.0, 540.0), LightboxLocalOutcome::Updated);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragMove(130.0, 115.0), 420.0, 540.0), LightboxLocalOutcome::Updated);
+    assert_eq!(lb.apply_local_event(LightboxEvent::DragEnd, 420.0, 540.0), LightboxLocalOutcome::Updated);
+    // Backdrop click right after dragging out of frame must be swallowed once.
+    assert_eq!(lb.apply_local_event(LightboxEvent::BackdropClick, 420.0, 540.0), LightboxLocalOutcome::Ignored);
+    // Next plain backdrop click closes normally.
+    assert_eq!(lb.apply_local_event(LightboxEvent::BackdropClick, 420.0, 540.0), LightboxLocalOutcome::Unhandled);
+
+    let long_cn = "这是一段非常长的前置上下文内容用来测试在窄窗口下搜索后半段关键词订单号39204的高亮定位效果";
+    let windowed = window_snippet_around_first_hit(long_cn, "39204", 10);
+    assert!(windowed.starts_with('…'));
+    assert!(windowed.contains("39204"));
+    assert!(windowed.chars().count() < long_cn.chars().count());
+}
+
+#[gpui_kit::test]
+async fn ux_regressions_settings_button_visible_question_mark_in_search_ai_tag_filter_and_email_esc_guard(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let settings_handles = crate::SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.set_settings_handles(settings_handles.clone());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        // Settings gear is always reachable in the top bar even without a pending update.
+        assert!(window.try_find("btn-open-settings").is_some());
+
+        // Typing '?' inside empty focused search box must enter '?' instead of opening shortcut help.
+        window.input("?id=42", cx);
+        window.render_frame(cx);
+        assert!(!hud.read(cx).overlays.modal.is_shortcut_help());
+        assert_eq!(hud.read(cx).search.input.read(cx).value().as_ref(), "?id=42");
+
+        // Sending email modal must not be forcefully destroyed by close_overlay (Esc).
+        let cfg = qollect_presenter::EmailRelayConfig::default();
+        hud.update(cx, |v, cx| {
+            let mut m = crate::modals::EmailModalState::new(
+                "item-1".into(),
+                "summary".into(),
+                &cfg,
+                qollect_presenter::Locale::ZhCn,
+                window,
+                cx,
+            );
+            m.is_sending = true;
+            v.overlays.open_modal(crate::hud_view::ActiveModal::Email(m));
+            v.close_overlay(window, cx);
+            assert!(v.overlays.modal.email().is_some(), "close_overlay must preserve in-flight sending email modal");
+            v.overlays.modal = crate::hud_view::ActiveModal::None;
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn active_paste_queue_auto_pins_hud_shows_paste_next_button_and_unpins_on_clear(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    let first_id = cx.update(|cx| hud.read(cx).snapshot().cards[0].id.to_string());
+    assert!(!rig.shell_host.is_always_on_top());
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::ToggleSelectItem(first_id.clone()), window, cx);
+            v.dispatch_intent(
+                PresenterAction::SetPasteQueueMode(qollect_presenter::PasteQueueMode::Fifo),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("btn-ms-paste-next").is_some()
+            && rig.shell_host.is_always_on_top()
+            && hud.read(cx).queue_auto_pinned
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::ClearSelection, window, cx);
+        });
+    })
+    .unwrap();
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("btn-ms-paste-next").is_none()
+            && !rig.shell_host.is_always_on_top()
+            && !hud.read(cx).queue_auto_pinned
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn source_app_chip_active_filters_and_preview_find_bar_work_end_to_end(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && !hud.read(cx).snapshot().cards.is_empty()
+    })
+    .await;
+
+    // 1. Clicking source app badge activates visible source filter chip + result count.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("hud-card-source-app", 0usize), cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("active-source-chip").is_some()
+            && window.try_find("hud-filter-count").is_some()
+            && window.try_find(("hud-card-source-app", 0usize)).is_none()
+            && hud.read(cx).snapshot().active_filter.source_app.is_some()
+    })
+    .await;
+
+    // Clear source chip via click.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("active-source-chip", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("active-source-chip").is_none()
+            && window.try_find(("hud-card-source-app", 0usize)).is_some()
+            && hud.read(cx).snapshot().active_filter.source_app.is_none()
+    })
+    .await;
+
+    // 2. Open preview drawer and toggle in-preview Ctrl+F find bar.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| v.open_preview_drawer(window, cx));
+        window.render_frame(cx);
+        hud.update(cx, |v, cx| v.open_preview_find(window, cx));
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("hud-preview-find-bar").is_some() && hud.read(cx).preview.find_open
+    })
+    .await;
+
+    // 3. Typing inside preview find input + pressing Enter/Delete must NOT trigger paste or delete!
+    cx.update_window(window.into(), |_, window, cx| {
+        window.input("a", cx);
+        window.press("enter", cx);
+        window.press("delete", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(rig.shell_host.hide_count(), 0, "Enter in preview find box must not paste/hide HUD");
+    assert!(
+        hud.read_with(cx, |v, _| v.ephemeral.pending_delete_id.is_none()),
+        "Delete in preview find box must not arm card deletion"
+    );
+
+    // 4. Escape inside preview find input closes ONLY the find bar, keeping preview drawer open.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        window.try_find("hud-preview-find-bar").is_none()
+            && !hud.read(cx).preview.find_open
+            && hud.read(cx).preview.open
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn native_density_resize_defers_outside_app_borrow_so_reentrant_wm_size_succeeds(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicUsize;
+
+    thread_local! {
+        static REENTRANT_WM_SIZE: RefCell<Option<Box<dyn FnMut(f32, f32)>>> = RefCell::new(None);
+    }
+
+    let rig = build_populated_rig_with_visibility(true);
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_hud_keybindings(cx);
+    });
+    let mut hud_entity = None;
+    let window = cx.open_window(size(px(420.), px(540.)), |window, cx| {
+        let view = cx.new(|cx| {
+            let shell: Arc<dyn HudShellHost> = Arc::clone(&rig.shell_host) as Arc<dyn HudShellHost>;
+            QollectHudView::new(Arc::clone(&rig.presenter), shell, window, cx)
+        });
+        hud_entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let hud = hud_entity.expect("mounted QollectHudView");
+
+    // Simulate Win32 SetWindowPos synchronously firing WM_SIZE -> GPUI on_resize ->
+    // AsyncApp::update_window(win_handle, |_, w, cx| w.bounds_changed(cx)).
+    // If resize_and_clamp_native ran synchronously inside apply_snapshot (while App is mutably
+    // borrowed), AsyncApp::update_window would fail with BorrowMutError and freeze viewport_size.
+    let reentrant_ok = Arc::new(AtomicUsize::new(0));
+    let reentrant_err = Arc::new(AtomicUsize::new(0));
+    let ok_ref = Arc::clone(&reentrant_ok);
+    let err_ref = Arc::clone(&reentrant_err);
+    let mut async_app = cx.to_async();
+    let any_win: gpui_kit::AnyWindowHandle = window.into();
+    REENTRANT_WM_SIZE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |w, h| {
+            match async_app.update_window(any_win, |_, win, cx| {
+                win.resize(size(px(w), px(h)));
+                win.bounds_changed(cx);
+            }) {
+                Ok(()) => {
+                    ok_ref.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => {
+                    err_ref.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+    });
+    rig.shell_host.enable_native_resize_with_hook(|w, h| {
+        REENTRANT_WM_SIZE.with(|slot| {
+            if let Some(cb) = slot.borrow_mut().as_mut() {
+                cb(w, h);
+            }
+        });
+    });
+
+    // Seed stale oversized persisted Normal dimensions (728x868) to prove Mini -> Normal
+    // always expands cleanly to the promised 420x540 preset instead of exploding to stale prefs.
+    rig.presenter.update_ui_prefs_async(|prefs| {
+        prefs.normal_width = Some(728.0);
+        prefs.normal_height = Some(868.0);
+    });
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+        rig.presenter.load_ui_prefs().normal_width == Some(728.0)
+    })
+    .await;
+
+    // Normal -> Mini
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-density-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        hud.read(cx).snapshot().density == WindowDensity::Mini
+            && (f32::from(window.viewport_size().width) - 300.0).abs() < 1.0
+            && (f32::from(window.viewport_size().height) - 390.0).abs() < 1.0
+    })
+    .await;
+
+    // Mini -> Normal
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-density-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        hud.read(cx).snapshot().density == WindowDensity::Normal
+            && (f32::from(window.viewport_size().width) - 420.0).abs() < 1.0
+            && (f32::from(window.viewport_size().height) - 540.0).abs() < 1.0
+    })
+    .await;
+
+    REENTRANT_WM_SIZE.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(reentrant_err.load(Ordering::SeqCst), 0, "WM_SIZE callback must never hit BorrowMutError");
+    assert_eq!(reentrant_ok.load(Ordering::SeqCst), 2, "both Mini and Normal native resizes must update viewport");
+    assert_eq!(rig.shell_host.native_resizes(), vec![(300.0, 390.0), (420.0, 540.0)]);
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+        let p = rig.presenter.load_ui_prefs();
+        p.normal_width.is_none() && p.normal_height.is_none()
     })
     .await;
 }

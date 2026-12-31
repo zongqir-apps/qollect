@@ -3,13 +3,14 @@
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, MouseButton, Window, div, px};
+use gpui_kit::{AnyElement, Context, MouseButton, TestSupportExt as _, Window, div, px};
 use qollect_presenter::{Locale, PasteQueueMode, hud_text};
 
 use crate::theme::{MacHudPalette, RADIUS_PILL, RADIUS_SM, TEXT_MICRO, lucide_icon, text_tooltip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiSelectBarEvent {
+    PasteNextInQueue,
     MergePaste,
     MergeAsNote,
     CycleQueue,
@@ -49,7 +50,7 @@ where
             BtnTone::Active => (palette.accent_soft_bg, palette.accent, Some(palette.accent_soft_hover_bg())),
             BtnTone::Neutral => (palette.chip_bg, palette.text_primary, Some(palette.hover_pill_bg)),
         };
-        h_flex().id(id).h(px(24.)).px(px(if badge.is_some() { 7. } else { 6. })).gap(px(3.)).items_center().justify_center()
+        h_flex().id(id).test_support().h(px(24.)).px(px(if badge.is_some() { 7. } else { 6. })).gap(px(3.)).items_center().justify_center()
             .rounded(px(RADIUS_SM)).bg(bg).cursor_pointer().tooltip(text_tooltip(tip))
             .hover(move |s| if let Some(hbg) = hover_bg { s.bg(hbg) } else { s.opacity(0.86) })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -59,7 +60,8 @@ where
             .into_any_element()
     };
 
-    let q_tone = if queue_mode != PasteQueueMode::Off { BtnTone::Active } else { BtnTone::Neutral };
+    let queue_on = queue_mode != PasteQueueMode::Off;
+    let q_tone = if queue_on { BtnTone::Active } else { BtnTone::Neutral };
     h_flex().id("hud-multi-select-bar").occlude().w_full().px(px(10.)).py(px(6.)).gap(px(6.)).items_center().justify_between()
         .rounded_b(px(corner_r))
         .bg(palette.drawer_bg).border_t_1().border_color(palette.input_border)
@@ -69,7 +71,10 @@ where
                 .child(div().min_w(px(22.)).h(px(22.)).px(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent_soft_bg)
                     .flex().items_center().justify_center().text_size(px(12.)).font_medium().text_color(palette.accent)
                     .child(selected_count.to_string()))
-                .child(btn("btn-ms-merge", "copy", h.ms_merge_paste, None, BtnTone::Primary, MultiSelectBarEvent::MergePaste, on_event.clone(), cx))
+                .when(queue_on, |row| {
+                    row.child(btn("btn-ms-paste-next", "clipboard-paste", h.ms_paste_next, Some("#1"), BtnTone::Primary, MultiSelectBarEvent::PasteNextInQueue, on_event.clone(), cx))
+                })
+                .child(btn("btn-ms-merge", "copy", h.ms_merge_paste, None, if queue_on { BtnTone::Neutral } else { BtnTone::Primary }, MultiSelectBarEvent::MergePaste, on_event.clone(), cx))
                 .child(btn("btn-ms-note", "square-pen", h.ms_merge_note, None, BtnTone::Neutral, MultiSelectBarEvent::MergeAsNote, on_event.clone(), cx))
                 .child(btn("btn-ms-queue", "list-ordered", q_tip, q_badge, q_tone, MultiSelectBarEvent::CycleQueue, on_event.clone(), cx)),
         )

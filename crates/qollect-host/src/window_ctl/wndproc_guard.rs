@@ -6,7 +6,7 @@ pub enum HudWindowCommand {
 }
 
 #[cfg(not(target_os = "windows"))]
-use super::REGISTERED_HUD_HWND;
+use super::runtime::HUD_HANDLES;
 
 /// Win11 DWM frame margins extended into the client area for frameless rounded windows.
 /// Extending exactly 1px on the top eliminates the 1px white non-client strip exposed behind
@@ -14,6 +14,8 @@ use super::REGISTERED_HUD_HWND;
 /// without introducing the white corner halo caused by `{-1, -1, -1, -1}`.
 #[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
 pub(super) const WIN11_TOP_FRAME_MARGINS: (i32, i32, i32, i32) = (0, 0, 1, 0);
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
+pub(super) const HUD_DISABLE_DWM_TRANSITIONS: i32 = 1;
 #[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
 const WIN32_SC_MAXIMIZE: usize = 0xF030;
 #[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
@@ -28,15 +30,11 @@ pub(super) fn should_block_hud_syscommand(wparam: usize) -> bool {
 
 #[cfg(target_os = "windows")]
 mod hud_wndproc_guard {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::LazyLock;
-
-    use parking_lot::Mutex;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_BORDER_COLOR,
-        DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::Graphics::Gdi::{
@@ -48,40 +46,31 @@ mod hud_wndproc_guard {
         ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, NI_COMPOSITIONSTR,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_CONTROL, VK_LWIN, VK_MENU,
+        VK_PROCESSKEY, VK_RWIN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GetClientRect, GetWindowRect, IsZoomed, PeekMessageW,
-        PostMessageW, SendMessageW, SetWindowLongPtrW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+        PostMessageW, SendMessageTimeoutW, SetWindowLongPtrW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MSG, PM_REMOVE,
-        SC_KEYMENU, SC_MAXIMIZE, SIZE_MAXIMIZED, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DEADCHAR,
-        WM_DPICHANGED, WM_HOTKEY, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
-        WM_KEYUP, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR,
+        SC_KEYMENU, SC_MAXIMIZE, SIZE_MAXIMIZED, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_ACTIVATE, WM_APP,
+        WM_CHAR, WM_DEADCHAR,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_HOTKEY, WM_IME_CHAR,
+        WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY,
+        WM_NCHITTEST, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
         WM_SYSKEYUP,
     };
 
+    use super::super::runtime::{HOTKEY_REBIND, HUD_HANDLES, HUD_RUNTIME};
     use super::super::{
-        arm_hotkey_suppression, emit_hud_event, hide_win32_hwnd, is_win32_hwnd_foreground,
+        arm_hotkey_suppression, hide_win32_hwnd, is_win32_hwnd_foreground,
         is_win32_hwnd_occluded_by_foreground, is_win32_hwnd_visible_not_iconic,
-        is_win32_vk_pressed, monotonic_now_ms, show_win32_hwnd_near_cursor_with_topmost,
-        HOTKEY_SUPPRESSION, HUD_ACTIVE_HOTKEY, HUD_LIFECYCLE, HUD_UI_THREAD_ID,
-        REGISTERED_HUD_HWND,
+        is_win32_vk_pressed, monotonic_now_ms, show_win32_hwnd_centered_with_topmost,
     };
     use super::HudWindowCommand;
     use crate::hotkey::ParsedGlobalHotkey;
     use crate::hud_lifecycle::HudTransition;
     use crate::tray_daemon::TrayDaemonEvent;
-
-    type PendingRebindSlot = (Option<ParsedGlobalHotkey>, bool, Option<Result<(), String>>);
-
-    static PREV_HUD_WNDPROC: AtomicUsize = AtomicUsize::new(0);
-    static PREV_AUX_WNDPROCS: LazyLock<Mutex<HashMap<usize, usize>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    static USES_WIN10_RGN_ROUNDING: AtomicBool = AtomicBool::new(false);
-    static HOTKEY_REGISTERED_ON_HUD: AtomicBool = AtomicBool::new(false);
-    static PENDING_REBIND: LazyLock<Mutex<Option<PendingRebindSlot>>> =
-        LazyLock::new(|| Mutex::new(None));
-    static REBIND_SERIALIZE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     const HOTKEY_ID_TOGGLE_HUD: i32 = 0x514C_0001;
     const WM_APP_HUD_COMMAND: u32 = WM_APP + 41;
@@ -91,8 +80,18 @@ mod hud_wndproc_guard {
     pub(super) const WIN10_MINI_CORNER_RADIUS_DIP: f32 = 10.0;
     pub(super) const WIN11_CORNER_RADIUS_DIP: f32 = 8.0;
 
+    unsafe fn disable_hud_dwm_transitions(hwnd: HWND) {
+        let disable: i32 = super::HUD_DISABLE_DWM_TRANSITIONS;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable).cast(),
+            std::mem::size_of_val(&disable) as u32,
+        );
+    }
+
     pub(super) fn uses_win10_region_rounding() -> bool {
-        USES_WIN10_RGN_ROUNDING.load(Ordering::Relaxed)
+        HUD_HANDLES.uses_win10_rgn_rounding()
     }
 
     /// Apply smooth rounded corners on both Windows 11 (native DWM `DWMWCP_ROUND` + `DWMWA_COLOR_NONE`
@@ -110,7 +109,7 @@ mod hud_wndproc_guard {
 
         if dwm_ok {
             if track_hud_mode {
-                USES_WIN10_RGN_ROUNDING.store(false, Ordering::Relaxed);
+                HUD_HANDLES.set_uses_win10_rgn_rounding(false);
             }
             let dark_flag: i32 = if is_dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
@@ -138,7 +137,7 @@ mod hud_wndproc_guard {
         }
 
         if track_hud_mode {
-            USES_WIN10_RGN_ROUNDING.store(true, Ordering::Relaxed);
+            HUD_HANDLES.set_uses_win10_rgn_rounding(true);
         } else {
             install_aux_win10_round_guard(hwnd);
         }
@@ -153,9 +152,9 @@ mod hud_wndproc_guard {
     ) -> LRESULT {
         let key = hwnd.0 as usize;
         let prev_raw = if msg == WM_NCDESTROY {
-            PREV_AUX_WNDPROCS.lock().remove(&key).unwrap_or(0)
+            HUD_RUNTIME.aux_wndprocs.lock().remove(&key).unwrap_or(0)
         } else {
-            PREV_AUX_WNDPROCS.lock().get(&key).copied().unwrap_or(0)
+            HUD_RUNTIME.aux_wndprocs.lock().get(&key).copied().unwrap_or(0)
         };
         let result = if prev_raw != 0 {
             let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
@@ -190,7 +189,7 @@ mod hud_wndproc_guard {
         if key == 0 {
             return;
         }
-        if PREV_AUX_WNDPROCS.lock().contains_key(&key) {
+        if HUD_RUNTIME.aux_wndprocs.lock().contains_key(&key) {
             return;
         }
         let guard_addr = aux_win10_round_wndproc as *const () as usize;
@@ -198,7 +197,7 @@ mod hud_wndproc_guard {
         if prev == 0 || prev == guard_addr {
             return;
         }
-        let mut map = PREV_AUX_WNDPROCS.lock();
+        let mut map = HUD_RUNTIME.aux_wndprocs.lock();
         if map.contains_key(&key) {
             drop(map);
             let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev as isize);
@@ -245,7 +244,7 @@ mod hud_wndproc_guard {
     }
 
     unsafe fn win10_edge_resize_hittest(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
-        if !USES_WIN10_RGN_ROUNDING.load(Ordering::Relaxed) || IsZoomed(hwnd).as_bool() {
+        if !HUD_HANDLES.uses_win10_rgn_rounding() || IsZoomed(hwnd).as_bool() {
             return None;
         }
         let mut cr = RECT::default();
@@ -323,7 +322,7 @@ mod hud_wndproc_guard {
             return true;
         }
         let now = monotonic_now_ms();
-        let mut state = HOTKEY_SUPPRESSION.lock();
+        let mut state = HUD_RUNTIME.hotkey_suppression.lock();
         if state.deadline_ms == 0 {
             return false;
         }
@@ -338,6 +337,7 @@ mod hud_wndproc_guard {
         target_h: i32,
         always_on_top: bool,
         hotkey_vk: Option<u32>,
+        prefer_foreground_monitor: bool,
     ) {
         match transition {
             HudTransition::Noop => {}
@@ -346,20 +346,21 @@ mod hud_wndproc_guard {
                     crate::win32_paste::record_external_active_window();
                     arm_hotkey_suppression(vk);
                 }
-                show_win32_hwnd_near_cursor_with_topmost(
+                show_win32_hwnd_centered_with_topmost(
                     raw_hwnd,
                     target_w,
                     target_h,
                     always_on_top,
+                    prefer_foreground_monitor,
                 );
-                emit_hud_event(TrayDaemonEvent::HudShownSync { epoch });
+                HUD_RUNTIME.emit_hud_event(TrayDaemonEvent::HudShownSync { epoch });
             }
             HudTransition::Hide { epoch } => {
                 if let Some(vk) = hotkey_vk {
                     arm_hotkey_suppression(vk);
                 }
                 hide_win32_hwnd(raw_hwnd, true);
-                emit_hud_event(TrayDaemonEvent::HudHiddenSync { epoch });
+                HUD_RUNTIME.emit_hud_event(TrayDaemonEvent::HudHiddenSync { epoch });
             }
         }
     }
@@ -369,12 +370,12 @@ mod hud_wndproc_guard {
         next: Option<ParsedGlobalHotkey>,
         is_zh: bool,
     ) -> Result<(), String> {
-        let prev = if HOTKEY_REGISTERED_ON_HUD.load(Ordering::SeqCst) {
+        let prev = if HUD_HANDLES.is_hotkey_registered() {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE_HUD);
-            HOTKEY_REGISTERED_ON_HUD.store(false, Ordering::SeqCst);
-            HUD_ACTIVE_HOTKEY.lock().take()
+            HUD_HANDLES.set_hotkey_registered(false);
+            HUD_RUNTIME.active_hotkey.lock().take()
         } else {
-            HUD_ACTIVE_HOTKEY.lock().take()
+            HUD_RUNTIME.active_hotkey.lock().take()
         };
         if let Some(hk) = next {
             match RegisterHotKey(
@@ -384,8 +385,8 @@ mod hud_wndproc_guard {
                 hk.win32_vk,
             ) {
                 Ok(()) => {
-                    HOTKEY_REGISTERED_ON_HUD.store(true, Ordering::SeqCst);
-                    *HUD_ACTIVE_HOTKEY.lock() = Some(hk);
+                    HUD_HANDLES.set_hotkey_registered(true);
+                    *HUD_RUNTIME.active_hotkey.lock() = Some(hk);
                     Ok(())
                 }
                 Err(err) => {
@@ -402,8 +403,8 @@ mod hud_wndproc_guard {
                         )
                         .is_ok()
                         {
-                            HOTKEY_REGISTERED_ON_HUD.store(true, Ordering::SeqCst);
-                            *HUD_ACTIVE_HOTKEY.lock() = Some(old);
+                            HUD_HANDLES.set_hotkey_registered(true);
+                            *HUD_RUNTIME.active_hotkey.lock() = Some(old);
                         }
                     }
                     Err(if is_zh {
@@ -437,25 +438,41 @@ mod hud_wndproc_guard {
         next: Option<ParsedGlobalHotkey>,
         is_zh: bool,
     ) -> Result<(), String> {
-        let raw_hwnd = REGISTERED_HUD_HWND.load(Ordering::SeqCst);
+        let raw_hwnd = HUD_HANDLES.hud_hwnd();
         if raw_hwnd == 0 {
             return Ok(());
         }
-        let ui_tid = HUD_UI_THREAD_ID.load(Ordering::SeqCst);
+        let ui_tid = HUD_HANDLES.hud_ui_thread_id();
         let hwnd = HWND(raw_hwnd as *mut _);
         if ui_tid != 0 && unsafe { GetCurrentThreadId() } == ui_tid {
             return unsafe { apply_hud_hotkey_on_ui_thread(hwnd, next, is_zh) };
         }
-        let _guard = REBIND_SERIALIZE.lock();
-        *PENDING_REBIND.lock() = Some((next, is_zh, None));
-        unsafe {
-            let _ = SendMessageW(hwnd, WM_APP_REBIND_HUD_HOTKEY, Some(WPARAM(0)), Some(LPARAM(0)));
+        let _guard = HOTKEY_REBIND.lock_serialize();
+        HOTKEY_REBIND.stage(next, is_zh);
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_APP_REBIND_HUD_HOTKEY,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                1500,
+                None,
+            )
+        };
+        match HOTKEY_REBIND.take_result() {
+            Some(res) => res,
+            None if sent.0 == 0 => Err(if is_zh {
+                "主窗口无响应或已关闭，快捷键重绑超时".to_string()
+            } else {
+                "Window unresponsive or closed; hotkey rebind timed out".to_string()
+            }),
+            None => Err(if is_zh {
+                "快捷键重绑未生效，请重试".to_string()
+            } else {
+                "Hotkey rebind did not complete; please retry".to_string()
+            }),
         }
-        PENDING_REBIND
-            .lock()
-            .take()
-            .and_then(|(_, _, res)| res)
-            .unwrap_or(Ok(()))
     }
 
     unsafe extern "system" fn hud_input_guard_wndproc(
@@ -474,12 +491,24 @@ mod hud_wndproc_guard {
             }
             // Never allow Alt+<key> system characters or system-menu beeps into the HUD.
             WM_SYSCHAR | WM_SYSDEADCHAR => return LRESULT(0),
+            WM_ENTERSIZEMOVE => {
+                HUD_RUNTIME.lifecycle.lock().set_in_size_move(true);
+            }
+            WM_EXITSIZEMOVE => {
+                HUD_RUNTIME.lifecycle.lock().set_in_size_move(false);
+                let mut wr = windows::Win32::Foundation::RECT::default();
+                if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr).is_ok() {
+                    super::super::record_last_hud_position(wr.left, wr.top);
+                }
+            }
             WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
-                HUD_LIFECYCLE.lock().record_os_inactive();
+                let target = super::super::classify_win32_hwnd_deactivate_target(lparam.0 as usize);
+                HUD_RUNTIME.lifecycle.lock().record_os_inactive_for(target);
             }
             WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID_TOGGLE_HUD => {
                 let raw_hwnd = hwnd.0 as usize;
-                let vk = HUD_ACTIVE_HOTKEY
+                let vk = HUD_RUNTIME
+                    .active_hotkey
                     .lock()
                     .as_ref()
                     .map(|hk| hk.win32_vk)
@@ -489,7 +518,7 @@ mod hud_wndproc_guard {
                 let os_fg = is_win32_hwnd_foreground(raw_hwnd);
                 let os_occ = os_vis && !os_fg && is_win32_hwnd_occluded_by_foreground(raw_hwnd);
                 let (transition, target_w, target_h, always_on_top) = {
-                    let mut st = HUD_LIFECYCLE.lock();
+                    let mut st = HUD_RUNTIME.lifecycle.lock();
                     let tr = st.on_hotkey_press(now_ms, os_vis, os_fg, os_occ);
                     let (w, h) = st.target_logical_size;
                     (tr, w, h, st.always_on_top)
@@ -501,6 +530,7 @@ mod hud_wndproc_guard {
                     target_h,
                     always_on_top,
                     Some(vk),
+                    true,
                 );
                 return LRESULT(0);
             }
@@ -508,18 +538,22 @@ mod hud_wndproc_guard {
                 let raw_hwnd = hwnd.0 as usize;
                 let now_ms = monotonic_now_ms();
                 let os_vis = is_win32_hwnd_visible_not_iconic(raw_hwnd);
-                let (transition, target_w, target_h, always_on_top) = {
-                    let mut st = HUD_LIFECYCLE.lock();
-                    let tr = match wparam.0 {
+                let (transition, target_w, target_h, always_on_top, prefer_fg_mon) = {
+                    let mut st = HUD_RUNTIME.lifecycle.lock();
+                    let (tr, prefer_fg) = match wparam.0 {
                         x if x == HudWindowCommand::TrayToggle as usize => {
-                            st.on_tray_toggle(now_ms, os_vis)
+                            (st.on_tray_toggle(now_ms, os_vis), false)
                         }
-                        x if x == HudWindowCommand::Show as usize => st.on_explicit_show(now_ms),
-                        x if x == HudWindowCommand::Hide as usize => st.on_explicit_hide(),
-                        _ => HudTransition::Noop,
+                        x if x == HudWindowCommand::Show as usize => {
+                            (st.on_explicit_show(now_ms), true)
+                        }
+                        x if x == HudWindowCommand::Hide as usize => {
+                            (st.on_explicit_hide(), false)
+                        }
+                        _ => (HudTransition::Noop, false),
                     };
                     let (w, h) = st.target_logical_size;
-                    (tr, w, h, st.always_on_top)
+                    (tr, w, h, st.always_on_top, prefer_fg)
                 };
                 execute_hud_transition_on_ui_thread(
                     raw_hwnd,
@@ -528,21 +562,42 @@ mod hud_wndproc_guard {
                     target_h,
                     always_on_top,
                     None,
+                    prefer_fg_mon,
                 );
                 return LRESULT(0);
             }
             WM_APP_REBIND_HUD_HOTKEY => {
-                let req = PENDING_REBIND.lock().take();
-                if let Some((next, is_zh, _)) = req {
+                if let Some((next, is_zh)) = HOTKEY_REBIND.take_request() {
                     let res = apply_hud_hotkey_on_ui_thread(hwnd, next.clone(), is_zh);
-                    *PENDING_REBIND.lock() = Some((next, is_zh, Some(res)));
+                    HOTKEY_REBIND.store_result(next, is_zh, res);
                 }
                 return LRESULT(0);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = (wparam.0 & 0xFFFF) as u32;
+                let is_ime = vk == VK_PROCESSKEY.0 as u32;
+                let is_mod = matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+                let suppress = {
+                    let now = monotonic_now_ms();
+                    let mut state = HUD_RUNTIME.hotkey_suppression.lock();
+                    if state.deadline_ms == 0 {
+                        false
+                    } else {
+                        let pressed = is_win32_vk_pressed(state.suppressed_vk);
+                        state.should_suppress_key_down(vk, is_ime, is_mod, now, pressed)
+                    }
+                };
+                if suppress {
+                    if is_ime {
+                        cancel_and_detach_win32_ime(hwnd);
+                    }
+                    return LRESULT(0);
+                }
             }
             WM_KEYUP | WM_SYSKEYUP => {
                 let vk = (wparam.0 & 0xFFFF) as u32;
                 let now = monotonic_now_ms();
-                HOTKEY_SUPPRESSION.lock().on_key_up(vk, now);
+                HUD_RUNTIME.hotkey_suppression.lock().on_key_up(vk, now);
             }
             WM_CHAR | WM_DEADCHAR => {
                 if should_suppress_char_or_ime() {
@@ -560,17 +615,17 @@ mod hud_wndproc_guard {
                 }
             }
             WM_NCDESTROY => {
-                if HOTKEY_REGISTERED_ON_HUD.swap(false, Ordering::SeqCst) {
+                if HUD_HANDLES.swap_hotkey_registered(false) {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_TOGGLE_HUD);
                 }
-                *HUD_ACTIVE_HOTKEY.lock() = None;
-                HUD_UI_THREAD_ID.store(0, Ordering::SeqCst);
-                REGISTERED_HUD_HWND.store(0, Ordering::SeqCst);
+                *HUD_RUNTIME.active_hotkey.lock() = None;
+                HUD_HANDLES.store_hud_ui_thread_id(0);
+                HUD_HANDLES.store_hud_hwnd(0);
             }
             _ => {}
         }
 
-        let prev_raw = PREV_HUD_WNDPROC.load(Ordering::SeqCst);
+        let prev_raw = HUD_HANDLES.prev_hud_wndproc();
         let result = if prev_raw != 0 {
             let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
                 std::mem::transmute(prev_raw);
@@ -579,7 +634,7 @@ mod hud_wndproc_guard {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         };
 
-        if USES_WIN10_RGN_ROUNDING.load(Ordering::Relaxed) {
+        if HUD_HANDLES.uses_win10_rgn_rounding() {
             match msg {
                 WM_SIZE => {
                     if wparam.0 as u32 == SIZE_MAXIMIZED {
@@ -603,24 +658,28 @@ mod hud_wndproc_guard {
         result
     }
 
-    pub fn install(raw_hwnd: usize) {
+    pub fn install_themed(raw_hwnd: usize, is_dark: bool) {
         if raw_hwnd == 0 {
             return;
         }
-        let prev_registered = REGISTERED_HUD_HWND.swap(raw_hwnd, Ordering::SeqCst);
-        unsafe { HUD_UI_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst) };
+        let prev_registered = HUD_HANDLES.swap_hud_hwnd(raw_hwnd);
+        unsafe { HUD_HANDLES.store_hud_ui_thread_id(GetCurrentThreadId()) };
         let hwnd = HWND(raw_hwnd as *mut _);
-        if prev_registered == raw_hwnd && PREV_HUD_WNDPROC.load(Ordering::SeqCst) != 0 {
-            unsafe { apply_rounded_corners(hwnd, false, true) };
+        if prev_registered == raw_hwnd && HUD_HANDLES.prev_hud_wndproc() != 0 {
+            unsafe {
+                disable_hud_dwm_transitions(hwnd);
+                apply_rounded_corners(hwnd, is_dark, true);
+            }
             return;
         }
         let guard_addr = hud_input_guard_wndproc as *const () as usize;
         unsafe {
             let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, guard_addr as isize) as usize;
             if old != 0 && old != guard_addr {
-                PREV_HUD_WNDPROC.store(old, Ordering::SeqCst);
+                HUD_HANDLES.store_prev_hud_wndproc(old);
             }
-            apply_rounded_corners(hwnd, false, true);
+            disable_hud_dwm_transitions(hwnd);
+            apply_rounded_corners(hwnd, is_dark, true);
         }
     }
 }
@@ -648,10 +707,18 @@ pub(super) fn rebind_hud_hotkey(
 /// Register the HUD's native `HWND` and install the Win32 `WndProc` input-guard subclass once,
 /// also applying native Win11 DWM rounded corners (or Win10 DPI-scaled client round region).
 pub fn register_hud_hwnd_and_install_guard(raw_hwnd: usize) {
+    register_hud_hwnd_and_install_guard_themed(raw_hwnd, false);
+}
+
+/// Register the HUD's native `HWND` with an initial dark/light frame flag to avoid a startup flash.
+pub fn register_hud_hwnd_and_install_guard_themed(raw_hwnd: usize, is_dark: bool) {
     #[cfg(target_os = "windows")]
-    hud_wndproc_guard::install(raw_hwnd);
+    hud_wndproc_guard::install_themed(raw_hwnd, is_dark);
     #[cfg(not(target_os = "windows"))]
-    REGISTERED_HUD_HWND.store(raw_hwnd, std::sync::atomic::Ordering::SeqCst);
+    {
+        let _ = is_dark;
+        HUD_HANDLES.store_hud_hwnd(raw_hwnd);
+    }
 }
 
 /// Apply Win32 rounded corners + soft border tint to any GPUI window HWND (HUD or Settings).
@@ -695,6 +762,11 @@ mod tests {
     #[test]
     fn win11_top_frame_margins_only_extend_single_top_pixel() {
         assert_eq!(WIN11_TOP_FRAME_MARGINS, (0, 0, 1, 0));
+    }
+
+    #[test]
+    fn hud_dwm_transitions_are_force_disabled() {
+        assert_eq!(HUD_DISABLE_DWM_TRANSITIONS, 1);
     }
 
     #[test]

@@ -80,6 +80,34 @@ pub fn parse_cf_html_source_url(raw_bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// Decide whether an OS clipboard snapshot carrying both image and text formats should be
+/// captured as an image or as text.
+///
+/// Office/spreadsheet apps (Excel, WPS, Word, PowerPoint) routinely populate `CF_DIB`/`CF_BITMAP`
+/// alongside `CF_UNICODETEXT` and `HTML Format`/`XML Spreadsheet` when copying plain cells or
+/// formatted paragraphs. Capturing those as text preserves searchability and paste fidelity,
+/// while screenshots and browser "Copy Image" payloads still capture as images.
+pub fn should_prefer_image_over_text(
+    has_explicit_png: bool,
+    has_dib_or_bitmap: bool,
+    has_rich_document_format: bool,
+    unicode_text: Option<&str>,
+) -> bool {
+    if !has_explicit_png && !has_dib_or_bitmap {
+        return false;
+    }
+    let trimmed = unicode_text.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Browser "Copy Image" occasionally puts the image URL in CF_UNICODETEXT alongside PNG/DIB.
+    let text_is_bare_url = crate::core::models::ClipboardItem::is_url(trimmed);
+    if has_rich_document_format {
+        return has_explicit_png && text_is_bare_url;
+    }
+    has_explicit_png && text_is_bare_url
+}
+
 /// Bounded FIFO string cache preventing full-flush thrashing when capacity is reached.
 pub struct BoundedStringCache {
     map: std::collections::HashMap<String, String>,
@@ -126,7 +154,44 @@ impl BoundedStringCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundedStringCache, parse_cf_html_source_url};
+    use super::{BoundedStringCache, parse_cf_html_source_url, should_prefer_image_over_text};
+
+    #[test]
+    fn prefers_text_for_office_cells_and_image_for_screenshots_or_browser_copy_image() {
+        // Pure screenshot (Snipping Tool / PixPin / WeChat): no text -> image
+        assert!(should_prefer_image_over_text(true, true, false, None));
+        assert!(should_prefer_image_over_text(false, true, false, Some("   ")));
+        // Browser "Copy Image" carrying PNG + image URL -> image
+        assert!(should_prefer_image_over_text(
+            true,
+            true,
+            true,
+            Some("https://cdn.example.com/photo.png")
+        ));
+        // Excel / WPS cell copy: CF_DIB + HTML/XML Spreadsheet + cell text -> text!
+        assert!(!should_prefer_image_over_text(
+            false,
+            true,
+            true,
+            Some("12345\t67890")
+        ));
+        // Word / Feishu formatted paragraph with accompanying PNG/DIB preview -> text!
+        assert!(!should_prefer_image_over_text(
+            true,
+            true,
+            true,
+            Some("季度复盘要点：第一项")
+        ));
+        // Plain text alongside CF_DIB without PNG -> text
+        assert!(!should_prefer_image_over_text(
+            false,
+            true,
+            false,
+            Some("hello world")
+        ));
+        // No image formats at all -> text
+        assert!(!should_prefer_image_over_text(false, false, false, None));
+    }
 
     #[test]
     fn parses_cf_html_source_url_strictly() {

@@ -1,6 +1,11 @@
 use super::{ClipboardManager, IMAGE_PATH_KEYS};
-use crate::core::models::{ClipboardItem, WindowMetadata};
+use crate::core::models::ClipboardItem;
 use std::path::{Path, PathBuf};
+
+pub(super) struct DecodedImageFile {
+    pub(super) content_hash: String,
+    pub(super) decoded: image::DynamicImage,
+}
 
 impl ClipboardManager {
     /// Resolve and canonicalize an image path strictly within `self.image_dir`
@@ -91,15 +96,42 @@ impl ClipboardManager {
         }
     }
 
-    pub(super) fn promote_single_image_file_to_item(
+    /// True when both the original image and thumbnail referenced by `image_paths` still exist on disk.
+    pub(super) fn are_image_files_intact(image_dir: &Path, image_paths: Option<&str>) -> bool {
+        let Some(raw) = image_paths else {
+            return false;
+        };
+        let resolve = |candidate: &str| -> Option<PathBuf> {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = Path::new(trimmed);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                image_dir.join(p)
+            };
+            crate::core::safe_open::is_path_within_dir(&full, image_dir).then_some(full)
+        };
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            let orig = val.get("original").or_else(|| val.get("raw")).and_then(|v| v.as_str());
+            let thumb = val.get("thumbnail").or_else(|| val.get("thumb")).and_then(|v| v.as_str());
+            orig.and_then(resolve).is_some_and(|p| p.is_file())
+                && thumb.and_then(resolve).is_some_and(|p| p.is_file())
+        } else {
+            resolve(raw).is_some_and(|p| p.is_file())
+        }
+    }
+
+    /// Decode a single image file path and compute its RGBA content hash WITHOUT encoding PNG
+    /// or touching disk, so duplicate hits incur zero file write/delete churn.
+    pub(super) fn decode_single_image_file_for_dedupe(
         paths_str: &str,
-        metadata: &WindowMetadata,
-        image_dir: &Path,
-    ) -> Result<Option<ClipboardItem>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<DecodedImageFile>, Box<dyn std::error::Error>> {
         let Some(path_str) = Self::single_file_path(paths_str) else {
             return Ok(None);
         };
-
         let Ok(canonical_source) = crate::core::safe_open::canonicalize_non_unc_path(path_str)
         else {
             return Ok(None);
@@ -111,17 +143,14 @@ impl ClipboardManager {
         if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
             return Ok(None);
         }
-
         let extension = source_path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-
         if !Self::is_promotable_image_extension(&extension) {
             return Ok(None);
         }
-
         let Some((_source_bytes, decoded)) =
             Self::read_and_decode_image_with_retry(source_path, 8, 25)
         else {
@@ -131,7 +160,6 @@ impl ClipboardManager {
             );
             return Ok(None);
         };
-
         let owned_rgba;
         let rgba = match decoded.as_rgba8() {
             Some(buf) => buf,
@@ -142,20 +170,21 @@ impl ClipboardManager {
         };
         let content_hash =
             ClipboardItem::calculate_rgba_hash(decoded.width(), decoded.height(), rgba.as_raw());
-        let mut normalized_png = Vec::new();
-        use image::codecs::png::PngEncoder;
-        use image::ImageEncoder;
-        PngEncoder::new(&mut normalized_png)
-            .write_image(
-                rgba.as_raw(),
-                decoded.width(),
-                decoded.height(),
-                image::ColorType::Rgba8.into(),
-            )
-            .map_err(|e| format!("Failed to encode promoted image as png: {}", e))?;
+        Ok(Some(DecodedImageFile {
+            content_hash,
+            decoded,
+        }))
+    }
 
+    /// Encode and persist an already-decoded image (or raw PNG bytes) plus its 640px thumbnail.
+    pub(super) fn persist_image_and_thumbnail(
+        raw_png_bytes: Option<&[u8]>,
+        decoded_opt: Option<&image::DynamicImage>,
+        image_dir: &Path,
+    ) -> Result<(String, String), String> {
         let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("SystemTime error: {}", e))?
             .as_millis();
         let unique_suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let filename = format!("{}_{}.png", timestamp, unique_suffix);
@@ -163,21 +192,49 @@ impl ClipboardManager {
         let image_path = image_dir.join(&filename);
         let thumb_path = image_dir.join(&thumb_filename);
 
-        std::fs::write(&image_path, &normalized_png)?;
+        if let Some(bytes) = raw_png_bytes {
+            std::fs::write(&image_path, bytes)
+                .map_err(|e| format!("Failed to save image: {}", e))?;
+        } else if let Some(decoded) = decoded_opt {
+            let owned_rgba;
+            let rgba = match decoded.as_rgba8() {
+                Some(buf) => buf,
+                None => {
+                    owned_rgba = decoded.to_rgba8();
+                    &owned_rgba
+                }
+            };
+            let mut normalized_png = Vec::new();
+            use image::codecs::png::PngEncoder;
+            use image::ImageEncoder;
+            PngEncoder::new(&mut normalized_png)
+                .write_image(
+                    rgba.as_raw(),
+                    decoded.width(),
+                    decoded.height(),
+                    image::ColorType::Rgba8.into(),
+                )
+                .map_err(|e| format!("Failed to encode promoted image as png: {}", e))?;
+            std::fs::write(&image_path, &normalized_png)
+                .map_err(|e| format!("Failed to save promoted image: {}", e))?;
+        } else {
+            return Err("No image bytes or decoded buffer available".to_string());
+        }
 
-        let thumbnail = crate::core::thumbnail::generate_thumbnail(
-            &decoded,
-            crate::core::thumbnail::DEFAULT_THUMBNAIL_MAX_DIM,
-        );
-        if let Err(error) = thumbnail.save(&thumb_path) {
-            eprintln!(
-                "Failed to save promoted image thumbnail for '{}': {}. Fallback to source copy.",
-                path_str, error
+        if let Some(img) = decoded_opt {
+            let thumbnail = crate::core::thumbnail::generate_thumbnail(
+                img,
+                crate::core::thumbnail::DEFAULT_THUMBNAIL_MAX_DIM,
             );
-            if let Err(copy_err) = std::fs::copy(&image_path, &thumb_path) {
-                let _ = std::fs::remove_file(&image_path);
-                return Err(copy_err.into());
+            if let Err(e) = thumbnail.save(&thumb_path) {
+                let _ = std::fs::copy(&image_path, &thumb_path).map_err(|ce| {
+                    let _ = std::fs::remove_file(&image_path);
+                    format!("Failed to save thumbnail ({}): {}", e, ce)
+                })?;
             }
+        } else if let Err(e) = std::fs::copy(&image_path, &thumb_path) {
+            let _ = std::fs::remove_file(&image_path);
+            return Err(format!("Failed to copy fallback thumbnail: {}", e));
         }
 
         let image_paths_json = serde_json::json!({
@@ -185,30 +242,7 @@ impl ClipboardManager {
             "thumbnail": thumb_path.to_string_lossy().to_string()
         })
         .to_string();
-
-        let now = chrono::Utc::now().timestamp();
-        let item = ClipboardItem {
-            id: uuid::Uuid::new_v4().to_string(),
-            type_: "image".to_string(),
-            content: Some(format!("[Image: {}]", filename)),
-            content_hash,
-            image_paths: Some(image_paths_json),
-            ocr_text: None,
-            code_language: None,
-            tags: None,
-            user_note: None,
-            metadata: serde_json::to_string(metadata).ok(),
-            is_favorite: false,
-            is_deleted: false,
-            favorite_order: None,
-            created_at: now,
-            updated_at: now,
-            content_truncated: false,
-            ocr_truncated: false,
-            content_updated: false,
-        };
-
-        Ok(Some(item))
+        Ok((filename, image_paths_json))
     }
 
     fn single_file_path(paths_str: &str) -> Option<&str> {

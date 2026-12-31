@@ -9,7 +9,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{Div, ElementId, Entity, MouseButton, SharedString, Stateful, TestSupportExt as _, div, px};
+use gpui_kit::{Div, ElementId, Entity, MouseButton, SharedString, Stateful, TestSupportExt as _, Window, div, px};
 
 use crate::keymap::HUD_QUICK_NOTE_CONTEXT;
 use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, RADIUS_XL, TEXT_CONTROL, lucide_icon, text_tooltip};
@@ -32,6 +32,16 @@ pub fn modal_backdrop(id: impl Into<ElementId>, corner_r: f32, palette: &MacHudP
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
+/// Clamp modal card max height to the live viewport so Mini (`300x390`) windows never clip overlays.
+pub fn modal_card_max_height(window: &Window) -> f32 {
+    let vp_h = f32::from(window.viewport_size().height);
+    if vp_h <= 0.0 {
+        366.0
+    } else {
+        (vp_h - 24.0).clamp(180.0, 440.0)
+    }
+}
+
 pub fn modal_card(id: impl Into<ElementId>, max_w: f32, palette: &MacHudPalette) -> Stateful<Div> {
     v_flex()
         .id(id)
@@ -48,6 +58,7 @@ pub fn modal_card(id: impl Into<ElementId>, max_w: f32, palette: &MacHudPalette)
         .border_color(palette.input_border)
         .shadow(palette.drawer_shadows())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
 }
 
 pub fn modal_close_btn(id: impl Into<ElementId>, tip: Option<&'static str>, palette: &MacHudPalette) -> ObservedElement<Stateful<Div>> {

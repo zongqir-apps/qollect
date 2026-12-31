@@ -1,15 +1,13 @@
 //! Action handlers (async saves, connectivity tests, hotkey rebind, backup, updates)
 //! extracted from `settings/mod.rs` to keep every file well under the LOC budget.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{Context, SharedString, Window};
-use parking_lot::Mutex;
 use qollect_presenter::{
-    AiSaveRequest, CollectorSaveRequest, OcrSaveRequest, ShareRelaySaveRequest, UpdateCheckResult, UpdateDownloadProgress,
-    build_merged_email_relay_config, i18n::settings as st_i18n, settings_text,
+    AiProviderKind, AiSaveRequest, CollectorSaveRequest, GeneralSettingsDto, OcrSaveRequest,
+    ShareRelaySaveRequest, UpdateCheckResult, build_merged_email_relay_config,
+    i18n::settings as st_i18n, settings_text,
 };
 
 use super::SettingsWindowView;
@@ -66,7 +64,25 @@ impl SettingsWindowView {
         );
     }
 
-    pub(super) fn save_general_now(&mut self, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_glass_opacity_pct(&mut self, pct: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.glass_opacity_pct = pct.clamp(40, 100);
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            settings.set_glass_opacity_pct_async(pct).await;
+            let _ = this.update_in(cx, |v, w, cx| v.show_toast(settings_text(v.locale()).toast_opacity_saved, w, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn save_excluded_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev = self.general.clone();
+        let parsed = qollect_presenter::SettingsPresenter::parse_excluded_apps(&self.excluded_apps_input.read(cx).value());
+        self.general.excluded_apps = parsed.clone();
+        self.excluded_apps_input.update(cx, |i, cx| i.set_value(parsed.join(", "), window, cx));
+        self.save_general_now(prev, settings_text(self.locale()).toast_excl_saved, window, cx);
+    }
+
+    pub(super) fn save_general_now(&mut self, prev: GeneralSettingsDto, toast_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.general.clone();
         let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -77,8 +93,9 @@ impl SettingsWindowView {
                     view.show_toast(toast_msg, window, cx);
                 }
                 Err(e) => {
+                    view.general = prev;
                     let loc = view.locale();
-                    view.show_toast(st_i18n::save_failed(loc, &e.localized(loc)), window, cx);
+                    view.show_error_toast(st_i18n::save_failed(loc, &e.localized(loc)), window, cx);
                 }
             });
         })
@@ -112,6 +129,10 @@ impl SettingsWindowView {
     }
 
     pub(super) fn apply_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_hotkey_with_rollback(None, window, cx);
+    }
+
+    pub(super) fn apply_hotkey_with_rollback(&mut self, prev_enabled: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
         self.recording_shortcut = false;
         let raw = self.shortcut_input.read(cx).value().to_string();
         let base = self.general.clone();
@@ -129,6 +150,9 @@ impl SettingsWindowView {
                     view.show_toast(settings_text(view.locale()).toast_hk_saved, window, cx);
                 }
                 Err(err) => {
+                    if let Some(prev) = prev_enabled {
+                        view.general.toggle_window_shortcut_enabled = prev;
+                    }
                     view.shortcut_input.update(cx, |i, cx| {
                         i.set_value(prev_shortcut, window, cx);
                     });
@@ -139,136 +163,108 @@ impl SettingsWindowView {
         .detach();
     }
 
-    pub(super) fn save_or_test_email(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_or_test_email(&mut self, test_only: bool, revert: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
+        let op_key = if test_only { "email_test" } else { "email_save" };
+        if !self.busy_ops.insert(op_key) { if let Some(p) = revert { self.email.enabled = p; } return; }
+        cx.notify();
         let cfg = build_merged_email_relay_config(
-            &self.email,
-            self.email.enabled,
-            self.email.allow_insecure_certs,
-            &self.email_host.read(cx).value(),
-            &self.email_port.read(cx).value(),
-            &self.email.encryption,
-            &self.email_user.read(cx).value(),
-            &self.email_pass.read(cx).value(),
-            &self.email_from.read(cx).value(),
-            &self.email_recips.read(cx).value(),
-            true,
+            &self.email, self.email.enabled, self.email.allow_insecure_certs,
+            &self.email_host.read(cx).value(), &self.email_port.read(cx).value(), &self.email.encryption,
+            &self.email_user.read(cx).value(), &self.email_pass.read(cx).value(),
+            &self.email_from.read(cx).value(), &self.email_recips.read(cx).value(), true,
         );
         let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_email_async(cfg, test_only).await;
-            let _ = this.update_in(cx, |v, w, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let s = settings_text(v.locale());
-                        let ph = if !saved.password.is_empty() { s.ph_stored_secret } else { s.ph_email_pass };
-                        v.email = saved;
-                        v.email_pass.update(cx, |i, cx| { i.set_value("", w, cx); i.set_placeholder(ph, w, cx); });
-                    }
-                    v.show_toast(msg, w, cx);
+        self.run_integration_op(op_key, async move { settings.save_or_test_email_async(cfg, test_only).await }, w, cx,
+            move |v, (saved, msg), w, cx| {
+                if !test_only {
+                    let s = settings_text(v.locale());
+                    let ph = if !saved.password.is_empty() { s.ph_stored_secret } else { s.ph_email_pass };
+                    v.email = saved; v.dirty_baseline = v.current_dirty_baseline();
+                    v.email_pass.update(cx, |i, cx| { i.set_value("", w, cx); i.set_placeholder(ph, w, cx); });
                 }
-                Err(e) => {
-                    let loc = v.locale();
-                    v.show_error_toast(st_i18n::email_action_failed(loc, &e.localized(loc)), w, cx);
-                }
-            });
-        }).detach();
+                v.show_toast(msg, w, cx);
+            },
+            move |v, e| { if let Some(p) = revert { v.email.enabled = p; } st_i18n::email_action_failed(v.locale(), &e.localized(v.locale())) },
+        );
     }
 
-    pub(super) fn save_or_test_ai(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_or_test_ai(&mut self, test_only: bool, revert: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
+        let op_key = if test_only { "ai_test" } else { "ai_save" };
+        if !self.busy_ops.insert(op_key) { if let Some(p) = revert { self.ai.enabled = p; } return; }
+        cx.notify();
         let req = AiSaveRequest {
-            enabled: self.ai.enabled,
-            provider: self.ai.provider,
+            enabled: self.ai.enabled, provider: self.ai.provider,
             custom_base_url: self.ai_custom_url.read(cx).value().trim().to_string(),
             api_key_input: self.ai_key.read(cx).value().to_string(),
             model_input: self.ai_model.read(cx).value().to_string(),
         };
         let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_ai_async(req, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let s = settings_text(view.locale());
-                        let ph = if saved.has_api_key { s.ph_stored_secret } else { "API Key" };
-                        view.ai = saved;
-                        view.ai_key.update(cx, |i, cx| {
-                            i.set_value(String::new(), window, cx);
-                            i.set_placeholder(ph, window, cx);
-                        });
-                    }
-                    view.show_toast(msg, window, cx);
+        self.run_integration_op(op_key, async move { settings.save_or_test_ai_async(req, test_only).await }, w, cx,
+            move |v, (saved, msg), w, cx| {
+                if !test_only {
+                    let ph = if saved.has_api_key { settings_text(v.locale()).ph_stored_secret } else { "API Key" };
+                    v.ai_drafts.remove(&saved.provider); v.ai = saved; v.dirty_baseline = v.current_dirty_baseline();
+                    v.ai_key.update(cx, |i, cx| { i.set_value("", w, cx); i.set_placeholder(ph, w, cx); });
                 }
-                Err(e) => {
-                    let loc = view.locale();
-                    view.show_error_toast(st_i18n::ai_action_failed(loc, &e.localized(loc)), window, cx);
-                }
-            });
-        }).detach();
+                v.show_toast(msg, w, cx);
+            },
+            move |v, e| { if let Some(p) = revert { v.ai.enabled = p; } st_i18n::ai_action_failed(v.locale(), &e.localized(v.locale())) },
+        );
     }
 
-    pub(super) fn save_or_test_ocr(&mut self, test_only: bool, clear_key: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_or_test_ocr(&mut self, test_only: bool, clear_key: bool, revert: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
+        let op_key = if test_only { "ocr_test" } else { "ocr_save" };
+        if !self.busy_ops.insert(op_key) { if let Some(p) = revert { self.ocr.enabled = p; } return; }
+        cx.notify();
         let req = OcrSaveRequest {
-            enabled: self.ocr.enabled,
-            engine: self.ocr.engine,
+            enabled: self.ocr.enabled, engine: self.ocr.engine,
             ai_vision_base_url: self.ocr_vision_url.read(cx).value().trim().to_string(),
             ai_vision_api_key_input: self.ocr_vision_key.read(cx).value().to_string(),
-            clear_vision_api_key: clear_key,
-            ai_vision_model: self.ocr_vision_model.read(cx).value().trim().to_string(),
-            auto_ocr: self.ocr.auto_ocr,
-            language: self.ocr.language.clone(),
+            clear_vision_api_key: clear_key, ai_vision_model: self.ocr_vision_model.read(cx).value().trim().to_string(),
+            auto_ocr: self.ocr.auto_ocr, language: self.ocr.language.clone(),
         };
         let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_ocr_async(req, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let s = settings_text(view.locale());
-                        let ph = if saved.has_vision_api_key { s.ph_stored_secret } else { s.ph_ocr_vision_key };
-                        view.ocr = saved;
-                        view.ocr_vision_key.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
-                    }
-                    view.show_toast(msg, window, cx);
+        self.run_integration_op(op_key, async move { settings.save_or_test_ocr_async(req, test_only).await }, w, cx,
+            move |v, (saved, msg), w, cx| {
+                if !test_only {
+                    let s = settings_text(v.locale());
+                    let ph = if saved.has_vision_api_key { s.ph_stored_secret } else { s.ph_ocr_vision_key };
+                    v.ocr = saved; v.dirty_baseline = v.current_dirty_baseline();
+                    v.ocr_vision_key.update(cx, |i, cx| { i.set_value("", w, cx); i.set_placeholder(ph, w, cx); });
                 }
-                Err(e) => {
-                    let loc = view.locale();
-                    view.show_error_toast(st_i18n::ocr_action_failed(loc, &e.localized(loc)), window, cx);
-                }
-            });
-        }).detach();
+                v.show_toast(msg, w, cx);
+            },
+            move |v, e| { if let Some(p) = revert { v.ocr.enabled = p; } st_i18n::ocr_action_failed(v.locale(), &e.localized(v.locale())) },
+        );
     }
 
-    pub(super) fn save_or_test_collector(&mut self, test_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_or_test_collector(&mut self, test_only: bool, revert: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
+        let op_key = if test_only { "collector_test" } else { "collector_save" };
+        if !self.busy_ops.insert(op_key) { if let Some(p) = revert { self.collector.enabled = p; } return; }
+        cx.notify();
         let req = CollectorSaveRequest {
             enabled: self.collector.enabled,
             endpoint_input: self.collector_endpoint.read(cx).value().to_string(),
             token_input: self.collector_token.read(cx).value().to_string(),
         };
         let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_collector_async(req, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let s = settings_text(view.locale());
-                        let ph = if saved.has_token { s.ph_stored_secret } else { "Bearer Token" };
-                        view.collector = saved;
-                        view.collector_token.update(cx, |i, cx| {
-                            i.set_value(String::new(), window, cx);
-                            i.set_placeholder(ph, window, cx);
-                        });
-                    }
-                    view.show_toast(msg, window, cx);
+        self.run_integration_op(op_key, async move { settings.save_or_test_collector_async(req, test_only).await }, w, cx,
+            move |v, (saved, msg), w, cx| {
+                if !test_only {
+                    let ph = if saved.has_token { settings_text(v.locale()).ph_stored_secret } else { "Bearer Token" };
+                    v.collector = saved; v.dirty_baseline = v.current_dirty_baseline();
+                    v.collector_token.update(cx, |i, cx| { i.set_value("", w, cx); i.set_placeholder(ph, w, cx); });
                 }
-                Err(e) => {
-                    let loc = view.locale();
-                    view.show_error_toast(st_i18n::collector_action_failed(loc, &e.localized(loc)), window, cx);
-                }
-            });
-        }).detach();
+                v.show_toast(msg, w, cx);
+            },
+            move |v, e| { if let Some(p) = revert { v.collector.enabled = p; } st_i18n::collector_action_failed(v.locale(), &e.localized(v.locale())) },
+        );
     }
 
-    pub(super) fn save_or_test_share_relay(&mut self, test_only: bool, clear_token: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_or_test_share_relay(&mut self, test_only: bool, clear_token: bool, revert: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
+        let op_key = if test_only { "share_test" } else { "share_save" };
+        if !self.busy_ops.insert(op_key) { if let Some(p) = revert { self.share_relay.enabled = p; } return; }
+        cx.notify();
         let req = ShareRelaySaveRequest {
             enabled: self.share_relay.enabled,
             endpoint_input: self.share_endpoint.read(cx).value().to_string(),
@@ -276,46 +272,79 @@ impl SettingsWindowView {
             clear_token,
         };
         let settings = self.handles.settings().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings.save_or_test_share_relay_async(req, test_only).await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok((saved, msg)) => {
-                    if !test_only {
-                        let s = settings_text(view.locale());
-                        let ph = if saved.has_token { s.ph_stored_secret } else { "Bearer Token" };
-                        view.share_relay = saved;
-                        view.share_token.update(cx, |i, cx| { i.set_value(String::new(), window, cx); i.set_placeholder(ph, window, cx); });
-                    }
-                    view.show_toast(msg, window, cx);
+        self.run_integration_op(op_key, async move { settings.save_or_test_share_relay_async(req, test_only).await }, w, cx,
+            move |v, (saved, msg), w, cx| {
+                if !test_only {
+                    let ph = if saved.has_token { settings_text(v.locale()).ph_stored_secret } else { "Bearer Token" };
+                    v.share_relay = saved; v.dirty_baseline = v.current_dirty_baseline();
+                    v.share_token.update(cx, |i, cx| { i.set_value("", w, cx); i.set_placeholder(ph, w, cx); });
                 }
-                Err(e) => {
-                    let loc = view.locale();
-                    view.show_error_toast(st_i18n::share_relay_action_failed(loc, &e.localized(loc)), window, cx);
+                v.show_toast(msg, w, cx);
+            },
+            move |v, e| { if let Some(p) = revert { v.share_relay.enabled = p; } st_i18n::share_relay_action_failed(v.locale(), &e.localized(v.locale())) },
+        );
+    }
+
+    fn run_integration_op<T: 'static>(
+        &mut self, op_key: &'static str,
+        fut: impl std::future::Future<Output = qollect_presenter::PresenterResult<T>> + 'static,
+        window: &mut Window, cx: &mut Context<Self>,
+        on_ok: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        on_err: impl FnOnce(&mut Self, qollect_presenter::PresenterError) -> String + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let res = fut.await;
+            let _ = this.update_in(cx, |v, w, cx| {
+                v.busy_ops.remove(op_key);
+                match res {
+                    Ok(val) => on_ok(v, val, w, cx),
+                    Err(e) => { let msg = on_err(v, e); v.show_error_toast(msg, w, cx); }
                 }
             });
         }).detach();
     }
 
     pub(super) fn sync_collector_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy_ops.insert("collector_sync") {
+            return;
+        }
         let settings = self.handles.settings().clone();
         self.show_toast(settings_text(self.locale()).toast_col_syncing, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let res = settings.sync_collector_now_async().await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(r) => view.show_toast(
-                    st_i18n::sync_summary(view.locale(), r.uploaded.max(0) as usize, r.today_uploaded.max(0) as usize, r.pending.max(0) as usize),
-                    window,
-                    cx,
-                ),
-                Err(e) => {
-                    let loc = view.locale();
-                    view.show_error_toast(st_i18n::sync_failed(loc, &e.localized(loc)), window, cx);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_ops.remove("collector_sync");
+                match res {
+                    Ok(r) => view.show_toast(
+                        st_i18n::sync_summary(view.locale(), r.uploaded.max(0) as usize, r.today_uploaded.max(0) as usize, r.pending.max(0) as usize),
+                        window,
+                        cx,
+                    ),
+                    Err(e) => {
+                        let loc = view.locale();
+                        view.show_error_toast(st_i18n::sync_failed(loc, &e.localized(loc)), window, cx);
+                    }
                 }
             });
         }).detach();
     }
 
+    pub(super) fn toggle_cleanup_enabled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev = self.general.clone();
+        self.general.auto_cleanup_enabled = !self.general.auto_cleanup_enabled;
+        let toast_msg = {
+            let st = settings_text(self.locale());
+            if self.general.auto_cleanup_enabled { st.toast_cleanup_on } else { st.toast_cleanup_off }
+        };
+        self.save_cleanup_policy_inner(Some(prev), toast_msg, window, cx);
+    }
+
     pub(super) fn save_cleanup_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let msg = settings_text(self.locale()).toast_cleanup_saved;
+        self.save_cleanup_policy_inner(None, msg, window, cx);
+    }
+
+    fn save_cleanup_policy_inner(&mut self, rollback_general: Option<GeneralSettingsDto>, ok_msg: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let items_raw = self.cleanup_max_items_input.read(cx).value().to_string();
         let days_raw = self.cleanup_max_days_input.read(cx).value().to_string();
         let base = self.general.clone();
@@ -327,9 +356,12 @@ impl SettingsWindowView {
             let _ = this.update_in(cx, |view, window, cx| match res {
                 Ok(saved) => {
                     view.general = saved;
-                    view.show_toast(settings_text(view.locale()).toast_cleanup_saved, window, cx);
+                    view.show_toast(ok_msg, window, cx);
                 }
                 Err(e) => {
+                    if let Some(prev) = rollback_general {
+                        view.general = prev;
+                    }
                     let loc = view.locale();
                     view.show_error_toast(e.localized(loc), window, cx);
                 }
@@ -339,17 +371,24 @@ impl SettingsWindowView {
     }
 
     pub(super) fn compact_db(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy_ops.insert("compact_db") {
+            return;
+        }
+        cx.notify();
         let settings = self.handles.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = settings.compact_database_async().await;
-            let _ = this.update_in(cx, |view, window, cx| match res {
-                Ok(storage) => {
-                    view.storage = storage;
-                    view.show_toast(settings_text(view.locale()).toast_compact_done, window, cx);
-                }
-                Err(e) => {
-                    let loc = view.locale();
-                    view.show_error_toast(st_i18n::compact_failed(loc, &e.localized(loc)), window, cx);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.busy_ops.remove("compact_db");
+                match res {
+                    Ok(storage) => {
+                        view.storage = storage;
+                        view.show_toast(settings_text(view.locale()).toast_compact_done, window, cx);
+                    }
+                    Err(e) => {
+                        let loc = view.locale();
+                        view.show_error_toast(st_i18n::compact_failed(loc, &e.localized(loc)), window, cx);
+                    }
                 }
             });
         })
@@ -375,7 +414,7 @@ impl SettingsWindowView {
     }
 
     pub(super) fn check_for_updates_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_checking || self.update_downloading {
+        if self.update_checking || self.handles.update_download_state().downloading {
             return;
         }
         self.update_checking = true;
@@ -409,65 +448,9 @@ impl SettingsWindowView {
         }).detach();
     }
 
-    pub(super) fn download_and_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_downloading {
-            return;
-        }
-        let Some(manifest) = self.handles.available_update() else {
-            return;
-        };
-        self.update_downloading = true;
-        self.update_error = None;
-        self.update_progress = Some((0, None));
-        self.update_status = Some(settings_text(self.locale()).status_downloading_update.into());
+    pub(super) fn download_and_install_update(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.handles.start_update_download(self.locale(), cx);
         cx.notify();
-        let shared_prog = Arc::new(Mutex::new((0u64, None::<u64>)));
-        let prog_reader = Arc::clone(&shared_prog);
-        let prog_writer = Arc::clone(&shared_prog);
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let done_poll = Arc::clone(&done_flag);
-        cx.spawn_in(window, async move |this, cx| {
-            while !done_poll.load(Ordering::Relaxed) {
-                cx.background_executor().timer(Duration::from_millis(120)).await;
-                let snap = *prog_reader.lock();
-                if this.update(cx, |v, cx| {
-                    v.update_progress = Some(snap);
-                    cx.notify();
-                }).is_err() { break; }
-            }
-        }).detach();
-        let settings = self.handles.settings().clone();
-        let settings_install = settings.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = settings
-                .download_and_verify_update_async(
-                    manifest,
-                    move |p: UpdateDownloadProgress| {
-                        *prog_writer.lock() = (p.downloaded_bytes, p.total_bytes);
-                    },
-                )
-                .await;
-            done_flag.store(true, Ordering::Relaxed);
-            let _ = this.update_in(cx, |v, w, cx| {
-                let loc = v.locale();
-                let s = settings_text(loc);
-                v.update_downloading = false;
-                match res {
-                    Ok(exe_path) => {
-                        v.update_status = Some(s.status_installing_update.into());
-                        if let Err(err) = settings_install.launch_installer_and_quit(&exe_path) {
-                            v.update_error = Some(err);
-                        }
-                    }
-                    Err(err) => {
-                        v.update_error = Some(err.localized(loc));
-                        v.update_status = None;
-                        v.show_error_toast(s.toast_update_dl_failed, w, cx);
-                    }
-                }
-                cx.notify();
-            });
-        }).detach();
     }
 
     pub(super) fn arm_or_confirm_clear_all_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -563,32 +546,59 @@ impl SettingsWindowView {
         .detach();
     }
 
-    pub(super) fn cycle_ai_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_provider = self.ai.provider.next();
+    pub(super) fn select_ai_provider(&mut self, next_provider: AiProviderKind, window: &mut Window, cx: &mut Context<Self>) {
+        if next_provider == self.ai.provider {
+            return;
+        }
+        let cur_key = self.ai_key.read(cx).value().to_string();
+        let cur_model = self.ai_model.read(cx).value().to_string();
+        self.ai_drafts.insert(self.ai.provider, (cur_key, cur_model));
+
         self.ai.provider = next_provider;
-        let (next_model, has_key) = self
+        let (profile_model, has_key) = self
             .ai
             .profile_for(next_provider)
             .map(|p| (p.model.clone(), p.has_api_key))
             .unwrap_or_else(|| (next_provider.default_model(), false));
-        self.ai.model = next_model.clone();
+        let (draft_key, draft_model) = self
+            .ai_drafts
+            .get(&next_provider)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), profile_model));
+        self.ai.model = draft_model.clone();
         self.ai.has_api_key = has_key;
         let s = settings_text(self.locale());
-        self.ai_model.update(cx, |i, cx| i.set_value(next_model, window, cx));
+        self.ai_model.update(cx, |i, cx| i.set_value(draft_model, window, cx));
         self.ai_key.update(cx, |i, cx| {
-            i.set_value(String::new(), window, cx);
+            i.set_value(draft_key, window, cx);
             i.set_placeholder(if has_key { s.ph_stored_secret } else { "API Key" }, window, cx);
         });
         cx.notify();
     }
 
+    pub(super) fn request_close_with_dirty_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_dirty(cx) && !self.unsaved_close_armed {
+            self.unsaved_close_armed = true;
+            self.unsaved_close_seq = self.unsaved_close_seq.wrapping_add(1);
+            let seq = self.unsaved_close_seq;
+            self.show_error_toast(settings_text(self.locale()).toast_unsaved_close_confirm, window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.unsaved_close_seq == seq { v.unsaved_close_armed = false; cx.notify(); }
+                });
+            }).detach();
+            return false;
+        }
+        self.unsaved_close_armed = false;
+        true
+    }
+
     pub(super) fn close_and_return_to_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.request_close_with_dirty_guard(window, cx) { return; }
         self.cancel_shortcut_recording();
         self.handles.clear_window_slot(self.window_handle);
-        let handles = self.handles.clone();
+        self.handles.schedule_return_to_hud(cx);
         window.remove_window();
-        cx.defer(move |cx| {
-            handles.activate_hud_window(cx);
-        });
     }
 }

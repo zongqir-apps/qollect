@@ -15,15 +15,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, Context, Entity, FocusHandle, KeyDownEvent, SharedString, Subscription,
-    Window, WindowControlArea, div, px,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, KeyDownEvent, SharedString,
+    Subscription, Window, WindowControlArea, div, px,
 };
 use qollect_presenter::{
-    AiSettingsDto, CollectorSettingsDto, EmailRelayConfig, GeneralSettingsDto, Locale,
-    OcrSettingsDto, ShareRelaySettingsDto, StorageSummaryDto, settings_text,
+    AiProviderKind, AiSettingsDto, CollectorSettingsDto, EmailRelayConfig, GeneralSettingsDto,
+    Locale, OcrSettingsDto, PlatformCapabilitiesDto, SettingsSnapshot, ShareRelaySettingsDto,
+    StorageSummaryDto, settings_text,
 };
 
-use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_MICRO, lucide_icon};
+use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_MICRO, lucide_icon, text_tooltip};
 
 pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
@@ -71,24 +72,30 @@ pub(crate) struct SettingsWindowView {
     pub(super) general: GeneralSettingsDto,
     pub(super) email: EmailRelayConfig,
     pub(super) autostart_actual: bool,
+    pub(super) glass_opacity_pct: u8,
     pub(super) ai: AiSettingsDto,
     pub(super) ocr: OcrSettingsDto,
     pub(super) collector: CollectorSettingsDto,
     pub(super) share_relay: ShareRelaySettingsDto,
     pub(super) storage: StorageSummaryDto,
+    pub(super) capabilities: PlatformCapabilitiesDto,
+    pub(super) dirty_baseline: SettingsDirtyBaseline,
+    pub(super) ai_drafts: std::collections::HashMap<AiProviderKind, (String, String)>,
     pub(super) recording_shortcut: bool,
     pub(super) clear_all_armed: bool,
     pub(super) clear_all_seq: u64,
+    pub(super) unsaved_close_armed: bool,
+    pub(super) unsaved_close_seq: u64,
     pub(super) update_checking: bool,
-    pub(super) update_downloading: bool,
-    pub(super) update_progress: Option<(u64, Option<u64>)>,
     pub(super) update_status: Option<String>,
     pub(super) update_error: Option<String>,
+    pub(super) busy_ops: std::collections::HashSet<&'static str>,
     pub(super) toast: Option<(SharedString, bool)>,
     pub(super) toast_seq: u64,
     // Form input entities
     pub(super) shortcut_input: Entity<InputState>,
     _shortcut_sub: Subscription,
+    pub(super) excluded_apps_input: Entity<InputState>,
     pub(super) cleanup_max_items_input: Entity<InputState>,
     pub(super) cleanup_max_days_input: Entity<InputState>,
     // Email inputs [CORE MANDATORY FEATURE — DO NOT REMOVE]
@@ -123,27 +130,58 @@ impl Drop for SettingsWindowView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SettingsDirtyBaseline {
+    pub email_enabled: bool,
+    pub email_encryption: String,
+    pub email_insecure: bool,
+    pub ai_enabled: bool,
+    pub ai_provider: AiProviderKind,
+    pub ocr_enabled: bool,
+    pub ocr_engine: qollect_presenter::OcrEngineKind,
+    pub ocr_auto: bool,
+    pub collector_enabled: bool,
+    pub share_enabled: bool,
+}
+
 impl SettingsWindowView {
     #[inline]
     pub(super) fn locale(&self) -> Locale {
         Locale::from_tag(&self.general.language)
     }
 
-    pub(crate) fn new(
+    pub(super) fn current_dirty_baseline(&self) -> SettingsDirtyBaseline {
+        SettingsDirtyBaseline {
+            email_enabled: self.email.enabled,
+            email_encryption: self.email.encryption.clone(),
+            email_insecure: self.email.allow_insecure_certs,
+            ai_enabled: self.ai.enabled,
+            ai_provider: self.ai.provider,
+            ocr_enabled: self.ocr.enabled,
+            ocr_engine: self.ocr.engine,
+            ocr_auto: self.ocr.auto_ocr,
+            collector_enabled: self.collector.enabled,
+            share_enabled: self.share_relay.enabled,
+        }
+    }
+
+    pub(crate) fn with_snapshot(
         handles: SettingsRuntimeHandles,
+        snap: SettingsSnapshot,
         window_handle: AnyWindowHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snap = handles.settings().load_snapshot_sync();
         let general = snap.general;
         let autostart_actual = snap.autostart_actual;
+        let glass_opacity_pct = snap.glass_opacity_pct;
         let email = snap.email;
         let ai = snap.ai;
         let ocr = snap.ocr;
         let collector = snap.collector;
         let share_relay = snap.share_relay;
         let storage = snap.storage;
+        let capabilities = snap.capabilities;
         let s = settings_text(Locale::from_tag(&general.language));
 
         let mk = |ph: &'static str, val: String, w: &mut Window, cx: &mut Context<Self>| {
@@ -181,6 +219,11 @@ impl SettingsWindowView {
             }
         });
 
+        let dirty_baseline = SettingsDirtyBaseline {
+            email_enabled: email.enabled, email_encryption: email.encryption.clone(), email_insecure: email.allow_insecure_certs,
+            ai_enabled: ai.enabled, ai_provider: ai.provider, ocr_enabled: ocr.enabled, ocr_engine: ocr.engine,
+            ocr_auto: ocr.auto_ocr, collector_enabled: collector.enabled, share_enabled: share_relay.enabled,
+        };
         Self {
             handles,
             window_handle,
@@ -189,6 +232,7 @@ impl SettingsWindowView {
             active_tab: SettingsTab::General,
             shortcut_input,
             _shortcut_sub: shortcut_sub,
+            excluded_apps_input: mk(s.cap_excl_ph, general.excluded_apps.join(", "), window, cx),
             cleanup_max_items_input: mk("50000", general.cleanup_max_items.to_string(), window, cx),
             cleanup_max_days_input: mk("90", general.cleanup_max_age_days.to_string(), window, cx),
             email_host: mk("smtp.internal.local", email.smtp_host.clone(), window, cx),
@@ -210,26 +254,46 @@ impl SettingsWindowView {
             general,
             email,
             autostart_actual,
+            glass_opacity_pct,
             ai,
             ocr,
             collector,
             share_relay,
             storage,
+            capabilities,
+            dirty_baseline,
+            ai_drafts: std::collections::HashMap::new(),
             recording_shortcut: false,
             clear_all_armed: false,
             clear_all_seq: 0,
+            unsaved_close_armed: false,
+            unsaved_close_seq: 0,
             update_checking: false,
-            update_downloading: false,
-            update_progress: None,
             update_status: None,
             update_error: None,
+            busy_ops: std::collections::HashSet::new(),
             toast: None,
             toast_seq: 0,
         }
     }
 
+    fn focused_input_composing(&self, window: &Window, cx: &App) -> Option<bool> {
+        let inputs = [
+            &self.shortcut_input, &self.excluded_apps_input, &self.cleanup_max_items_input, &self.cleanup_max_days_input,
+            &self.email_host, &self.email_port, &self.email_from, &self.email_user, &self.email_pass, &self.email_recips,
+            &self.ai_key, &self.ai_model, &self.ai_custom_url,
+            &self.ocr_vision_url, &self.ocr_vision_key, &self.ocr_vision_model,
+            &self.collector_endpoint, &self.collector_token, &self.share_endpoint, &self.share_token,
+        ];
+        inputs.into_iter().find_map(|inp| {
+            let s = inp.read(cx);
+            s.focus_handle(cx).is_focused(window).then(|| s.is_composing())
+        })
+    }
+
     pub(super) fn refresh_locale_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
         let s = settings_text(self.locale());
+        self.excluded_apps_input.update(cx, |i, cx| i.set_placeholder(s.cap_excl_ph, window, cx));
         self.email_from.update(cx, |i, cx| i.set_placeholder(s.ph_email_from, window, cx));
         self.email_user.update(cx, |i, cx| i.set_placeholder(s.ph_email_user, window, cx));
         let ep = if !self.email.password.is_empty() { s.ph_stored_secret } else { s.ph_email_pass };
@@ -246,17 +310,51 @@ impl SettingsWindowView {
         let sp = if self.share_relay.has_token { s.ph_stored_secret } else { "Bearer Token" };
         self.share_token.update(cx, |i, cx| i.set_placeholder(sp, window, cx));
     }
+
+    pub(super) fn is_tab_dirty(&self, tab: SettingsTab, cx: &App) -> bool {
+        let eq = |inp: &Entity<InputState>, saved: &str| inp.read(cx).value().as_ref() != saved;
+        match tab {
+            SettingsTab::Capture => eq(&self.excluded_apps_input, &self.general.excluded_apps.join(", ")),
+            SettingsTab::Shortcuts => eq(&self.shortcut_input, &self.general.toggle_window_shortcut),
+            SettingsTab::Data => eq(&self.cleanup_max_items_input, &self.general.cleanup_max_items.to_string())
+                || eq(&self.cleanup_max_days_input, &self.general.cleanup_max_age_days.to_string()),
+            SettingsTab::Integrations => self.current_dirty_baseline() != self.dirty_baseline
+                || eq(&self.email_host, &self.email.smtp_host)
+                || eq(&self.email_port, &self.email.smtp_port.to_string())
+                || eq(&self.email_from, &self.email.from_address)
+                || eq(&self.email_user, &self.email.username)
+                || !self.email_pass.read(cx).value().is_empty()
+                || eq(&self.email_recips, &self.email.default_recipients.join(", "))
+                || !self.ai_key.read(cx).value().is_empty()
+                || eq(&self.ai_model, &self.ai.model)
+                || eq(&self.ai_custom_url, &self.ai.custom_base_url)
+                || self.ai_drafts.values().any(|(k, _)| !k.is_empty())
+                || eq(&self.ocr_vision_url, &self.ocr.ai_vision_base_url)
+                || !self.ocr_vision_key.read(cx).value().is_empty()
+                || eq(&self.ocr_vision_model, &self.ocr.ai_vision_model)
+                || eq(&self.collector_endpoint, &self.collector.endpoint)
+                || !self.collector_token.read(cx).value().is_empty()
+                || eq(&self.share_endpoint, &self.share_relay.endpoint)
+                || !self.share_token.read(cx).value().is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        [SettingsTab::Capture, SettingsTab::Shortcuts, SettingsTab::Integrations, SettingsTab::Data]
+            .into_iter()
+            .any(|t| self.is_tab_dirty(t, cx))
+    }
 }
 
 impl Render for SettingsWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MacHudPalette::resolve(cx.theme().is_dark(), DEFAULT_GLASS_OPACITY);
         let loc = self.locale();
         let s = settings_text(loc);
+        let compact_sidebar = f32::from(window.viewport_size().width) < 620.0;
 
-        v_flex()
-            .id("qollect-settings-root")
-            .track_focus(&self.focus_handle)
+        v_flex().id("qollect-settings-root").track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let loc = this.locale();
                 let s = settings_text(loc);
@@ -269,9 +367,7 @@ impl Render for SettingsWindowView {
                         this.show_toast(s.toast_hk_cancelled, window, cx);
                         return;
                     }
-                    if matches!(k.as_str(), "control" | "alt" | "shift" | "platform" | "meta" | "super" | "command") {
-                        return;
-                    }
+                    if matches!(k.as_str(), "control" | "alt" | "shift" | "platform" | "meta" | "super" | "command") { return; }
                     let mut parts: Vec<String> = Vec::new();
                     if ev.keystroke.modifiers.control { parts.push("ctrl".into()); }
                     if ev.keystroke.modifiers.alt { parts.push("alt".into()); }
@@ -289,95 +385,57 @@ impl Render for SettingsWindowView {
                     }
                     return;
                 }
-                if ev.keystroke.key == "escape"
-                    && !ev.keystroke.modifiers.control
-                    && !ev.keystroke.modifiers.alt
-                {
-                    cx.stop_propagation();
-                    this.close_and_return_to_hud(window, cx);
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt {
+                    if let Some(composing) = this.focused_input_composing(window, cx) {
+                        if !composing { cx.stop_propagation(); this.focus_handle.focus(window, cx); cx.notify(); }
+                    } else {
+                        cx.stop_propagation();
+                        this.close_and_return_to_hud(window, cx);
+                    }
                 }
             }))
-            .relative()
-            .size_full()
-            .rounded(px(self.handles.settings().window_corner_radius_px()))
-            .border_1()
-            .border_color(palette.window_border)
-            .overflow_hidden()
-            .bg(palette.window_bg)
-            .shadow(palette.window_rim_shadows())
-            .text_color(palette.text_primary)
+            .relative().size_full().rounded(px(self.handles.settings().window_corner_radius_px()))
+            .border_1().border_color(palette.window_border).overflow_hidden().bg(palette.window_bg)
+            .shadow(palette.window_rim_shadows()).text_color(palette.text_primary)
             .child(
-                h_flex()
-                    .w_full().h(px(40.)).px(px(12.)).items_center().justify_between()
-                    .border_b_1().border_color(palette.hairline)
-                    .child(
-                        h_flex().items_center().gap(px(8.))
-                            .child(lucide_icon("settings", 14.0, palette.accent))
-                            .child(div().text_size(px(13.)).font_medium().child(s.window_title)),
-                    )
+                h_flex().w_full().h(px(40.)).px(px(12.)).items_center().justify_between().border_b_1().border_color(palette.hairline)
+                    .child(h_flex().items_center().gap(px(8.)).child(lucide_icon("settings", 14.0, palette.accent)).child(div().text_size(px(13.)).font_medium().child(s.window_title)))
                     .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-                    .child(
-                        div().id("btn-settings-close").w(px(26.)).h(px(26.)).rounded(px(RADIUS_SM))
-                            .flex().items_center().justify_center().cursor_pointer()
-                            .hover(|s| s.bg(palette.hover_pill_bg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_and_return_to_hud(window, cx);
-                            }))
-                            .child(lucide_icon("x", 14.0, palette.text_secondary)),
-                    ),
+                    .child(div().id("btn-settings-close").w(px(26.)).h(px(26.)).rounded(px(RADIUS_SM)).flex().items_center().justify_center().cursor_pointer()
+                        .hover(|s| s.bg(palette.hover_pill_bg))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_and_return_to_hud(window, cx)))
+                        .child(lucide_icon("x", 14.0, palette.text_secondary))),
             )
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .w_full()
-                    .overflow_hidden()
+                h_flex().flex_1().min_w_0().w_full().overflow_hidden()
                     .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .w(px(164.))
-                            .h_full()
-                            .p(px(10.))
-                            .gap(px(4.))
-                            .bg(palette.input_bg)
-                            .border_r_1()
-                            .border_color(palette.hairline)
+                        v_flex().flex_shrink_0().w(px(if compact_sidebar { 48.0 } else { 164.0 })).h_full()
+                            .p(px(if compact_sidebar { 6.0 } else { 10.0 })).gap(px(4.)).bg(palette.input_bg).border_r_1().border_color(palette.hairline)
                             .children(SettingsTab::ALL.into_iter().map(|(tab, icon)| {
                                 let active = self.active_tab == tab;
-                                h_flex()
-                                    .id(("settings-tab", tab as usize))
-                                    .w_full().h(px(34.)).px(px(10.)).gap(px(8.)).items_center()
-                                    .rounded(px(RADIUS_MD)).cursor_pointer()
+                                h_flex().id(("settings-tab", tab as usize)).relative().w_full().h(px(34.))
+                                    .when(compact_sidebar, |r| r.justify_center().px(px(0.)).tooltip(text_tooltip(tab.label(loc))))
+                                    .when(!compact_sidebar, |r| r.px(px(10.)).gap(px(8.)).items_center())
+                                    .items_center().rounded(px(RADIUS_MD)).cursor_pointer()
                                     .bg(if active { palette.accent_soft_bg } else { palette.transparent_bg() })
                                     .hover(|s| s.bg(if active { palette.accent_soft_bg } else { palette.hover_pill_bg }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.active_tab != tab {
-                                            this.cancel_shortcut_recording();
-                                            this.active_tab = tab;
-                                            cx.notify();
-                                        }
+                                        if this.active_tab != tab { this.cancel_shortcut_recording(); this.active_tab = tab; cx.notify(); }
                                     }))
                                     .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
-                                    .child(div().flex_1().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(tab.label(loc)))
+                                    .when(!compact_sidebar, |r| r.child(div().flex_1().truncate().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(tab.label(loc))))
                                     .when(tab == SettingsTab::About && self.handles.available_update().is_some(), |r| {
-                                        r.child(div().w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent))
+                                        r.child(div().when(compact_sidebar, |d| d.absolute().top(px(6.)).right(px(6.))).w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent))
+                                    })
+                                    .when(self.is_tab_dirty(tab, cx), |r| {
+                                        r.child(div().when(compact_sidebar, |d| d.absolute().top(px(6.)).right(px(6.))).w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.favorite_gold))
                                     })
                             }))
                             .child(div().flex_1())
-                            .child(
-                                div().px(px(8.)).py(px(4.)).font_family(cx.theme().mono_font_family.clone()).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary)
-                                    .child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))),
-                            ),
+                            .when(!compact_sidebar, |col| col.child(div().px(px(8.)).py(px(4.)).font_family(cx.theme().mono_font_family.clone()).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))))),
                     )
                     .child(
-                        div()
-                            .id("settings-scroll-body")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_hidden()
-                            .overflow_y_scroll()
-                            .p(px(18.))
+                        div().id("settings-scroll-body").flex_1().min_w_0().h_full().overflow_hidden().overflow_y_scroll().p(px(18.))
                             .child(match self.active_tab {
                                 SettingsTab::General => self.render_general_tab(&palette, cx),
                                 SettingsTab::Capture => self.render_capture_tab(&palette, cx),
@@ -390,14 +448,21 @@ impl Render for SettingsWindowView {
             )
             .when_some(self.toast.clone(), |root, (msg, is_error)| {
                 let toast_bg = palette.toast_bg(is_error);
-                root.child(
-                    div().absolute().bottom(px(14.)).left(px(180.)).right(px(18.)).flex().justify_center().child(
-                        div().px(px(14.)).py(px(6.)).rounded(px(RADIUS_PILL)).bg(toast_bg)
-                            .border_1().border_color(palette.toast_border())
-                            .text_size(px(11.5)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows())
-                            .child(msg),
-                    ),
-                )
+                root.child(div().absolute().bottom(px(14.)).left(px(if compact_sidebar { 62.0 } else { 180.0 })).right(px(18.)).flex().justify_center()
+                    .child(div().px(px(14.)).py(px(6.)).rounded(px(RADIUS_PILL)).bg(toast_bg).border_1().border_color(palette.toast_border()).text_size(px(11.5)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows()).child(msg)))
             })
+    }
+}
+
+#[cfg(test)]
+impl SettingsWindowView {
+    pub(crate) fn new(
+        handles: SettingsRuntimeHandles,
+        window_handle: AnyWindowHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let snap = handles.settings().load_snapshot_sync();
+        Self::with_snapshot(handles, snap, window_handle, window, cx)
     }
 }

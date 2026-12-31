@@ -8,8 +8,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW,
+    WM_MBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use super::icons::{render_tray_icon_dib, TrayIconTheme};
@@ -36,6 +36,38 @@ pub const WM_APP_SYNC_TRAY: u32 = WM_APP + 3;
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 4;
 pub const WM_APP_WAKE_HUD: u32 = WM_APP + 5;
 pub const WM_APP_COPY_PULSE: u32 = WM_APP + 6;
+pub const WM_APP_TRAY_BALLOON: u32 = WM_APP + 7;
+
+const MAX_PENDING_BALLOONS: usize = 4;
+static PENDING_BALLOONS: parking_lot::Mutex<std::collections::VecDeque<(String, String)>> =
+    parking_lot::Mutex::new(std::collections::VecDeque::new());
+static LAST_TRAY_IS_ZH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn is_current_tray_zh() -> bool {
+    LAST_TRAY_IS_ZH.load(Ordering::Relaxed)
+}
+
+pub(crate) fn post_tray_balloon(title: &str, message: &str) {
+    let raw = crate::window_ctl::tray_helper_hwnd();
+    if raw == 0 {
+        return;
+    }
+    {
+        let mut q = PENDING_BALLOONS.lock();
+        if q.len() >= MAX_PENDING_BALLOONS {
+            q.pop_front();
+        }
+        q.push_back((title.to_string(), message.to_string()));
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut _)),
+            WM_APP_TRAY_BALLOON,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
 
 const DAEMON_WINDOW_CLASS: &str = "QollectGpuiTrayHotkeyDaemon";
 const TRAY_ICON_UID: u32 = 1;
@@ -73,7 +105,6 @@ struct DaemonThreadContext {
     use_guid: bool,
     tray_added: bool,
     wm_taskbar_created: u32,
-    last_tray_lbutton_up: Option<std::time::Instant>,
 }
 
 fn encode_wide_null(s: &str) -> Vec<u16> {
@@ -202,6 +233,10 @@ fn register_daemon_class() -> PCWSTR {
 
 fn build_nid(hwnd: HWND, ctx: &DaemonThreadContext, use_guid: bool) -> NOTIFYICONDATAW {
     let snap = ctx.shared.menu_snapshot.lock().clone();
+    LAST_TRAY_IS_ZH.store(
+        snap.language.to_ascii_lowercase().starts_with("zh"),
+        Ordering::Relaxed,
+    );
     let tooltip = build_tray_tooltip(&snap);
     let visual = resolve_tray_visual_state(&snap);
     let mut flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -362,26 +397,16 @@ unsafe extern "system" fn daemon_wnd_proc(
                 let mouse_msg = (lparam.0 as u32) & 0xFFFF;
                 match mouse_msg {
                     WM_LBUTTONUP => {
-                        let now = std::time::Instant::now();
-                        let is_rapid_double = ctx
-                            .last_tray_lbutton_up
-                            .map(|prev| {
-                                now.duration_since(prev) < std::time::Duration::from_millis(350)
-                            })
-                            .unwrap_or(false);
-                        ctx.last_tray_lbutton_up = Some(now);
-                        if !is_rapid_double {
-                            win32_paste::record_external_active_window();
-                            let hud_hwnd = crate::window_ctl::registered_hud_hwnd();
-                            if hud_hwnd != 0 {
-                                let _ = AllowSetForegroundWindow(GetCurrentProcessId());
-                                crate::window_ctl::post_hud_command(
-                                    hud_hwnd,
-                                    crate::window_ctl::HudWindowCommand::TrayToggle,
-                                );
-                            } else {
-                                ctx.shared.enqueue_event(TrayDaemonEvent::ToggleHud);
-                            }
+                        win32_paste::record_external_active_window();
+                        let hud_hwnd = crate::window_ctl::registered_hud_hwnd();
+                        if hud_hwnd != 0 {
+                            let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                            crate::window_ctl::post_hud_command(
+                                hud_hwnd,
+                                crate::window_ctl::HudWindowCommand::TrayToggle,
+                            );
+                        } else {
+                            ctx.shared.enqueue_event(TrayDaemonEvent::ToggleHud);
                         }
                     }
                     WM_MBUTTONUP => {
@@ -421,6 +446,17 @@ unsafe extern "system" fn daemon_wnd_proc(
                 upsert_tray_icon(hwnd, ctx, false);
                 LRESULT(0)
             }
+            WM_APP_TRAY_BALLOON => {
+                if let Some((title, body)) = PENDING_BALLOONS.lock().pop_front() {
+                    let mut nid = build_nid(hwnd, ctx, ctx.use_guid);
+                    nid.uFlags |= NIF_INFO;
+                    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+                    write_utf16_fixed(&mut nid.szInfoTitle, &title);
+                    write_utf16_fixed(&mut nid.szInfo, &body);
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                LRESULT(0)
+            }
             WM_APP_WAKE_HUD => {
                 win32_paste::record_external_active_window();
                 let hud_hwnd = crate::window_ctl::registered_hud_hwnd();
@@ -445,6 +481,10 @@ unsafe extern "system" fn daemon_wnd_proc(
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -464,7 +504,6 @@ fn run_daemon_loop(shared: Arc<SharedDaemonState>) {
         use_guid: true,
         tray_added: false,
         wm_taskbar_created,
-        last_tray_lbutton_up: None,
     });
 
     let title_wide = shared.instance_window_title.as_deref().map(encode_wide_null);
@@ -492,10 +531,14 @@ fn run_daemon_loop(shared: Arc<SharedDaemonState>) {
     let Ok(hwnd) = hwnd_res else {
         destroy_icon_set(&mut boxed_ctx.icons);
         eprintln!("[qollect-gpui] Failed to create Win32 hotkey/tray daemon window");
+        let mut done = shared.shutdown_done.0.lock();
+        *done = true;
+        shared.shutdown_done.1.notify_all();
         return;
     };
 
     shared.helper_hwnd.store(hwnd.0 as usize, Ordering::SeqCst);
+    crate::window_ctl::set_tray_helper_hwnd(hwnd.0 as usize);
     upsert_tray_icon(hwnd, &mut boxed_ctx, true);
 
     unsafe {
@@ -505,6 +548,7 @@ fn run_daemon_loop(shared: Arc<SharedDaemonState>) {
             DispatchMessageW(&msg);
         }
 
+        crate::window_ctl::set_tray_helper_hwnd(0);
         shared.helper_hwnd.store(0, Ordering::SeqCst);
         destroy_icon_set(&mut boxed_ctx.icons);
         let mut done = shared.shutdown_done.0.lock();

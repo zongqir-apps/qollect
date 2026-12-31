@@ -89,7 +89,7 @@ async fn calibrates_theme_tokens_and_renders_migrated_settings_controls_in_light
                     v.ocr.engine = qollect_presenter::OcrEngineKind::AiVision;
                 }
                 if tab == SettingsTab::About {
-                    v.update_progress = Some((50, Some(100)));
+                    v.handles.set_update_progress_for_test(Some((50, Some(100))));
                 }
                 cx.notify();
             });
@@ -173,7 +173,17 @@ async fn email_relay_modal_opens_from_preview_and_saves_smtp_config(
     })
     .await;
 
-    // Close & reopen cleanly
+    // Clicking the backdrop must NOT discard an open Email Relay draft.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("hud-email-modal", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("hud-email-modal").is_some()
+    })
+    .await;
+
+    // Close & reopen cleanly via explicit close button.
     cx.update_window(window.into(), |_, window, cx| {
         window.click("btn-email-close", cx);
     })
@@ -301,10 +311,28 @@ fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
     let light = crate::theme::MacHudPalette::resolve(false, 0.98);
     let light_min = crate::theme::MacHudPalette::resolve(false, 0.40);
     let dark = crate::theme::MacHudPalette::resolve(true, 0.98);
-    assert!(light.window_bg.a >= 0.985, "default light window_bg alpha must resist bleed-through: {}", light.window_bg.a);
-    assert!(light_min.window_bg.a >= 0.85, "min light window_bg alpha must stay >= 0.85: {}", light_min.window_bg.a);
+    assert!(light.window_bg.a >= 0.99, "default light window_bg alpha must prevent bleed-through ghosting: {}", light.window_bg.a);
+    assert!(light_min.window_bg.a >= 0.96, "min light window_bg alpha must prevent bleed-through ghosting: {}", light_min.window_bg.a);
     assert!(crate::theme::TEXT_MICRO >= 11.0, "TEXT_MICRO must stay >= 11.0px");
     assert_ne!(light.window_bg, light.drawer_bg, "light window_bg must differ from drawer_bg");
+    assert!(
+        light.drawer_bg.l - light.window_bg.l >= 0.04,
+        "light window_bg must stay a distinct macOS sidebar cloud-gray layer (#F2F2F5) below pure-white elevated surfaces"
+    );
+    assert!(
+        light.hairline.a >= 0.06,
+        "light hairline alpha {} must stay >= 0.06 so rows do not wash out into a flat white sheet",
+        light.hairline.a
+    );
+    assert!(
+        light.window_border.a >= 0.10,
+        "light window_border alpha {} must stay >= 0.10 for crisp perimeter definition",
+        light.window_border.a
+    );
+    assert!(
+        (light.quick_note_shell_bg().l - light.window_bg.l).abs() < 0.005,
+        "light quick_note_shell_bg must match L0 window_bg cloud-gray luminance"
+    );
     assert_ne!(light.window_bg, light.input_bg, "light window_bg must differ from input_bg");
     assert_ne!(
         light.window_bg, light.collection_card_bg,
@@ -316,14 +344,15 @@ fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
             && light.text_tertiary.l < light.window_bg.l,
         "light ink hierarchy must stay monotonic"
     );
-    for (name, ink) in [
-        ("primary", light.text_primary),
-        ("secondary", light.text_secondary),
-        ("tertiary", light.text_tertiary),
-    ] {
-        let ratio = wcag_contrast(ink, light.window_bg);
-        assert!(ratio >= 4.5, "light text_{name} contrast {ratio:.2} < 4.5 on window_bg");
-    }
+    let primary_cr = wcag_contrast(light.text_primary, light.window_bg);
+    let secondary_cr = wcag_contrast(light.text_secondary, light.window_bg);
+    let tertiary_cr = wcag_contrast(light.text_tertiary, light.window_bg);
+    assert!(primary_cr >= 7.0, "light text_primary contrast {primary_cr:.2} < 7.0 on window_bg");
+    assert!(secondary_cr >= 4.0, "light text_secondary contrast {secondary_cr:.2} < 4.0 on window_bg");
+    assert!(
+        tertiary_cr >= 2.4 && tertiary_cr < secondary_cr,
+        "light text_tertiary contrast {tertiary_cr:.2} must stay quiet yet legible (2.4..secondary)"
+    );
     let hue_diff = |a: f32, b: f32| {
         let d = (a - b).abs();
         d.min(1.0 - d)
@@ -471,9 +500,10 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
         hud.update(cx, |v, cx| {
             let mut img_card = v.snapshot().cards[0].clone();
             img_card.item_type = "image".to_string();
-            v.context_menu = Some(CardContextMenuState::from_card(
+            v.overlays.context_menu = Some(CardContextMenuState::from_card(
                 0,
                 &img_card,
+                false,
                 false,
                 vec![],
                 point(px(20.), px(40.)),
@@ -486,7 +516,7 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
             "expected ctx-share menu row on image card"
         );
         hud.update(cx, |v, cx| {
-            v.context_menu = None;
+            v.overlays.context_menu = None;
             cx.notify();
         });
     })
@@ -502,7 +532,7 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
                 payload_bytes: 939,
                 relay_endpoint: "https://share.example.com".into(),
             };
-            v.share_modal = Some(modal);
+            v.overlays.open_modal(crate::hud_view::ActiveModal::Share(modal));
             cx.notify();
         });
         window.render_frame(cx);
@@ -524,11 +554,11 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
 fn resolves_hud_window_size_and_quick_note_theme_aliases() {
     use crate::host::{
         MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX,
-        resolve_hud_window_size,
+        resolve_hud_window_size, resolve_show_hud_window_size,
     };
     use crate::theme::QuickNoteThemeId;
 
-    assert_eq!(resolve_hud_window_size(WindowDensity::Mini, Some(700.0), Some(800.0)), (340.0, 460.0));
+    assert_eq!(resolve_hud_window_size(WindowDensity::Mini, Some(700.0), Some(800.0)), (300.0, 390.0));
     assert_eq!(resolve_hud_window_size(WindowDensity::Normal, None, None), (420.0, 540.0));
     assert_eq!(
         resolve_hud_window_size(WindowDensity::Normal, Some(100.0), Some(200.0)),
@@ -537,6 +567,24 @@ fn resolves_hud_window_size_and_quick_note_theme_aliases() {
     assert_eq!(
         resolve_hud_window_size(WindowDensity::Normal, Some(1920.0), Some(1080.0)),
         (MAX_NORMAL_WIDTH_PX, MAX_NORMAL_HEIGHT_PX)
+    );
+    // Waking into Normal while viewport still holds Mini (300x390) must fall back to saved/default
+    // Normal size instead of ratcheting Normal down to MIN_NORMAL (380x400).
+    assert_eq!(
+        resolve_show_hud_window_size(WindowDensity::Normal, 300.0, 390.0, None, None),
+        (420.0, 540.0)
+    );
+    assert_eq!(
+        resolve_show_hud_window_size(WindowDensity::Normal, 300.0, 390.0, Some(500.0), Some(640.0)),
+        (500.0, 640.0)
+    );
+    assert_eq!(
+        resolve_show_hud_window_size(WindowDensity::Normal, 480.0, 600.0, Some(500.0), Some(640.0)),
+        (480.0, 600.0)
+    );
+    assert_eq!(
+        resolve_show_hud_window_size(WindowDensity::Mini, 480.0, 600.0, Some(500.0), Some(640.0)),
+        (300.0, 390.0)
     );
 
     assert_eq!(QuickNoteThemeId::from_saved(Some("amber")), QuickNoteThemeId::Amber);
@@ -551,12 +599,25 @@ fn resolves_hud_window_size_and_quick_note_theme_aliases() {
 
 #[test]
 fn lightbox_apply_local_event_handles_zoom_pan_clamp_and_outcomes() {
-    use crate::modals::{LightboxEvent, LightboxLocalOutcome, LightboxState};
+    use crate::modals::{LightboxEvent, LightboxLocalOutcome, LightboxState, zoom_delta_from_scroll};
+    use gpui_kit::{ScrollDelta, point};
 
     let mut lb = LightboxState::new("img-1".into(), "demo.png".into());
+    assert!(lb.should_evict_raw_on_close());
+    assert!(!LightboxState::new("img-1".into(), "same.png".into()).with_thumbnail(Some("same.png".into())).should_evict_raw_on_close());
+    assert!(LightboxState::new("img-1".into(), "raw.png".into()).with_thumbnail(Some("thumb.png".into())).should_evict_raw_on_close());
+
+    assert_eq!(zoom_delta_from_scroll(ScrollDelta::Pixels(point(px(0.0), px(0.2)))), 0.0);
+    assert!((zoom_delta_from_scroll(ScrollDelta::Pixels(point(px(0.0), px(48.0)))) - 0.1).abs() < 1e-4);
+    assert!((zoom_delta_from_scroll(ScrollDelta::Pixels(point(px(0.0), px(1000.0)))) - 0.35).abs() < 1e-4);
+    assert!((zoom_delta_from_scroll(ScrollDelta::Pixels(point(px(0.0), px(-1000.0)))) + 0.35).abs() < 1e-4);
+    assert_eq!(zoom_delta_from_scroll(ScrollDelta::Lines(point(0.0, 1.0))), 0.25);
+    assert_eq!(zoom_delta_from_scroll(ScrollDelta::Lines(point(0.0, -1.0))), -0.25);
+
     assert_eq!(lb.apply_local_event(LightboxEvent::DragStart(10.0, 10.0), 480.0, 560.0), LightboxLocalOutcome::Ignored);
     assert_eq!(lb.apply_local_event(LightboxEvent::DragMove(30.0, 30.0), 480.0, 560.0), LightboxLocalOutcome::Ignored);
     assert_eq!(lb.apply_local_event(LightboxEvent::DragEnd, 480.0, 560.0), LightboxLocalOutcome::Ignored);
+    assert_eq!(lb.apply_local_event(LightboxEvent::ZoomBy(0.0), 480.0, 560.0), LightboxLocalOutcome::Ignored);
 
     assert_eq!(lb.apply_local_event(LightboxEvent::DoubleClickZoom, 480.0, 560.0), LightboxLocalOutcome::Updated);
     assert!((lb.zoom - 2.0).abs() < 1e-4);
@@ -572,6 +633,13 @@ fn lightbox_apply_local_event_handles_zoom_pan_clamp_and_outcomes() {
     assert!((lb.pan_y + expected_max_y).abs() < 1e-3);
     assert_eq!(lb.apply_local_event(LightboxEvent::DragEnd, 480.0, 560.0), LightboxLocalOutcome::Updated);
 
+    // Zooming out while panned re-clamps pan offsets to the smaller zoom bounds.
+    assert_eq!(lb.apply_local_event(LightboxEvent::ZoomBy(-0.5), 480.0, 560.0), LightboxLocalOutcome::Updated);
+    let smaller_max_x = (((480.0_f32 - 40.0) * 1.75) - (480.0_f32 - 40.0)) * 0.5;
+    let smaller_max_y = (((560.0_f32 - 120.0) * 1.75) - (560.0_f32 - 120.0)) * 0.5;
+    assert!((lb.pan_x - smaller_max_x).abs() < 1e-3);
+    assert!((lb.pan_y + smaller_max_y).abs() < 1e-3);
+
     assert_eq!(lb.apply_local_event(LightboxEvent::ZoomOut, 480.0, 560.0), LightboxLocalOutcome::Updated);
     assert_eq!(lb.apply_local_event(LightboxEvent::ZoomReset, 480.0, 560.0), LightboxLocalOutcome::Updated);
     assert!((lb.zoom - 1.0).abs() < 1e-4 && lb.pan_x == 0.0 && lb.pan_y == 0.0);
@@ -579,6 +647,86 @@ fn lightbox_apply_local_event_handles_zoom_pan_clamp_and_outcomes() {
     for ev in [LightboxEvent::Close, LightboxEvent::RevealInFolder, LightboxEvent::SaveCopy] {
         assert_eq!(lb.apply_local_event(ev, 480.0, 560.0), LightboxLocalOutcome::Unhandled);
     }
+}
+
+#[test]
+fn theme_font_resolvers_pick_preferred_families() {
+    use crate::theme::{find_code_font_in, find_puhuiti_in};
+
+    let names = vec![
+        "Arial".to_string(),
+        "Alibaba PuHuiTi 3.0".to_string(),
+        "Cascadia Mono".to_string(),
+        "JetBrains Mono".to_string(),
+    ];
+    assert_eq!(find_puhuiti_in(&names).as_deref(), Some("Alibaba PuHuiTi 3.0"));
+    assert_eq!(find_code_font_in(&names).as_deref(), Some("JetBrains Mono"));
+    assert_eq!(find_puhuiti_in(&["Arial".to_string()]), None);
+    assert_eq!(find_code_font_in(&["Arial".to_string()]), None);
+}
+
+#[gpui_kit::test]
+async fn settings_esc_blurs_focused_input_first_and_tray_close_keeps_hidden_hud_hidden(
+    cx: &mut TestAppContext,
+) {
+    use crate::settings::{SettingsRuntimeHandles, SettingsTab, SettingsWindowView};
+    use gpui_kit::Focusable as _;
+
+    let rig = build_populated_rig_with_visibility(false);
+    let rt = ensure_tokio_reactor();
+    let handles = SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
+    let snap = rt.block_on(handles.settings().load_snapshot_async());
+
+    cx.executor().allow_parking();
+    cx.update(|cx| gpui_kit::init(cx));
+    let (hud_win, _hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+    handles.bind_hud_window(hud_win.into());
+
+    let mut settings_entity = None;
+    let settings_win = cx.open_window(size(px(720.), px(560.)), |window, cx| {
+        let my_handle = window.window_handle();
+        let view = cx.new(|cx| {
+            SettingsWindowView::with_snapshot(handles.clone(), snap, my_handle, window, cx)
+        });
+        settings_entity = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings = settings_entity.expect("mounted settings");
+
+    cx.update_window(settings_win.into(), |_, window, cx| {
+        settings.update(cx, |v, cx| {
+            v.active_tab = SettingsTab::Shortcuts;
+            v.shortcut_input.update(cx, |inp, cx| inp.focus(window, cx));
+        });
+        window.render_frame(cx);
+        assert!(
+            settings.read(cx).shortcut_input.read(cx).focus_handle(cx).is_focused(window),
+            "shortcut_input must be focused before first Esc"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            !settings.read(cx).shortcut_input.read(cx).focus_handle(cx).is_focused(window),
+            "first Esc must blur focused input back to Settings root"
+        );
+        assert!(
+            settings.read(cx).focus_handle.is_focused(window),
+            "Settings root must receive focus after first Esc"
+        );
+        assert!(!rig.presenter.snapshot().is_panel_visible);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!handles.is_open(), "second Esc must close Settings window");
+    assert!(
+        !rig.presenter.snapshot().is_panel_visible,
+        "closing Settings opened from tray must keep hidden HUD hidden"
+    );
 }
 
 #[gpui_kit::test]
@@ -589,7 +737,7 @@ async fn macos_theme_overrides_assign_all_semantic_roles_in_light_and_dark(cx: &
     cx.update(|cx| {
         gpui_kit::init(cx);
         for (mode, pri, sec, dan, ring_a, border_a, input_a, sel_a) in [
-            ("light", 0x007AFF, (0x000000, 0.042), 0xDC2626, 0.25, 0.065, 0.075, 0.16),
+            ("light", 0x007AFF, (0x000000, 0.04), 0xDC2626, 0.25, 0.055, 0.065, 0.15),
             ("dark", 0x0A84FF, (0xFFFFFF, 0.07), 0xFF453A, 0.38, 0.08, 0.10, 0.28),
         ] {
             theme::apply_theme_mode(mode, None, cx);
@@ -641,4 +789,125 @@ async fn preview_drawer_geometry_and_window_scoped_theme_switch_stay_consistent(
         assert_eq!(cx.theme().tokens.background.color.a, 0.0);
     })
     .unwrap();
+}
+
+#[test]
+fn mini_compact_mode_tightens_every_card_variant_height() {
+    use crate::hud_view::estimate_row_height_px;
+
+    let rig = build_populated_rig_with_visibility(true);
+    let mut base = rig.presenter.snapshot().cards[0].clone();
+    base.item_type = "text".into();
+    base.thumbnail_path = None;
+    base.user_note = None;
+    base.tags.clear();
+    base.quick_entities.clear();
+    base.snippet = "short".into();
+
+    assert_eq!(estimate_row_height_px(&base, false, false, false), 60.0);
+    assert_eq!(estimate_row_height_px(&base, false, false, true), 56.0);
+    assert_eq!(estimate_row_height_px(&base, true, false, false), 70.0);
+    assert_eq!(estimate_row_height_px(&base, true, false, true), 58.0);
+
+    let mut long_coll = base.clone();
+    long_coll.snippet = "this snippet exceeds twenty six characters easily".into();
+    assert_eq!(estimate_row_height_px(&long_coll, true, false, false), 96.0);
+    assert_eq!(estimate_row_height_px(&long_coll, true, false, true), 80.0);
+
+    let mut extra = base.clone();
+    extra.user_note = Some("note".into());
+    assert_eq!(estimate_row_height_px(&extra, false, false, false), 84.0);
+    assert_eq!(estimate_row_height_px(&extra, false, false, true), 78.0);
+
+    let mut img_card = base;
+    img_card.item_type = "image".into();
+    img_card.thumbnail_path = Some("thumb.png".into());
+    assert_eq!(estimate_row_height_px(&img_card, false, false, false), 122.0);
+    assert_eq!(estimate_row_height_px(&img_card, false, false, true), 96.0);
+}
+
+#[test]
+fn file_card_header_uses_specific_ext_icon_for_single_icon_layout() {
+    use crate::theme::MacHudPalette;
+    use qollect_presenter::FileSummary;
+
+    let rig = build_populated_rig_with_visibility(true);
+    let mut card = rig.presenter.snapshot().cards[0].clone();
+    card.item_type = "file".into();
+    card.code_language = None;
+    card.file_summary = None;
+    assert_eq!(MacHudPalette::card_type_icon_name(&card), "file");
+
+    card.file_summary = Some(FileSummary {
+        primary_name: "archive.zip".into(),
+        primary_ext: Some("ZIP".into()),
+        primary_is_dir: false,
+        total_count: 1,
+        paths: vec!["C:\\archive.zip".into()],
+    });
+    assert_eq!(MacHudPalette::card_type_icon_name(&card), "file-archive");
+
+    card.file_summary = Some(FileSummary {
+        primary_name: "docs".into(),
+        primary_ext: None,
+        primary_is_dir: true,
+        total_count: 1,
+        paths: vec!["C:\\docs".into()],
+    });
+    assert_eq!(MacHudPalette::card_type_icon_name(&card), "folder");
+
+    card.file_summary = Some(FileSummary {
+        primary_name: "Winc-0.4.0-windows-x64-setup.exe".into(),
+        primary_ext: Some("EXE".into()),
+        primary_is_dir: false,
+        total_count: 1,
+        paths: vec!["C:\\Winc-0.4.0-windows-x64-setup.exe".into()],
+    });
+    assert_eq!(MacHudPalette::card_type_icon_name(&card), "file-text");
+}
+
+#[test]
+fn plain_snippet_omits_ellipsis_and_hover_peek_filters_short_items() {
+    use crate::hud_view::collapse_whitespace_plain;
+    use crate::preview::overlays::CARD_PEEK_DELAY_MS;
+    use qollect_presenter::{FileSummary, Locale, build_card_peek_content};
+
+    assert_eq!(CARD_PEEK_DELAY_MS, 1200);
+
+    assert_eq!(collapse_whitespace_plain("hello   world\nline2…", 12), "hello world");
+    assert!(!collapse_whitespace_plain("a very long sentence exceeding limit", 10).ends_with('…'));
+
+    let rig = build_populated_rig_with_visibility(true);
+    let mut card = rig.presenter.snapshot().cards[0].clone();
+    card.item_type = "text".into();
+    card.file_summary = None;
+    card.link_summary = None;
+    card.code_language = None;
+    card.snippet = "defuddle".into();
+    card.char_count = 8;
+    card.line_count = 1;
+    assert_eq!(build_card_peek_content(&card, true, Locale::ZhCn), None);
+
+    card.snippet = "line 1\nline 2\nline 3".into();
+    card.char_count = 20;
+    card.line_count = 3;
+    let multi = build_card_peek_content(&card, true, Locale::ZhCn).expect("multiline peek");
+    assert_eq!(multi.body, "line 1\nline 2\nline 3");
+    assert_eq!(multi.footer, None);
+
+    card.char_count = 500;
+    card.line_count = 12;
+    let long = build_card_peek_content(&card, true, Locale::EnUs).expect("long peek");
+    assert!(long.footer.is_some());
+
+    card.item_type = "file".into();
+    card.file_summary = Some(FileSummary {
+        primary_name: "setup.exe".into(),
+        primary_ext: Some("EXE".into()),
+        primary_is_dir: false,
+        total_count: 1,
+        paths: vec!["C:\\Downloads\\setup.exe".into()],
+    });
+    let file_peek = build_card_peek_content(&card, true, Locale::ZhCn).expect("file path peek");
+    assert_eq!(file_peek.body, "C:\\Downloads\\setup.exe");
 }

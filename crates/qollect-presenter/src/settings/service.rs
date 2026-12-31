@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use qollect_core::ai::AIService;
 use qollect_core::config::GeneralConfig;
+use qollect_core::core::clipboard_manager::ClipboardManager;
 use qollect_core::email::{EmailRelayConfig, EmailService};
 use qollect_core::ocr::{OcrConfig, OcrEngineMode};
 use qollect_core::updater::{DownloadProgress, UpdateCheckOutcome, UpdateManifest};
 
 use crate::actions::PresenterAction;
+use crate::ports::SystemIntegrationPort;
 use crate::presenter::QollectPresenter;
 
 use super::dto::*;
@@ -25,42 +27,132 @@ impl SettingsPresenter {
         Self { presenter }
     }
 
-    pub fn load_snapshot_sync(&self) -> SettingsSnapshot {
-        let mgr = self.presenter.manager();
+    async fn load_snapshot_inner(
+        mgr: Arc<ClipboardManager>,
+        port: Arc<dyn SystemIntegrationPort>,
+        data_dir_display: String,
+        presenter_opacity_pct: u8,
+    ) -> SettingsSnapshot {
+        let port_for_auto = Arc::clone(&port);
+        let (
+            general_res,
+            email_res,
+            ai_res,
+            ocr_res,
+            collector_res,
+            share_relay_res,
+            (active_count, db_bytes),
+            autostart_res,
+        ) = tokio::join!(
+            mgr.load_general_config(),
+            mgr.load_email_relay_config(),
+            mgr.load_ai_config(),
+            mgr.load_ocr_config(),
+            mgr.load_collector_config(),
+            mgr.load_share_relay_config(),
+            mgr.get_storage_summary(),
+            tokio::task::spawn_blocking(move || {
+                port_for_auto
+                    .has_native_autostart()
+                    .then(|| port_for_auto.is_autostart_enabled())
+            }),
+        );
+        let general = general_res.unwrap_or_default();
+        let autostart_actual = autostart_res
+            .ok()
+            .flatten()
+            .unwrap_or(general.autostart_enabled);
+        let email = email_res.unwrap_or_default().masked_for_client();
+        let ai = ai_res.unwrap_or_default();
+        let ocr = ocr_res.unwrap_or_default();
+        let collector = collector_res.unwrap_or_default();
+        let share_relay = share_relay_res.unwrap_or_default();
+        let glass_opacity_pct = presenter_opacity_pct;
+        SettingsSnapshot {
+            general: GeneralSettingsDto::from(general),
+            autostart_actual,
+            glass_opacity_pct,
+            email,
+            ai: AiSettingsDto::from_core(&ai),
+            ocr: OcrSettingsDto::from(ocr),
+            collector: CollectorSettingsDto::from_core(&collector),
+            share_relay: crate::share_settings::ShareRelaySettingsDto::from_core(&share_relay),
+            storage: StorageSummaryDto {
+                active_count,
+                db_bytes,
+                data_dir_display,
+            },
+            capabilities: PlatformCapabilitiesDto::current(),
+        }
+    }
+
+    pub async fn load_snapshot_async(&self) -> SettingsSnapshot {
+        let mgr = Arc::clone(self.presenter.manager());
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
         let port = self.presenter.system_port();
-        qollect_core::async_rt::block_on(async move {
-            let general = mgr.load_general_config().await.unwrap_or_default();
-            let autostart_actual = if port.has_native_autostart() {
-                port.is_autostart_enabled()
-            } else {
-                general.autostart_enabled
-            };
-            let email = mgr
-                .load_email_relay_config()
-                .await
-                .unwrap_or_default()
-                .masked_for_client();
-            let ai = mgr.load_ai_config().await.unwrap_or_default();
-            let ocr = mgr.load_ocr_config().await.unwrap_or_default();
-            let collector = mgr.load_collector_config().await.unwrap_or_default();
-            let share_relay = mgr.load_share_relay_config().await.unwrap_or_default();
-            let (active_count, db_bytes) = mgr.get_storage_summary().await;
-            SettingsSnapshot {
-                general: GeneralSettingsDto::from(general),
-                autostart_actual,
-                email,
-                ai: AiSettingsDto::from_core(&ai),
-                ocr: OcrSettingsDto::from(ocr),
-                collector: CollectorSettingsDto::from_core(&collector),
-                share_relay: crate::share_settings::ShareRelaySettingsDto::from_core(&share_relay),
+        let opacity_pct = self
+            .presenter
+            .load_ui_prefs()
+            .glass_opacity
+            .map(|v| (v.clamp(0.40, 1.00) * 100.0).round() as u8)
+            .unwrap_or(98);
+        let fallback_dir = data_dir_display.clone();
+        qollect_core::async_rt::run_on_tokio(Self::load_snapshot_inner(
+            mgr,
+            port,
+            data_dir_display,
+            opacity_pct,
+        ))
+            .await
+            .unwrap_or_else(|_| SettingsSnapshot {
+                general: GeneralSettingsDto::from(GeneralConfig::default()),
+                autostart_actual: false,
+                glass_opacity_pct: opacity_pct,
+                email: EmailRelayConfig::default().masked_for_client(),
+                ai: AiSettingsDto::from_core(&qollect_core::ai::AIConfig::default()),
+                ocr: OcrSettingsDto::from(OcrConfig::default()),
+                collector: CollectorSettingsDto::from_core(&Default::default()),
+                share_relay: crate::share_settings::ShareRelaySettingsDto::from_core(
+                    &Default::default(),
+                ),
                 storage: StorageSummaryDto {
-                    active_count,
-                    db_bytes,
-                    data_dir_display,
+                    active_count: 0,
+                    db_bytes: 0,
+                    data_dir_display: fallback_dir,
                 },
-            }
+                capabilities: PlatformCapabilitiesDto::current(),
+            })
+    }
+
+    pub fn load_snapshot_sync(&self) -> SettingsSnapshot {
+        let mgr = Arc::clone(self.presenter.manager());
+        let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
+        let port = self.presenter.system_port();
+        let opacity_pct = self
+            .presenter
+            .load_ui_prefs()
+            .glass_opacity
+            .map(|v| (v.clamp(0.40, 1.00) * 100.0).round() as u8)
+            .unwrap_or(98);
+        qollect_core::async_rt::block_on(Self::load_snapshot_inner(
+            mgr,
+            port,
+            data_dir_display,
+            opacity_pct,
+        ))
+    }
+
+    pub fn parse_excluded_apps(raw: &str) -> Vec<String> {
+        qollect_core::config::parse_excluded_apps_list(raw)
+    }
+
+    pub async fn set_glass_opacity_pct_async(&self, pct: u8) {
+        let presenter = Arc::clone(&self.presenter);
+        let opacity = (pct.clamp(40, 100) as f32) / 100.0;
+        let _ = qollect_core::async_rt::run_on_tokio(async move {
+            presenter.set_glass_opacity_live(opacity).await;
         })
+        .await;
     }
 
     pub fn window_corner_radius_px(&self) -> f32 {
@@ -178,7 +270,7 @@ impl SettingsPresenter {
             mgr.save_general_config(&cfg_save)
                 .await
                 .map_err(crate::error::PresenterError::storage)?;
-            let _ = presenter.dispatch(PresenterAction::RefreshFromCore).await;
+            presenter.apply_general_config_update(&cfg_save).await;
             Ok::<_, crate::error::PresenterError>(())
         })
         .await

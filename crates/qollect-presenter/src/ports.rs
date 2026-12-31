@@ -8,8 +8,8 @@ use std::time::Duration;
 use qollect_core::email::EmailRelayConfig;
 
 pub const DEFAULT_TOGGLE_SHORTCUT: &str = "alt+x";
-pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
-pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(180);
+pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(120);
+pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(600);
 pub const WORKING_SET_EMPTY_IDLE_DELAY: Duration = Duration::from_secs(3600);
 
 /// Platform side-effect boundary injected into `QollectPresenter` by desktop shells.
@@ -50,6 +50,18 @@ pub trait SystemIntegrationPort: Send + Sync + 'static {
 
     fn window_corner_radius_px(&self) -> f32 {
         10.0
+    }
+
+    fn prefers_reduced_motion(&self) -> bool {
+        false
+    }
+
+    fn set_hud_position_mode(&self, _mode: &str) {}
+
+    fn record_last_hud_position(&self, _x: i32, _y: i32) {}
+
+    fn last_hud_position(&self) -> Option<(i32, i32)> {
+        None
     }
 
     fn trim_process_heap(&self) {}

@@ -15,7 +15,7 @@ pub mod theme;
 pub use qollect_host::{
     DEFAULT_TOGGLE_SHORTCUT, ParsedGlobalHotkey, TrayDaemonEvent, TrayDaemonHandle, TrayMenuLabels,
     TrayMenuSnapshot, WIN32_MOD_ALT, WIN32_MOD_CONTROL, WIN32_MOD_NOREPEAT, WIN32_MOD_SHIFT,
-    WIN32_MOD_WIN, build_tray_menu_labels, build_tray_tooltip, choose_window_position_near_cursor,
+    WIN32_MOD_WIN, build_tray_menu_labels, build_tray_tooltip, choose_window_position_centered_upper,
     is_reserved_system_shortcut, parse_global_hotkey, resolve_startup_hotkey,
     should_start_minimized_from_args,
 };

@@ -1,16 +1,91 @@
 #[cfg(target_os = "windows")]
 use super::geometry::single_instance_mutex_name;
 
-/// Install a bundled TTF into the Windows per-user Font Collection (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`
-/// + `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts` + `AddFontResourceW`) without requiring UAC.
-/// DirectWrite `GetSystemFontCollection` then maps the font via OS shared file-backed pages
-/// (0 bytes Rust heap, 0 bytes `IDWriteInMemoryFontFileLoader` private copy).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn font_registry_value_matches_path(
+    reg_val: &str,
+    expected_path: &std::path::Path,
+) -> bool {
+    let lhs = reg_val.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let rhs = expected_path.to_string_lossy();
+    !lhs.is_empty() && lhs.eq_ignore_ascii_case(rhs.trim())
+}
+
 #[cfg(target_os = "windows")]
-pub fn ensure_win32_user_font_installed(ttf_path: &std::path::Path, display_name: &str) -> bool {
+fn win32_font_registry_matches(
+    key_wide: &[u16],
+    val_name_wide: &[u16],
+    expected_path: &std::path::Path,
+) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_SZ, REG_VALUE_TYPE,
+    };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key_wide.as_ptr()),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        let query_len_ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name_wide.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+        .is_ok();
+        if !query_len_ok || val_type != REG_SZ || byte_len < 2 || byte_len > 4096 {
+            let _ = RegCloseKey(hkey);
+            return false;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let query_ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name_wide.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !query_ok || val_type != REG_SZ {
+            return false;
+        }
+        let unit_count = (byte_len as usize) / 2;
+        let wide: Vec<u16> = buf[..unit_count * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let reg_val = String::from_utf16_lossy(&wide);
+        font_registry_value_matches_path(&reg_val, expected_path)
+    }
+}
+
+/// Install multiple bundled TTFs into the Windows per-user Font Collection
+/// (`%LOCALAPPDATA%\Microsoft\Windows\Fonts` + `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts`
+/// + `AddFontResourceW`) without requiring UAC, skipping already-installed entries and coalescing
+/// `WM_FONTCHANGE` into a single broadcast.
+#[cfg(target_os = "windows")]
+pub fn ensure_win32_user_fonts_installed(specs: &[(&std::path::Path, &str)]) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Gdi::{AddFontResourceExW, AddFontResourceW, FR_PRIVATE};
+    use windows::Win32::Graphics::Gdi::AddFontResourceW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
         REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -19,12 +94,9 @@ pub fn ensure_win32_user_font_installed(ttf_path: &std::path::Path, display_name
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_FONTCHANGE,
     };
 
-    if !ttf_path.is_file() {
+    if specs.is_empty() {
         return false;
     }
-    let Some(file_name) = ttf_path.file_name() else {
-        return false;
-    };
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return false;
     };
@@ -37,77 +109,102 @@ pub fn ensure_win32_user_font_installed(ttf_path: &std::path::Path, display_name
         return false;
     }
 
-    let dest_path = fonts_dir.join(file_name);
-    let src_len = std::fs::metadata(ttf_path).map(|m| m.len()).unwrap_or(0);
-    let dst_len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-    let mut newly_installed = false;
-    if src_len == 0 {
-        return false;
-    }
-    if dst_len != src_len {
-        if std::fs::copy(ttf_path, &dest_path).is_err() {
-            return false;
-        }
-        newly_installed = true;
-    }
-
     let to_wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
-    let dest_wide = to_wide(dest_path.as_os_str());
     let key_wide = to_wide(OsStr::new(
         "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
     ));
-    let val_name_wide = to_wide(OsStr::new(display_name));
 
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_wide.as_ptr()),
-            Some(0),
-            None,
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-        .is_ok()
-        {
-            let byte_slice = std::slice::from_raw_parts(
-                dest_wide.as_ptr().cast::<u8>(),
-                dest_wide.len() * std::mem::size_of::<u16>(),
-            );
-            let _ = RegSetValueExW(
-                hkey,
-                PCWSTR(val_name_wide.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(byte_slice),
-            );
-            let _ = RegCloseKey(hkey);
+    let mut any_ready = false;
+    let mut any_newly_registered = false;
+
+    for &(ttf_path, display_name) in specs {
+        if !ttf_path.is_file() {
+            continue;
+        }
+        let Some(file_name) = ttf_path.file_name() else {
+            continue;
+        };
+        let src_len = std::fs::metadata(ttf_path).map(|m| m.len()).unwrap_or(0);
+        if src_len == 0 {
+            continue;
+        }
+        let dest_path = fonts_dir.join(file_name);
+        let dst_len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+        let val_name_wide = to_wide(OsStr::new(display_name));
+
+        if dst_len == src_len && win32_font_registry_matches(&key_wide, &val_name_wide, &dest_path) {
+            any_ready = true;
+            continue;
         }
 
-        let _ = AddFontResourceW(PCWSTR(dest_wide.as_ptr()));
-        let _ = AddFontResourceExW(PCWSTR(dest_wide.as_ptr()), FR_PRIVATE, None);
-        if newly_installed {
+        if dst_len != src_len && std::fs::copy(ttf_path, &dest_path).is_err() {
+            continue;
+        }
+
+        let dest_wide = to_wide(dest_path.as_os_str());
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_wide.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .is_ok()
+            {
+                let byte_slice = std::slice::from_raw_parts(
+                    dest_wide.as_ptr().cast::<u8>(),
+                    dest_wide.len() * std::mem::size_of::<u16>(),
+                );
+                let _ = RegSetValueExW(
+                    hkey,
+                    PCWSTR(val_name_wide.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(byte_slice),
+                );
+                let _ = RegCloseKey(hkey);
+            }
+
+            let _ = AddFontResourceW(PCWSTR(dest_wide.as_ptr()));
+        }
+        any_ready = true;
+        any_newly_registered = true;
+    }
+
+    if any_newly_registered {
+        unsafe {
             let _ = SendMessageTimeoutW(
                 HWND_BROADCAST,
                 WM_FONTCHANGE,
                 windows::Win32::Foundation::WPARAM(0),
                 windows::Win32::Foundation::LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                1000,
+                500,
                 None,
             );
         }
     }
 
-    true
+    any_ready
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn ensure_win32_user_font_installed(_ttf_path: &std::path::Path, _display_name: &str) -> bool {
+pub fn ensure_win32_user_fonts_installed(_specs: &[(&std::path::Path, &str)]) -> bool {
     false
+}
+
+/// Install a bundled TTF into the Windows per-user Font Collection (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`
+/// + `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts` + `AddFontResourceW`) without requiring UAC.
+/// DirectWrite `GetSystemFontCollection` then maps the font via OS shared file-backed pages
+/// (0 bytes Rust heap, 0 bytes `IDWriteInMemoryFontFileLoader` private copy).
+pub fn ensure_win32_user_font_installed(ttf_path: &std::path::Path, display_name: &str) -> bool {
+    ensure_win32_user_fonts_installed(&[(ttf_path, display_name)])
 }
 
 /// Process-lifetime single-instance guard backed by Win32 `CreateMutexW`.
@@ -307,5 +404,28 @@ pub fn launch_silent_windows_installer(installer_path: &std::path::Path) -> Resu
     {
         let _ = installer_path;
         Err("Silent Windows installer launch is unsupported on this platform".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_win32_user_fonts_installed, font_registry_value_matches_path};
+    use std::path::Path;
+
+    #[test]
+    fn font_registry_value_matches_path_trims_and_ignores_case() {
+        let expected = Path::new(r"C:\Users\Alice\AppData\Local\Microsoft\Windows\Fonts\AlibabaPuHuiTi-3-Regular.ttf");
+        assert!(font_registry_value_matches_path(
+            "c:\\users\\alice\\appdata\\local\\microsoft\\windows\\fonts\\alibabapuhuiti-3-regular.ttf\0\0 ",
+            expected
+        ));
+        assert!(!font_registry_value_matches_path("", expected));
+        assert!(!font_registry_value_matches_path("  \0 ", expected));
+        assert!(!font_registry_value_matches_path(
+            r"C:\Windows\Fonts\Other.ttf",
+            expected
+        ));
+        #[cfg(not(target_os = "windows"))]
+        assert!(!ensure_win32_user_fonts_installed(&[]));
     }
 }

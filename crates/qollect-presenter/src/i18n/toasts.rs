@@ -186,3 +186,31 @@ pub fn copied_transform_result(locale: Locale, label: &str) -> String {
         Locale::EnUs => format!("Copied transform: {label}"),
     }
 }
+
+pub fn queue_item_remaining(locale: Locale, remaining: usize) -> String {
+    match locale {
+        Locale::ZhCn => format!("已粘贴当前项，队列剩余 {remaining} 项"),
+        Locale::EnUs => format!("Pasted item · {remaining} left in queue"),
+    }
+}
+
+pub fn new_item_captured_while_previewing(locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => "已捕获新记录，关闭预览可查看".to_string(),
+        Locale::EnUs => "New item captured — close preview to view".to_string(),
+    }
+}
+
+pub fn pinned_favorite_top(locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => "已置顶到收藏夹顶部".to_string(),
+        Locale::EnUs => "Pinned to top of Favorites".to_string(),
+    }
+}
+
+pub fn timeline_bucket_empty(locale: Locale, bucket_label: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("暂无「{bucket_label}」记录"),
+        Locale::EnUs => format!("No items in {bucket_label}"),
+    }
+}

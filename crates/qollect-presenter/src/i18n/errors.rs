@@ -33,41 +33,6 @@ pub enum ErrorMessageKey {
     ShareRelayNotConfigured,
 }
 
-impl ErrorMessageKey {
-    #[cfg(test)]
-    pub const ALL: [Self; 29] = [
-        Self::ItemNotFound,
-        Self::ItemMissingOrDeleted,
-        Self::ReadOriginalFailed,
-        Self::ImagePathMissing,
-        Self::FilePathEmpty,
-        Self::RevealUnsupportedType,
-        Self::ImageOutsideManagedDir,
-        Self::RevealTaskFailed,
-        Self::EmptyBackup,
-        Self::InvalidInput,
-        Self::Storage,
-        Self::Network,
-        Self::Clipboard,
-        Self::PermissionDenied,
-        Self::Cancelled,
-        Self::Internal,
-        Self::CleanupMaxItemsInvalid,
-        Self::CleanupMaxItemsOutOfRange,
-        Self::CleanupMaxAgeInvalid,
-        Self::CleanupMaxAgeOutOfRange,
-        Self::CollectorHttpsRequired,
-        Self::EmailRelayDisabled,
-        Self::EmailConfigLoadFailed,
-        Self::EmailConfigSaveFailed,
-        Self::EmailTestFailed,
-        Self::CopyFailed,
-        Self::StartupInitFailed,
-        Self::SerializationFailed,
-        Self::ShareRelayNotConfigured,
-    ];
-}
-
 pub fn format_error(locale: Locale, key: ErrorMessageKey, detail: Option<&str>) -> String {
     let base = match (key, locale) {
         (ErrorMessageKey::ItemNotFound, Locale::ZhCn) => "找不到该条目，可能已被删除",
@@ -166,4 +131,39 @@ pub fn format_error(locale: Locale, key: ErrorMessageKey, detail: Option<&str>) 
         Some(d) => format!("{base}: {d}"),
         None => base.to_string(),
     }
+}
+
+#[cfg(test)]
+impl ErrorMessageKey {
+    pub const ALL: [Self; 29] = [
+        Self::ItemNotFound,
+        Self::ItemMissingOrDeleted,
+        Self::ReadOriginalFailed,
+        Self::ImagePathMissing,
+        Self::FilePathEmpty,
+        Self::RevealUnsupportedType,
+        Self::ImageOutsideManagedDir,
+        Self::RevealTaskFailed,
+        Self::EmptyBackup,
+        Self::InvalidInput,
+        Self::Storage,
+        Self::Network,
+        Self::Clipboard,
+        Self::PermissionDenied,
+        Self::Cancelled,
+        Self::Internal,
+        Self::CleanupMaxItemsInvalid,
+        Self::CleanupMaxItemsOutOfRange,
+        Self::CleanupMaxAgeInvalid,
+        Self::CleanupMaxAgeOutOfRange,
+        Self::CollectorHttpsRequired,
+        Self::EmailRelayDisabled,
+        Self::EmailConfigLoadFailed,
+        Self::EmailConfigSaveFailed,
+        Self::EmailTestFailed,
+        Self::CopyFailed,
+        Self::StartupInitFailed,
+        Self::SerializationFailed,
+        Self::ShareRelayNotConfigured,
+    ];
 }

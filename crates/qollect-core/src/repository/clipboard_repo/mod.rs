@@ -338,7 +338,8 @@ impl ClipboardRepository {
 
     pub async fn find_by_hash(&self, hash: &str) -> Result<Option<ClipboardItem>, sqlx::Error> {
         let item = sqlx::query_as::<_, ClipboardItem>(
-            "SELECT * FROM clipboard_items WHERE content_hash = ? AND is_deleted = 0 LIMIT 1",
+            "SELECT * FROM clipboard_items WHERE content_hash = ? AND is_deleted = 0
+             ORDER BY is_favorite DESC, updated_at DESC, id DESC LIMIT 1",
         )
         .bind(hash)
         .fetch_optional(&self.pool)
@@ -547,11 +548,39 @@ impl ClipboardRepository {
     }
 
     /// Restore a previously soft-deleted item, rebuilding its FTS row and user tag counts.
+    /// Absorbs any duplicate active row with the same `content_hash` created during the undo window.
     pub async fn restore_deleted(&self, id: &str) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let res = sqlx::query(
-            "UPDATE clipboard_items SET is_deleted = 0 WHERE id = ? AND is_deleted = 1",
+        let target_hash: Option<String> = sqlx::query_scalar(
+            "SELECT content_hash FROM clipboard_items WHERE id = ? AND is_deleted = 1",
         )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(content_hash) = target_hash else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let dup_rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, updated_at FROM clipboard_items WHERE content_hash = ? AND is_deleted = 0 AND id != ?",
+        )
+        .bind(&content_hash)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut newest_ts: Option<i64> = None;
+        for (dup_id, dup_ts) in dup_rows {
+            newest_ts = Some(newest_ts.map_or(dup_ts, |cur| cur.max(dup_ts)));
+            Self::delete_fts_entry_in_tx(&mut tx, &dup_id).await?;
+            let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?").bind(&dup_id).execute(&mut *tx).await;
+            let _ = sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?").bind(&dup_id).execute(&mut *tx).await;
+            let _ = sqlx::query("DELETE FROM clipboard_items WHERE id = ?").bind(&dup_id).execute(&mut *tx).await;
+        }
+        let res = sqlx::query(
+            "UPDATE clipboard_items SET is_deleted = 0, updated_at = MAX(updated_at, COALESCE(?, updated_at))
+             WHERE id = ? AND is_deleted = 1",
+        )
+        .bind(newest_ts)
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -702,6 +731,15 @@ impl ClipboardRepository {
             self.update_fts(&item).await;
         }
 
+        Ok(())
+    }
+
+    pub async fn repair_image_paths(&self, id: &str, image_paths: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE clipboard_items SET image_paths = ? WHERE id = ? AND is_deleted = 0")
+            .bind(image_paths)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

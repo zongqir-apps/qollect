@@ -114,6 +114,16 @@ mod tests {
         for (k, v) in settings::shortcuts_cheatsheet_rows(Locale::EnUs) {
             assert!(!has_cjk(k) && !has_cjk(v), "CJK leaked into settings shortcut EN: {k} / {v}");
         }
+        assert!(
+            settings::shortcuts_cheatsheet_rows(Locale::ZhCn)
+                .iter()
+                .any(|(k, _)| k.contains("Ctrl+O"))
+        );
+        assert!(
+            settings::shortcuts_cheatsheet_rows(Locale::EnUs)
+                .iter()
+                .any(|(k, _)| k.contains("Ctrl+O"))
+        );
 
         for &rule in ALL_TRANSFORM_RULES {
             let zh_label = transforms::transform_label(rule, Locale::ZhCn);

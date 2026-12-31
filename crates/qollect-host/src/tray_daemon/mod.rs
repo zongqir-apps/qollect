@@ -169,6 +169,7 @@ pub(crate) struct SharedDaemonState {
     pub(crate) desired_hotkey: Mutex<Option<ParsedGlobalHotkey>>,
     pub(crate) hotkey_registered: AtomicBool,
     pub(crate) stopped: AtomicBool,
+    pub(crate) has_synced_once: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(crate) shutdown_done: (Mutex<bool>, Condvar),
     #[cfg(target_os = "windows")]
@@ -199,6 +200,36 @@ pub(crate) fn tray_primary_hud_event(is_hud_visible: bool) -> TrayDaemonEvent {
         TrayDaemonEvent::HideHud
     } else {
         TrayDaemonEvent::ShowHud
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn tray_pause_balloon_message(is_zh: bool, is_paused: bool) -> &'static str {
+    match (is_zh, is_paused) {
+        (true, true) => "剪贴板记录已暂停（中键托盘可恢复）",
+        (true, false) => "剪贴板记录已恢复",
+        (false, true) => "Recording paused (middle-click tray to resume)",
+        (false, false) => "Recording resumed",
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn show_tray_balloon(title: &str, message: &str) {
+    #[cfg(target_os = "windows")]
+    win32::post_tray_balloon(title, message);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (title, message);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_current_tray_zh() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32::is_current_tray_zh()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
     }
 }
 
@@ -241,6 +272,7 @@ impl TrayDaemonHandle {
             desired_hotkey: Mutex::new(initial_hotkey),
             hotkey_registered: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            has_synced_once: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             shutdown_done: (Mutex::new(false), Condvar::new()),
             #[cfg(target_os = "windows")]
@@ -279,6 +311,7 @@ impl TrayDaemonHandle {
                 desired_hotkey: Mutex::new(initial_hotkey),
                 hotkey_registered: AtomicBool::new(has_hk),
                 stopped: AtomicBool::new(false),
+                has_synced_once: AtomicBool::new(false),
                 #[cfg(target_os = "windows")]
                 shutdown_done: (Mutex::new(true), Condvar::new()),
                 #[cfg(target_os = "windows")]
@@ -360,15 +393,31 @@ impl TrayDaemonHandle {
         self.inner.stopped.load(Ordering::SeqCst)
     }
 
+    pub fn has_synced_once(&self) -> bool {
+        self.inner.has_synced_once.load(Ordering::SeqCst)
+    }
+
     pub fn sync_tray_state(&self, mut snapshot: TrayMenuSnapshot) {
-        {
+        let pause_transition = {
             let mut cur = self.inner.menu_snapshot.lock();
+            let prev_paused = cur.is_paused;
+            let initialized = self.inner.has_synced_once.swap(true, Ordering::SeqCst);
+            let is_zh = snapshot.language.to_ascii_lowercase().starts_with("zh");
+            let next_paused = snapshot.is_paused;
             // Preserve live transient copy pulse state owned by the Win32 timer thread.
             snapshot.just_copied = cur.just_copied;
             *cur = snapshot;
-        }
+            (initialized && prev_paused != next_paused).then_some((is_zh, next_paused))
+        };
         #[cfg(target_os = "windows")]
-        win32::post_helper_command(&self.inner, win32::WM_APP_SYNC_TRAY);
+        {
+            win32::post_helper_command(&self.inner, win32::WM_APP_SYNC_TRAY);
+            if let Some((is_zh, is_paused)) = pause_transition {
+                win32::post_tray_balloon("Qollect", tray_pause_balloon_message(is_zh, is_paused));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = pause_transition;
     }
 
     /// Briefly pulse the tray icon accent blue (500ms) after capturing a new clipboard item.

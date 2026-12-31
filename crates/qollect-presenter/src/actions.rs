@@ -17,7 +17,10 @@ pub enum PresenterAction {
     Initialize,
     /// Notification from OS hotkey / tray that the panel visibility changed.
     SetPanelVisible(bool),
-    /// Switch between `Normal` (`420x540`) and `Mini` (`340x460`) density.
+    /// Notification from the UI shell that the preview drawer opened or closed.
+    /// While closed, `↑/↓` navigation skips DB full-body reads and filesystem `stat` calls.
+    SetPreviewOpen(bool),
+    /// Switch between `Normal` (`420x540`) and `Mini` (`300x390`) density.
     SetWindowDensity(WindowDensity),
     /// Toggle `History <-> Collection` (`Tab` shortcut).
     ToggleSurfaceMode,
@@ -27,6 +30,18 @@ pub enum PresenterAction {
     MoveFocusDown,
     /// Move keyboard focus up (`ArrowUp` / `Ctrl+P` / `Ctrl+K`).
     MoveFocusUp,
+    /// Jump keyboard focus down by a page (`PageDown`).
+    MoveFocusPageDown,
+    /// Jump keyboard focus up by a page (`PageUp`).
+    MoveFocusPageUp,
+    /// Jump keyboard focus to the first visible card (`Home`).
+    MoveFocusFirst,
+    /// Jump keyboard focus to the last loaded card (`End`).
+    MoveFocusLast,
+    /// Extend contiguous keyboard selection downward (`Shift+Down`).
+    ExtendSelectionDown,
+    /// Extend contiguous keyboard selection upward (`Shift+Up`).
+    ExtendSelectionUp,
     /// Focus a specific card index (mouse click or hover).
     FocusIndex(usize),
     /// Jump focus to the first item of a timeline bucket (`Alt+1..4` in `History` mode).
@@ -46,6 +61,8 @@ pub enum PresenterAction {
     },
     /// Filter active stream by content type (`All`, `Text`, `Image`, `File`, `Link`, `Code`).
     SetTypeFilter(ContentTypeFilter),
+    /// Filter active stream by source application name (`None` clears source filter).
+    SetSourceFilter(Option<String>),
     /// Toggle a tag filter on the active stream (`History` and `Collection` keep separate tag filters).
     ToggleTagFilter(String),
     /// Toggle tag filter matching mode between AND (intersection) and OR (union).
@@ -92,8 +109,13 @@ pub enum PresenterAction {
     RemoveRecentSearch(String),
     /// Clear all persisted recent searches.
     ClearRecentSearches,
-    /// 1-click copy of a quick-extracted entity (OTP code, meeting ID, URL, email) WITHOUT hiding HUD.
-    PasteQuickEntity { value: String },
+    /// 1-click quick-extracted entity (OTP code, meeting ID, URL, email, swatch).
+    /// When `auto_paste` is true and auto-paste is enabled, hides HUD and pastes into previous app.
+    PasteQuickEntity {
+        value: String,
+        #[serde(default = "default_auto_favorite")]
+        auto_paste: bool,
+    },
     /// Toggle transformed preview display for the focused item (`None` resets to raw text).
     TogglePreviewTransform { rule_id: Option<TransformRuleId> },
     /// Preview a smart transform in-place and copy the converted result to clipboard without hiding HUD.
@@ -106,6 +128,8 @@ pub enum PresenterAction {
     },
     /// Toggle `Collection` favorite (`is_favorite`) on focused card or specific item ID.
     ToggleCollectionFavorite { item_id: Option<String> },
+    /// Pin a favorite item to the top of the Collection order (`favorite_order = 1`).
+    PinFavoriteToTop { item_id: String },
     /// Copy a specific item to system clipboard without hiding the HUD or auto-pasting.
     CopyItemOnly {
         item_id: String,
@@ -213,6 +237,7 @@ pub enum ShellEffect {
     HideWindow,
     TriggerForegroundAutoPaste,
     ScrollToCardIndex(usize),
+    EnsureCardVisible(usize),
     FocusSearchInput,
     ScheduleSearchCommit { seq: u64, delay_ms: u64 },
     OpenQuickNoteOverlay { item_id: String },

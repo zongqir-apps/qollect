@@ -77,9 +77,58 @@ impl QollectPresenter {
             scroll_to_top_seq: state.scroll_to_top_seq,
             today_count: state.today_count,
             latest_capture_seq: state.latest_capture_seq,
+            data_cleared_seq: state.data_cleared_seq,
+            single_click_paste: state.single_click_paste,
+            glass_opacity_pct: state.glass_opacity_pct,
             last_error: state.last_error.clone(),
         });
 
+        let _ = self.snapshot_tx.send_replace(snapshot);
+    }
+
+    /// Lightweight focus-change publish: flips `is_focused` across existing cards without
+    /// rebuilding strings, timeline offsets, or running heavy preview I/O when drawer is closed.
+    pub(super) async fn publish_focus_only_snapshot(&self, state: &mut PresenterState) {
+        let prev = self.snapshot_tx.borrow().clone();
+        if prev.revision != state.revision
+            || prev.cards.len() != state.raw_items.len()
+            || prev.is_panel_visible != state.is_panel_visible
+            || prev.surface_mode != state.surface_mode
+            || prev.density != state.density
+        {
+            self.publish_snapshot(state).await;
+            return;
+        }
+        let preview = self.hydrate_preview(state).await;
+        let mut cards = prev.cards.clone();
+        for (idx, card) in cards.iter_mut().enumerate() {
+            card.is_focused = state.focused_index == Some(idx);
+        }
+        state.revision = state.revision.wrapping_add(1);
+        let snapshot = Arc::new(ViewSnapshot {
+            revision: state.revision,
+            language: prev.language.clone(),
+            surface_mode: prev.surface_mode,
+            density: prev.density,
+            is_panel_visible: prev.is_panel_visible,
+            active_filter: prev.active_filter.clone(),
+            available_tags: prev.available_tags.clone(),
+            tag_facets: prev.tag_facets.clone(),
+            cards,
+            focused_index: state.focused_index,
+            selected_ids: prev.selected_ids.clone(),
+            queue_mode: prev.queue_mode,
+            preview,
+            timeline_offsets: prev.timeline_offsets.clone(),
+            has_more: prev.has_more,
+            scroll_to_top_seq: prev.scroll_to_top_seq,
+            today_count: prev.today_count,
+            latest_capture_seq: prev.latest_capture_seq,
+            data_cleared_seq: state.data_cleared_seq,
+            single_click_paste: state.single_click_paste,
+            glass_opacity_pct: state.glass_opacity_pct,
+            last_error: state.last_error.clone(),
+        });
         let _ = self.snapshot_tx.send_replace(snapshot);
     }
 }
@@ -342,7 +391,7 @@ fn project_card_model(
         window_title,
         tags: item.get_tags(),
         user_note: item.user_note.clone(),
-        code_language: item.code_language.clone(),
+        code_language: normalize_display_code_language(item.code_language.as_deref()),
         is_collection_favorite: item.is_favorite,
         is_focused,
         is_selected,
@@ -400,7 +449,8 @@ pub(super) fn project_preview_model(
         _ => Vec::new(),
     };
 
-    let transform_ctx = TransformContext::new(language, item.code_language.as_deref(), now_secs);
+    let display_code_language = normalize_display_code_language(item.code_language.as_deref());
+    let transform_ctx = TransformContext::new(language, display_code_language.as_deref(), now_secs);
     let available_transforms = if item.type_ == "file" {
         Vec::new()
     } else {
@@ -423,7 +473,7 @@ pub(super) fn project_preview_model(
         is_render_truncated,
         file_entries,
         ocr_text: item.ocr_text.clone(),
-        code_language: item.code_language.clone(),
+        code_language: display_code_language,
         user_note: item.user_note.clone(),
         tags: item.get_tags(),
         time_label: format_exact_local_time(effective_item_timestamp(item)),
@@ -438,5 +488,35 @@ pub(super) fn project_preview_model(
         active_transform_id,
         transformed_preview_text,
         is_collection_favorite: item.is_favorite,
+    }
+}
+
+/// Strip non-code placeholder language labels (`plaintext`/`plain`/`text`/`txt`) so ordinary
+/// prose never renders with a `{}` code badge or noisy `PLAINTEXT` pill.
+pub(super) fn normalize_display_code_language(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "plaintext" | "plain" | "text" | "txt" | "none" | "null") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_display_code_language;
+
+    #[test]
+    fn strips_plaintext_placeholders_while_preserving_real_code_languages() {
+        for noise in ["", "  ", "plaintext", "PLAINTEXT", "plain", "text", "TXT", "none"] {
+            assert_eq!(normalize_display_code_language(Some(noise)), None);
+        }
+        assert_eq!(normalize_display_code_language(None), None);
+        assert_eq!(normalize_display_code_language(Some("rust")), Some("rust".to_string()));
+        assert_eq!(normalize_display_code_language(Some(" json ")), Some("json".to_string()));
     }
 }

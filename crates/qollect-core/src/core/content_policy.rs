@@ -57,16 +57,49 @@ fn is_routine_text_char(c: char) -> bool {
         )
 }
 
-/// Determines if `new_text` is a cleaner, more canonical variant of `old_text`.
+fn is_zero_width_noise_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+fn canonicalize_for_clean_compare(text: &str) -> String {
+    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+    let no_zw: String = lf.chars().filter(|ch| !is_zero_width_noise_char(*ch)).collect();
+    no_zw
+        .lines()
+        .map(|l| l.trim_end_matches(char::is_whitespace))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Determines if `new_text` is a cleaner, more canonical variant of `old_text`
+/// (fewer zero-width chars, normalized LF instead of CRLF, or less extraneous outer/trailing whitespace).
 pub fn is_cleaner_text_variant(old_text: &str, new_text: &str) -> bool {
     if old_text == new_text {
         return false;
     }
 
-    let old_trimmed = old_text.trim();
-    let new_trimmed = new_text.trim();
-    if old_trimmed != new_trimmed {
+    if canonicalize_for_clean_compare(old_text) != canonicalize_for_clean_compare(new_text) {
         return false;
+    }
+
+    let old_zw = old_text.chars().filter(|c| is_zero_width_noise_char(*c)).count();
+    let new_zw = new_text.chars().filter(|c| is_zero_width_noise_char(*c)).count();
+    if new_zw < old_zw {
+        return true;
+    }
+    if new_zw > old_zw {
+        return false;
+    }
+
+    let old_cr = old_text.bytes().filter(|&b| b == b'\r').count();
+    let new_cr = new_text.bytes().filter(|&b| b == b'\r').count();
+    if new_cr < old_cr && new_text.len() <= old_text.len() {
+        return true;
     }
 
     let old_has_outer_ws =
@@ -78,11 +111,46 @@ pub fn is_cleaner_text_variant(old_text: &str, new_text: &str) -> bool {
         return true;
     }
 
-    if old_has_outer_ws && new_has_outer_ws && new_text.len() < old_text.len() {
+    if new_text.len() < old_text.len() {
         return true;
     }
 
     false
+}
+
+/// True when `source_app` belongs to a known remote desktop / VDI client where clipboard
+/// chunking can legitimately emit a truncated prefix shortly before the full payload.
+pub fn is_remote_desktop_source(source_app: &str) -> bool {
+    let lower = source_app.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "mstsc"
+            | "vmware-view"
+            | "omnissa-view"
+            | "vmware"
+            | "vmware-vmx"
+            | "virtualboxvm"
+            | "vmconnect"
+            | "wfica32"
+            | "cdviewer"
+            | "hdpclient"
+            | "cloudclient"
+            | "workspaceclient"
+            | "adesk"
+            | "sangforclient"
+            | "sangforvdi"
+            | "wuying"
+            | "aliyun_wuying"
+            | "teamviewer"
+            | "anydesk"
+            | "vncviewer"
+            | "rustdesk"
+            | "todesk"
+            | "sunloginclient"
+            | "parsec"
+            | "moonlight"
+    )
 }
 
 pub fn looks_like_code_fast(text: &str) -> bool {

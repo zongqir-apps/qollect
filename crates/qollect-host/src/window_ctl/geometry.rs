@@ -50,70 +50,54 @@ pub fn compute_clamped_physical_popup_size(
     (clamped_w.max(1), clamped_h.max(1))
 }
 
-/// Choose an on-screen HUD popup coordinate near `(cursor_x, cursor_y)` using DPI-scaled gap
-/// and caret avoidance box while minimizing monitor boundary clamping.
-#[allow(clippy::too_many_arguments)]
-pub fn choose_window_position_near_cursor_scaled(
-    cursor_x: i32,
-    cursor_y: i32,
+/// HUD wake placement policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudPositionMode {
+    #[default]
+    Center,
+    Cursor,
+    Last,
+}
+
+impl HudPositionMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cursor" => Self::Cursor,
+            "last" => Self::Last,
+            _ => Self::Center,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Cursor => "cursor",
+            Self::Last => "last",
+        }
+    }
+}
+
+/// Place the HUD horizontally centered and slightly above vertical center (32% of free height)
+/// within the target monitor's work area `(scr_x, scr_y, scr_w, scr_h)`, always clamped on-screen.
+pub fn choose_window_position_centered_upper(
     win_w: i32,
     win_h: i32,
     scr_x: i32,
     scr_y: i32,
     scr_w: i32,
     scr_h: i32,
-    scale: f32,
 ) -> (i32, i32) {
-    let safe_scale = scale.clamp(1.0, 4.0);
-    let gap = (18.0 * safe_scale).round() as i32;
-    let avoid_w = (300.0 * safe_scale).round() as i32;
-    let avoid_h = (84.0 * safe_scale).round() as i32;
-    let avoid_off_x = (150.0 * safe_scale).round() as i32;
-    let avoid_off_y = (38.0 * safe_scale).round() as i32;
-    let avoid_rect = (
-        cursor_x - avoid_off_x,
-        cursor_y - avoid_off_y,
-        avoid_w,
-        avoid_h,
-    );
-
-    let max_x = scr_x + (scr_w - win_w).max(0);
-    let max_y = scr_y + (scr_h - win_h).max(0);
-
-    let candidates = [
-        (cursor_x + gap, cursor_y + gap),
-        (cursor_x + gap, cursor_y - win_h - gap),
-        (cursor_x - win_w - gap, cursor_y + gap),
-        (cursor_x - win_w - gap, cursor_y - win_h - gap),
-        (cursor_x + gap, cursor_y - (win_h / 2)),
-        (cursor_x - win_w - gap, cursor_y - (win_h / 2)),
-    ];
-
-    let mut best = (scr_x, scr_y);
-    let mut best_score = (i64::MAX, i64::MAX, i64::MAX);
-
-    for (raw_x, raw_y) in candidates {
-        let x = raw_x.clamp(scr_x, max_x);
-        let y = raw_y.clamp(scr_y, max_y);
-
-        let win_rect = (x, y, win_w, win_h);
-        let overlap = overlap_area(win_rect, avoid_rect);
-        let clamp_penalty = (x - raw_x).abs() as i64 + (y - raw_y).abs() as i64;
-        let proximity = ((x - cursor_x).abs() + (y - cursor_y).abs()) as i64;
-
-        let score = (overlap, clamp_penalty, proximity);
-        if score < best_score {
-            best = (x, y);
-            best_score = score;
-        }
-    }
-
-    best
+    let free_w = (scr_w - win_w).max(0);
+    let free_h = (scr_h - win_h).max(0);
+    let x = scr_x.saturating_add(free_w / 2);
+    let y = scr_y.saturating_add(((free_h as i64) * 32 / 100) as i32);
+    let max_x = scr_x.saturating_add(free_w);
+    let max_y = scr_y.saturating_add(free_h);
+    (x.clamp(scr_x, max_x), y.clamp(scr_y, max_y))
 }
 
-/// Choose an on-screen HUD popup coordinate near `(cursor_x, cursor_y)` that avoids
-/// occluding the active text caret rect while minimizing monitor boundary clamping.
-#[allow(clippy::too_many_arguments)]
+/// Place the HUD near `(cursor_x, cursor_y)` with a small visual offset, always clamped
+/// cleanly inside `(scr_x, scr_y, scr_w, scr_h)`.
 pub fn choose_window_position_near_cursor(
     cursor_x: i32,
     cursor_y: i32,
@@ -124,8 +108,32 @@ pub fn choose_window_position_near_cursor(
     scr_w: i32,
     scr_h: i32,
 ) -> (i32, i32) {
-    choose_window_position_near_cursor_scaled(
-        cursor_x, cursor_y, win_w, win_h, scr_x, scr_y, scr_w, scr_h, 1.0,
+    let free_w = (scr_w - win_w).max(0);
+    let free_h = (scr_h - win_h).max(0);
+    let desired_x = cursor_x.saturating_sub(win_w / 2);
+    let desired_y = cursor_y.saturating_sub(42);
+    (
+        desired_x.clamp(scr_x, scr_x.saturating_add(free_w)),
+        desired_y.clamp(scr_y, scr_y.saturating_add(free_h)),
+    )
+}
+
+/// Clamp a remembered window origin `(pos_x, pos_y)` inside the monitor work area.
+pub fn choose_window_position_clamped(
+    pos_x: i32,
+    pos_y: i32,
+    win_w: i32,
+    win_h: i32,
+    scr_x: i32,
+    scr_y: i32,
+    scr_w: i32,
+    scr_h: i32,
+) -> (i32, i32) {
+    let free_w = (scr_w - win_w).max(0);
+    let free_h = (scr_h - win_h).max(0);
+    (
+        pos_x.clamp(scr_x, scr_x.saturating_add(free_w)),
+        pos_y.clamp(scr_y, scr_y.saturating_add(free_h)),
     )
 }
 
@@ -189,4 +197,32 @@ pub fn resolve_default_app_data_dir(app_identifier: &str) -> PathBuf {
     }
 
     std::env::temp_dir().join(app_identifier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_position_mode_and_cursor_last_placement_clamp_inside_work_area() {
+        assert_eq!(HudPositionMode::from_str_lossy("cursor"), HudPositionMode::Cursor);
+        assert_eq!(HudPositionMode::from_str_lossy("last"), HudPositionMode::Last);
+        assert_eq!(HudPositionMode::from_str_lossy("other"), HudPositionMode::Center);
+
+        // Near cursor near bottom-right corner clamps cleanly inside 1920x1040 work area.
+        assert_eq!(
+            choose_window_position_near_cursor(1900, 1020, 420, 540, 0, 0, 1920, 1040),
+            (1500, 500)
+        );
+        // Near cursor in middle centers horizontally around cursor and offsets 42px above.
+        assert_eq!(
+            choose_window_position_near_cursor(1000, 300, 420, 540, 0, 0, 1920, 1040),
+            (790, 258)
+        );
+        // Remembered position clamps off-screen coordinates back into monitor bounds.
+        assert_eq!(
+            choose_window_position_clamped(-200, 2000, 420, 540, 0, 0, 1920, 1040),
+            (0, 500)
+        );
+    }
 }

@@ -60,8 +60,9 @@ pub(super) fn parse_ai_tag_output(
             saw_structured_field = true;
             expecting_tags_continuation = false;
             if code_language.is_none() {
-                code_language =
-                    normalize_optional_text(Some(lang_val)).map(|lang| lang.to_lowercase());
+                code_language = normalize_optional_text(Some(lang_val))
+                    .map(|lang| lang.to_lowercase())
+                    .filter(|lang| !matches!(lang.as_str(), "plaintext" | "plain" | "text" | "txt"));
             }
             continue;
         }

@@ -5,8 +5,23 @@ use sqlx::{QueryBuilder, Sqlite};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const RECENT_SUBSTRING_WINDOW: i32 = 500;
+
 fn is_search_cancelled(cancel_token: Option<(&AtomicU64, u64)>) -> bool {
     cancel_token.is_some_and(|(counter, expected)| counter.load(Ordering::Relaxed) != expected)
+}
+
+/// Queries that frequently miss FTS5 prefix indexing when matching mid-token substrings
+/// (e.g., phone/order digits like `"392"` inside `"13800139204"`, literals with symbols like `"v1.4.9"` / `"foo-bar"`).
+fn should_supplement_recent_substring_like(query: &str, fts_hit_count: usize, merged_len: usize, limit: i32) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if fts_hit_count == 0 || merged_len < (limit as usize) {
+        return true;
+    }
+    trimmed.chars().any(|c| c.is_ascii_digit() || (!c.is_alphanumeric() && !c.is_whitespace()))
 }
 
 
@@ -60,6 +75,8 @@ impl ClipboardRepository {
                 JOIN json_each(ci.tags) AS j
                 WHERE ci.is_deleted = 0
                   AND ci.tags IS NOT NULL
+                  AND ci.tags != ''
+                  AND ci.tags != '[]'
                   AND json_valid(ci.tags) = 1
                   AND TRIM(CAST(j.value AS TEXT)) != ''
                   AND SUBSTR(UPPER(TRIM(CAST(j.value AS TEXT))), 1, 3) != 'AI:'
@@ -111,6 +128,8 @@ impl ClipboardRepository {
                 JOIN json_each(ci.tags) AS j
                 WHERE ci.is_deleted = 0
                   AND ci.tags IS NOT NULL
+                  AND ci.tags != ''
+                  AND ci.tags != '[]'
                   AND json_valid(ci.tags) = 1
                   AND (? = 0 OR ci.is_favorite = 1)
             )
@@ -204,9 +223,11 @@ impl ClipboardRepository {
             // 2. Unified two-phase FTS5 search (covers content, OCR, notes, titles, AI intents, and tags)
             let mut fts_failed = false;
             let mut fts_skipped_no_tokens = false;
+            let mut fts_hit_count = 0usize;
             match self.search_fts(query, filters, limit).await {
                 Ok((results, had_tokens)) => {
                     fts_skipped_no_tokens = !had_tokens;
+                    fts_hit_count = results.len();
                     for item in results {
                         if seen_ids.insert(item.id.clone()) {
                             merged_items.push(item);
@@ -219,16 +240,29 @@ impl ClipboardRepository {
                 }
             }
 
-            // Short-circuit whenever FTS succeeded with indexable tokens AND returned at least 1 hit.
-            // Bounded LIKE fallback only runs when FTS errored, produced no indexable tokens
-            // (e.g. `"--->"`), or returned zero hits (e.g. mid-number substring `"392"` inside `"839204"`).
+            if is_search_cancelled(cancel_token) {
+                return Ok(vec![]);
+            }
+
+            // When FTS succeeded and produced results, still supplement a bounded recent-window
+            // LIKE pass for mid-token digits/symbols or incomplete pages so a stale prefix/note hit
+            // never hides a brand-new mid-string match (e.g. `"392"` inside `"13800139204"`).
             if !fts_failed && !fts_skipped_no_tokens && !merged_items.is_empty() {
+                if should_supplement_recent_substring_like(query, fts_hit_count, merged_items.len(), limit) {
+                    if let Ok(recent_like) = self
+                        .search_recent_window_like(query, filters, limit, RECENT_SUBSTRING_WINDOW)
+                        .await
+                    {
+                        for item in recent_like {
+                            if seen_ids.insert(item.id.clone()) {
+                                merged_items.push(item);
+                            }
+                        }
+                    }
+                }
                 Self::rank_search_results(&mut merged_items, query);
                 merged_items.truncate(limit as usize);
                 return Ok(merged_items);
-            }
-            if is_search_cancelled(cancel_token) {
-                return Ok(vec![]);
             }
             run_like_fallback = true;
         }
@@ -327,9 +361,11 @@ impl ClipboardRepository {
 
             let mut fts_failed = false;
             let mut fts_skipped_no_tokens = false;
+            let mut fts_hit_count = 0usize;
             match self.search_fts_ids(query, filters, limit).await {
                 Ok((fts_ids, had_tokens)) => {
                     fts_skipped_no_tokens = !had_tokens;
+                    fts_hit_count = fts_ids.len();
                     for id in fts_ids {
                         if seen_ids.insert(id.clone()) {
                             merged_ids.push(id);
@@ -342,12 +378,25 @@ impl ClipboardRepository {
                 }
             }
 
-            if !fts_failed && !fts_skipped_no_tokens && !merged_ids.is_empty() {
-                merged_ids.truncate(limit as usize);
-                return Ok(merged_ids);
-            }
             if is_search_cancelled(cancel_token) {
                 return Ok(vec![]);
+            }
+
+            if !fts_failed && !fts_skipped_no_tokens && !merged_ids.is_empty() {
+                if should_supplement_recent_substring_like(query, fts_hit_count, merged_ids.len(), limit) {
+                    if let Ok(recent_ids) = self
+                        .search_recent_window_ids_like(query, filters, limit, RECENT_SUBSTRING_WINDOW)
+                        .await
+                    {
+                        for id in recent_ids {
+                            if seen_ids.insert(id.clone()) {
+                                merged_ids.push(id);
+                            }
+                        }
+                    }
+                }
+                merged_ids.truncate(limit as usize);
+                return Ok(merged_ids);
             }
             run_like_fallback = true;
         }
@@ -410,6 +459,78 @@ impl ClipboardRepository {
         qb.push(" ESCAPE '\\' ORDER BY is_favorite DESC, updated_at DESC, id DESC LIMIT ");
         qb.push_bind(limit);
 
+        let rows: Vec<(String,)> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    async fn search_recent_window_like(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        limit: i32,
+        window: i32,
+    ) -> Result<Vec<ClipboardItem>, sqlx::Error> {
+        if query.is_empty() || limit <= 0 || window <= 0 {
+            return Ok(vec![]);
+        }
+        let pattern = filter_sql::like_contains_pattern(query);
+        let lower_pattern = filter_sql::like_contains_pattern(&query.to_ascii_lowercase());
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "WITH recent_pool AS (SELECT id, is_favorite, updated_at, content, ocr_text, user_note, metadata, tags FROM clipboard_items WHERE is_deleted = 0",
+        );
+        filter_sql::push_common_search_filters(&mut qb, filters, &filter_sql::DIRECT_COLUMNS);
+        qb.push(" ORDER BY updated_at DESC, id DESC LIMIT ");
+        qb.push_bind(window);
+        qb.push("), matched_ids AS (SELECT id, is_favorite, updated_at FROM recent_pool WHERE content LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR ocr_text LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR user_note LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR metadata LIKE ");
+        qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\' OR (tags IS NOT NULL AND tags != '[]' AND LOWER(tags) LIKE ");
+        qb.push_bind(lower_pattern);
+        qb.push(" ESCAPE '\\') ORDER BY is_favorite DESC, updated_at DESC, id DESC LIMIT ");
+        qb.push_bind(limit);
+        qb.push(") SELECT ");
+        qb.push(search_projection_columns("ci"));
+        qb.push(" FROM matched_ids m INNER JOIN clipboard_items ci ON ci.id = m.id ORDER BY m.is_favorite DESC, m.updated_at DESC, m.id DESC");
+        qb.build_query_as::<ClipboardItem>()
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    async fn search_recent_window_ids_like(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        limit: i32,
+        window: i32,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        if query.is_empty() || limit <= 0 || window <= 0 {
+            return Ok(vec![]);
+        }
+        let pattern = filter_sql::like_contains_pattern(query);
+        let lower_pattern = filter_sql::like_contains_pattern(&query.to_ascii_lowercase());
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "WITH recent_pool AS (SELECT id, is_favorite, updated_at, content, ocr_text, user_note, metadata, tags FROM clipboard_items WHERE is_deleted = 0",
+        );
+        filter_sql::push_common_search_filters(&mut qb, filters, &filter_sql::DIRECT_COLUMNS);
+        qb.push(" ORDER BY updated_at DESC, id DESC LIMIT ");
+        qb.push_bind(window);
+        qb.push(") SELECT id FROM recent_pool WHERE content LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR ocr_text LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR user_note LIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR metadata LIKE ");
+        qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\' OR (tags IS NOT NULL AND tags != '[]' AND LOWER(tags) LIKE ");
+        qb.push_bind(lower_pattern);
+        qb.push(" ESCAPE '\\') ORDER BY is_favorite DESC, updated_at DESC, id DESC LIMIT ");
+        qb.push_bind(limit);
         let rows: Vec<(String,)> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }

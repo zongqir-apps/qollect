@@ -30,17 +30,15 @@ pub fn decide_hotkey_toggle(
     last_show_dispatched_ms: u64,
     is_visible_not_iconic: bool,
     is_foreground: bool,
-    is_always_on_top: bool,
-    is_occluded_by_foreground: bool,
+    _is_always_on_top: bool,
+    _is_occluded_by_foreground: bool,
 ) -> HotkeyToggleDecision {
     if last_accepted_ms != 0 && now_ms.saturating_sub(last_accepted_ms) < HOTKEY_TOGGLE_DEBOUNCE_MS {
         return HotkeyToggleDecision::IgnoreDebounce;
     }
     let recently_shown = last_show_dispatched_ms != 0
         && now_ms.saturating_sub(last_show_dispatched_ms) <= HOTKEY_RECENT_SHOW_GRACE_MS;
-    if is_visible_not_iconic
-        && (is_foreground || is_always_on_top || !is_occluded_by_foreground || recently_shown)
-    {
+    if is_visible_not_iconic && (is_foreground || recently_shown) {
         HotkeyToggleDecision::HideHud
     } else {
         HotkeyToggleDecision::ShowHud
@@ -103,15 +101,50 @@ impl HotkeySuppressionState {
         }
         now_ms <= self.deadline_ms
     }
+
+    /// Evaluate whether an arriving `WM_KEYDOWN` / `WM_SYSKEYDOWN` should be suppressed at `WndProc`.
+    /// Blocks repeats of `suppressed_vk` and IME `VK_PROCESSKEY` while the trigger key is still held;
+    /// once the trigger key is released, a distinct non-modifier keydown immediately disarms the
+    /// post-keyup drain window so the user's first search character (ASCII or IME) is never eaten.
+    pub fn should_suppress_key_down(
+        &mut self,
+        incoming_vk: u32,
+        is_ime_process_key: bool,
+        is_modifier_key: bool,
+        now_ms: u64,
+        trigger_vk_still_pressed: bool,
+    ) -> bool {
+        if !self.should_suppress(now_ms, trigger_vk_still_pressed) {
+            return false;
+        }
+        if self.suppressed_vk != 0 && incoming_vk == self.suppressed_vk && trigger_vk_still_pressed {
+            return true;
+        }
+        if is_ime_process_key && trigger_vk_still_pressed {
+            return true;
+        }
+        if !trigger_vk_still_pressed && !is_modifier_key {
+            *self = Self::default();
+        }
+        false
+    }
 }
 
 const RESERVED_WINDOWS_CHORDS: &[&str] = &[
     "alt+tab",
     "alt+f4",
+    "alt+space",
     "super+l",
     "super+d",
     "super+tab",
+    "super+v",
     "ctrl+alt+delete",
+    "ctrl+c",
+    "ctrl+v",
+    "ctrl+x",
+    "ctrl+z",
+    "ctrl+a",
+    "ctrl+s",
 ];
 
 fn normalize_token(raw: &str) -> String {

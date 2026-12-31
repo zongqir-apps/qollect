@@ -49,7 +49,7 @@ pub(super) fn backup_database_before_migration(
 
 impl ClipboardRepository {
     /// Current schema version. Bump this when adding new migrations.
-    const CURRENT_SCHEMA_VERSION: i64 = 13;
+    const CURRENT_SCHEMA_VERSION: i64 = 14;
 
     pub(super) async fn init_database(&self) -> Result<(), sqlx::Error> {
         // Schema version table (always created first)
@@ -178,9 +178,28 @@ impl ClipboardRepository {
             self.set_schema_version(13).await?;
             println!("[Schema] migrated to version 13: added cleanup/collector composite indexes and clipboard_fts_map");
         }
+        if db_version < 14 {
+            self.migrate_v13_to_v14().await?;
+            self.set_schema_version(14).await?;
+            println!("[Schema] migrated to version 14: added partial covering index for non-empty tags");
+        }
 
         // Always check FTS version and build/upgrade index when needed
         self.migrate_fts_data().await?;
+
+        Ok(())
+    }
+
+    /// V13 -> V14: Add partial covering index for non-empty JSON tags so `get_tag_facets`
+    /// skips untagged rows and main-table overflow pages completely.
+    async fn migrate_v13_to_v14(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_items_tags_partial \
+             ON clipboard_items(is_deleted, is_favorite, updated_at DESC, id, tags) \
+             WHERE is_deleted = 0 AND tags IS NOT NULL AND tags != '' AND tags != '[]'",
+        )
+        .execute(&self.pool)
+        .await?;
 
         Ok(())
     }

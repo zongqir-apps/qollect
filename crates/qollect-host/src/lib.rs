@@ -14,7 +14,8 @@ pub use hotkey::{
     WIN32_MOD_SHIFT, WIN32_MOD_WIN,
 };
 pub use hud_lifecycle::{
-    HudLifecycleState, HudTransition, BLUR_SETTLE_GRACE_MS, TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS,
+    classify_deactivate_window_class, DeactivateTarget, HudLifecycleState, HudTransition,
+    BLUR_SETTLE_GRACE_MS, TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS, TRAY_TOGGLE_DEBOUNCE_MS,
 };
 pub use tray_daemon::{
     build_tray_menu_labels, build_tray_tooltip, render_tray_icon_dib, resolve_tray_visual_state,
@@ -23,25 +24,31 @@ pub use tray_daemon::{
 };
 pub use win32_paste::{
     compute_paste_strategy, get_last_external_active_window, is_ignored_shell_class,
-    push_mru_entry, record_external_active_window, spawn_foreground_auto_paste,
-    start_external_window_tracker, stop_external_window_tracker, PasteShortcut,
-    TrackedExternalWindow, MAX_EXTERNAL_WINDOW_MRU,
+    prepare_foreground_auto_paste, push_mru_entry, record_external_active_window,
+    should_continue_paste_wait, spawn_foreground_auto_paste, start_external_window_tracker,
+    stop_external_window_tracker, PasteShortcut, TrackedExternalWindow, MAX_EXTERNAL_WINDOW_MRU,
+    MAX_FG_WAIT_MS, MAX_MODIFIER_WAIT_MS, PASTE_CHORD_HOLD_MS,
 };
 pub use window_ctl::{
     acquire_single_instance, active_hud_hotkey, apply_win32_rounded_corners,
-    arm_hotkey_suppression, bind_hud_event_sink, choose_window_position_near_cursor,
-    choose_window_position_near_cursor_scaled, clamp_win32_hwnd_to_work_area,
-    compute_clamped_physical_popup_size, ensure_win32_user_font_installed, hide_win32_hwnd,
-    hud_lifecycle_epoch, hud_lifecycle_explicit_hide, hud_lifecycle_explicit_show,
-    hud_lifecycle_is_visible, hud_lifecycle_try_blur_hide, hud_window_corner_radius_px,
+    arm_hotkey_suppression, bind_hud_event_sink, choose_window_position_centered_upper,
+    choose_window_position_clamped, choose_window_position_near_cursor,
+    clamp_win32_hwnd_to_work_area, compute_clamped_physical_popup_size,
+    ensure_win32_user_font_installed, ensure_win32_user_fonts_installed, hide_win32_hwnd,
+    hud_lifecycle_epoch,
+    hud_lifecycle_explicit_hide, hud_lifecycle_explicit_show, hud_lifecycle_is_visible,
+    hud_lifecycle_try_blur_hide, hud_position_mode, hud_window_corner_radius_px,
     init_hud_lifecycle, is_hud_always_on_top, is_win32_autostart_enabled,
     is_win32_hwnd_foreground, is_win32_hwnd_occluded_by_foreground,
     is_win32_hwnd_visible_not_iconic, is_win32_hwnd_visible_or_unbound, is_win32_vk_pressed,
-    launch_silent_windows_installer, rebind_hud_hotkey, register_hud_hwnd_and_install_guard,
-    registered_hud_hwnd, resolve_default_app_data_dir, set_hud_target_logical_size,
+    last_hud_position, launch_silent_windows_installer, prefers_reduced_motion,
+    rebind_hud_hotkey, record_last_hud_position, register_hud_hwnd_and_install_guard,
+    register_hud_hwnd_and_install_guard_themed, registered_hud_hwnd,
+    resolve_default_app_data_dir, set_hud_position_mode, set_hud_target_logical_size,
     set_win32_autostart, set_win32_hwnd_always_on_top, should_start_minimized_from_args,
-    show_win32_hwnd_near_cursor, show_win32_hwnd_near_cursor_with_topmost, trim_process_heap,
-    trim_win32_working_set, unregister_hud_hotkey, HudWindowCommand, SingleInstanceGuard,
+    show_win32_hwnd_centered, show_win32_hwnd_centered_with_topmost, trim_process_heap,
+    trim_win32_working_set, unregister_hud_hotkey, HudPositionMode, HudWindowCommand,
+    SingleInstanceGuard,
 };
 
 #[cfg(test)]
@@ -60,7 +67,7 @@ mod tests {
         compute_paste_strategy, is_ignored_shell_class, push_mru_entry, PasteShortcut,
         TrackedExternalWindow,
     };
-    use crate::window_ctl::{choose_window_position_near_cursor, should_start_minimized_from_args};
+    use crate::window_ctl::{choose_window_position_centered_upper, should_start_minimized_from_args};
 
     /// Architectural firewall: `qollect-host` must NEVER depend on ANY UI widget framework
     /// (`gpui`, `gpui-kit`, `gpui-component`, `tauri`, `webview2`, `egui`, `iced`, `slint`, `dioxus`)
@@ -117,11 +124,59 @@ mod tests {
                     check_loc_under_limit(&path);
                 } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
                     let content = std::fs::read_to_string(&path).expect("read host rs file");
-                    let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                    let loc = prod.lines().count();
+                    let mut prod_lines = 0usize;
+                    let mut in_test_tail = false;
+                    let mut test_brace_depth: usize = 0;
+                    let mut expecting_test_item = false;
+                    for (line_no, line) in content.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if !in_test_tail {
+                            if trimmed == "#[cfg(test)]" {
+                                assert!(
+                                    line.starts_with("#[cfg(test)]"),
+                                    "Inline indented #[cfg(test)] at {}:{} hides production code from LOC firewall; move #[cfg(test)] blocks to EOF",
+                                    path.display(),
+                                    line_no + 1
+                                );
+                                in_test_tail = true;
+                                expecting_test_item = true;
+                                continue;
+                            }
+                            prod_lines += 1;
+                        } else if trimmed.is_empty() || trimmed.starts_with("//") {
+                            continue;
+                        } else if test_brace_depth == 0 {
+                            if trimmed == "#[cfg(test)]" {
+                                expecting_test_item = true;
+                                continue;
+                            }
+                            if expecting_test_item && trimmed.starts_with("#[") {
+                                continue;
+                            }
+                            assert!(
+                                expecting_test_item,
+                                "Production code after #[cfg(test)] at {}:{} bypasses LOC firewall; move #[cfg(test)] blocks to EOF",
+                                path.display(),
+                                line_no + 1
+                            );
+                            let opens = line.chars().filter(|&c| c == '{').count();
+                            let closes = line.chars().filter(|&c| c == '}').count();
+                            if opens > closes {
+                                test_brace_depth = opens - closes;
+                                expecting_test_item = false;
+                            } else if trimmed.ends_with(';') || (opens > 0 && opens == closes) {
+                                expecting_test_item = false;
+                            }
+                        } else {
+                            let opens = line.chars().filter(|&c| c == '{').count();
+                            let closes = line.chars().filter(|&c| c == '}').count();
+                            test_brace_depth =
+                                test_brace_depth.saturating_add(opens).saturating_sub(closes);
+                        }
+                    }
                     assert!(
-                        loc < 1_000,
-                        "Single-file LOC limit exceeded in {}: {loc} >= 1000",
+                        prod_lines < 1_000,
+                        "Single-file LOC limit exceeded in {}: {prod_lines} >= 1000",
                         path.display()
                     );
                 }
@@ -190,35 +245,74 @@ mod tests {
     #[test]
     fn hud_lifecycle_blur_hides_in_same_epoch_and_suppresses_tray_bounce() {
         use crate::{
-            HudLifecycleState, HudTransition, BLUR_SETTLE_GRACE_MS,
-            TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS,
+            classify_deactivate_window_class, DeactivateTarget, HudLifecycleState, HudTransition,
+            BLUR_SETTLE_GRACE_MS, TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS, TRAY_TOGGLE_DEBOUNCE_MS,
         };
+        assert_eq!(BLUR_SETTLE_GRACE_MS, 260);
+        assert_eq!(TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS, 260);
+        assert_eq!(
+            classify_deactivate_window_class("Shell_TrayWnd"),
+            DeactivateTarget::TaskbarOrTray
+        );
+        assert_eq!(
+            classify_deactivate_window_class("TopLevelWindowForOverflowXamlIsland"),
+            DeactivateTarget::TaskbarOrTray
+        );
+        assert_eq!(
+            classify_deactivate_window_class("Chrome_WidgetWin_1"),
+            DeactivateTarget::ExternalApp
+        );
+
         let mut st = HudLifecycleState::new(false, 480, 560);
         assert!(matches!(
             st.on_hotkey_press(1_000, false, false, false),
             HudTransition::Show { .. }
         ));
-        st.record_os_inactive();
-        // Inside settle grace -> ignored.
+        st.record_os_inactive_for(DeactivateTarget::ExternalApp);
+        // Inside settle grace (260ms) -> ignored.
         assert_eq!(
             st.on_blur(1_000 + BLUR_SETTLE_GRACE_MS - 10, false),
             HudTransition::Noop
         );
-        // Blocked by modal/settings -> ignored.
+        // While dragging/resizing (WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE) -> ignored.
+        st.set_in_size_move(true);
+        assert_eq!(st.on_blur(1_400, false), HudTransition::Noop);
+        st.set_in_size_move(false);
+        // Deactivation caused by our own tray context menu helper -> never hides open HUD.
+        st.record_os_inactive_for(DeactivateTarget::OwnTrayHelper);
+        assert_eq!(st.on_blur(1_450, false), HudTransition::Noop);
+        assert!(st.visible);
+        // External app blur past grace -> hides WITHOUT arming taskbar tray bounce suppress!
+        st.record_os_inactive_for(DeactivateTarget::ExternalApp);
+        assert!(matches!(
+            st.on_blur(1_500, false),
+            HudTransition::Hide { .. }
+        ));
+        assert_eq!(st.last_blur_hide_ms, 0);
+        assert!(matches!(
+            st.on_tray_toggle(1_550, false),
+            HudTransition::Show { .. }
+        ));
+
+        // Taskbar/tray blur past grace -> suppresses the single paired bounce click, then lets
+        // an immediate retry open without a stacked 730ms dead zone.
+        st.record_os_inactive_for(DeactivateTarget::TaskbarOrTray);
         assert_eq!(st.on_blur(2_000, true), HudTransition::Noop);
-        // Valid same-epoch blur after grace -> hides.
         assert!(matches!(st.on_blur(2_000, false), HudTransition::Hide { .. }));
         assert!(!st.visible);
-        // Tray click immediately following blur-hide is suppressed as a bounce.
         assert_eq!(
             st.on_tray_toggle(2_000 + TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS, false),
             HudTransition::Noop
         );
-        // Tray click after suppress window opens normally.
         assert!(matches!(
-            st.on_tray_toggle(2_000 + TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS + 1, false),
+            st.on_tray_toggle(2_000 + TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS + 10, false),
             HudTransition::Show { .. }
         ));
+        // Rapid double-click on tray itself is debounced cleanly.
+        assert_eq!(
+            st.on_tray_toggle(2_000 + TRAY_CLICK_AFTER_BLUR_SUPPRESS_MS + TRAY_TOGGLE_DEBOUNCE_MS - 10, true),
+            HudTransition::Noop
+        );
     }
 
     #[test]
@@ -230,7 +324,7 @@ mod tests {
             st.on_hotkey_press(1_000, false, false, false),
             HudTransition::Show { .. }
         ));
-        // Outside 450ms grace, non-pinned & occluded by another window -> raise (Show)!
+        // Outside 450ms grace, non-pinned & unfocused -> raise & focus (Show)!
         assert!(matches!(
             st.on_hotkey_press(2_000, true, false, true),
             HudTransition::Show { .. }
@@ -240,14 +334,19 @@ mod tests {
             st.on_hotkey_press(2_600, true, true, false),
             HudTransition::Hide { .. }
         ));
-        // Pinned HUD visible & occluded -> Hide (never raises endlessly).
+        // Pinned HUD visible & unfocused (even if not occluded) -> raise & focus first!
         assert!(matches!(
             st.on_hotkey_press(3_200, false, false, false),
             HudTransition::Show { .. }
         ));
         st.set_always_on_top(true);
         assert!(matches!(
-            st.on_hotkey_press(4_200, true, false, true),
+            st.on_hotkey_press(4_200, true, false, false),
+            HudTransition::Show { .. }
+        ));
+        // Once pinned HUD is foreground, pressing Alt+X hides it cleanly.
+        assert!(matches!(
+            st.on_hotkey_press(4_900, true, true, false),
             HudTransition::Hide { .. }
         ));
         // Win+D minimized recovery: logical visible=true, os_visible_not_iconic=false -> Show!
@@ -308,7 +407,15 @@ mod tests {
         assert!(parse_global_hotkey("Alt+X+Y").is_err());
         assert!(parse_global_hotkey("Alt+Tab").is_err());
         assert!(parse_global_hotkey("Alt+F4").is_err());
+        assert!(parse_global_hotkey("Alt+Space").is_err());
         assert!(parse_global_hotkey("Win+L").is_err());
+        assert!(parse_global_hotkey("Win+V").is_err());
+        assert!(parse_global_hotkey("Ctrl+C").is_err());
+        assert!(parse_global_hotkey("Ctrl+V").is_err());
+        assert!(parse_global_hotkey("Ctrl+X").is_err());
+        assert!(parse_global_hotkey("Ctrl+Z").is_err());
+        assert!(parse_global_hotkey("Ctrl+A").is_err());
+        assert!(parse_global_hotkey("Ctrl+S").is_err());
         assert!(parse_global_hotkey("Ctrl+Alt+Delete").is_err());
 
         assert!(resolve_startup_hotkey(false, "Alt+X").is_none());
@@ -364,20 +471,20 @@ mod tests {
             decide_hotkey_toggle(1000, 500, 0, true, true, false, false),
             HotkeyToggleDecision::HideHud
         );
-        // 3. Visible, SetForegroundWindow failed, not occluded -> Hide
+        // 3. Visible, non-foreground, not occluded, outside grace -> raise & focus (Show)
         assert_eq!(
             decide_hotkey_toggle(1000, 500, 0, true, false, false, false),
-            HotkeyToggleDecision::HideHud
+            HotkeyToggleDecision::ShowHud
         );
-        // 4. Rapid second press inside 450ms show grace (even if temporarily occluded) -> Hide
+        // 4. Rapid second press inside 450ms show grace (even if not yet foreground) -> Hide
         assert_eq!(
             decide_hotkey_toggle(1300, 1000, 1000, true, false, false, true),
             HotkeyToggleDecision::HideHud
         );
-        // 5. Pinned (always on top) non-foreground -> Hide
+        // 5. Pinned (always on top) non-foreground outside grace -> raise & focus (Show)
         assert_eq!(
             decide_hotkey_toggle(2000, 1000, 0, true, false, true, true),
-            HotkeyToggleDecision::HideHud
+            HotkeyToggleDecision::ShowHud
         );
         // 6. Non-pinned, visible, occluded by another foreground window, outside grace -> Show
         assert_eq!(
@@ -397,9 +504,8 @@ mod tests {
         assert!(should_start_minimized_from_args(["--tray"]));
         assert!(!should_start_minimized_from_args(["--open"]));
 
-        let (x, y) = choose_window_position_near_cursor(500, 400, 360, 500, 0, 0, 1920, 1080);
-        assert!((0..=1560).contains(&x));
-        assert!((0..=580).contains(&y));
+        let (x, y) = choose_window_position_centered_upper(436, 548, 0, 0, 1920, 1040);
+        assert_eq!((x, y), (742, 157));
 
         assert!(is_ignored_shell_class("Shell_TrayWnd"));
         assert!(is_ignored_shell_class("XamlExplorerHostIslandWindow"));
@@ -407,19 +513,36 @@ mod tests {
 
         assert_eq!(
             compute_paste_strategy(Some("WindowsTerminal.exe")),
-            (80, PasteShortcut::CtrlShiftV)
+            (35, PasteShortcut::CtrlShiftV)
         );
         assert_eq!(
             compute_paste_strategy(Some("putty.exe")),
-            (75, PasteShortcut::ShiftInsert)
+            (35, PasteShortcut::ShiftInsert)
         );
         assert_eq!(
             compute_paste_strategy(Some("mstsc.exe")),
-            (220, PasteShortcut::CtrlV)
+            (120, PasteShortcut::CtrlV)
         );
         assert_eq!(
             compute_paste_strategy(Some("Code.exe")),
-            (95, PasteShortcut::CtrlV)
+            (45, PasteShortcut::CtrlV)
+        );
+        for exe in [
+            "idea64.exe",
+            "rustrover64.exe",
+            "qq.exe",
+            "wps.exe",
+            "zed.exe",
+        ] {
+            assert_eq!(
+                compute_paste_strategy(Some(exe)),
+                (45, PasteShortcut::CtrlV),
+                "expected heavy renderer strategy for {exe}"
+            );
+        }
+        assert_eq!(
+            compute_paste_strategy(Some("notepad.exe")),
+            (25, PasteShortcut::CtrlV)
         );
 
         let mut mru = Vec::new();
@@ -454,6 +577,32 @@ mod tests {
     }
 
     #[test]
+    fn paste_wait_overlaps_modifier_release_with_post_foreground_settle_and_caps_safely() {
+        use crate::{should_continue_paste_wait, MAX_MODIFIER_WAIT_MS};
+
+        // Before settle margin elapses: always keep waiting regardless of modifier state.
+        assert!(should_continue_paste_wait(0, 45, false, MAX_MODIFIER_WAIT_MS));
+        assert!(should_continue_paste_wait(44, 45, true, MAX_MODIFIER_WAIT_MS));
+        // Once settle margin elapsed: proceed immediately if modifiers are released.
+        assert!(!should_continue_paste_wait(45, 45, false, MAX_MODIFIER_WAIT_MS));
+        // Still holding a modifier after settle margin: keep waiting until cap.
+        assert!(should_continue_paste_wait(120, 45, true, MAX_MODIFIER_WAIT_MS));
+        assert!(should_continue_paste_wait(
+            MAX_MODIFIER_WAIT_MS - 1,
+            45,
+            true,
+            MAX_MODIFIER_WAIT_MS
+        ));
+        // Hard cap prevents stalling past MAX_MODIFIER_WAIT_MS even if modifier stays held.
+        assert!(!should_continue_paste_wait(
+            MAX_MODIFIER_WAIT_MS,
+            45,
+            true,
+            MAX_MODIFIER_WAIT_MS
+        ));
+    }
+
+    #[test]
     fn hotkey_suppression_state_machine_blocks_chord_until_keyup_drain_and_caps_safely() {
         use crate::hotkey::{
             HotkeySuppressionState, HOTKEY_POST_KEYUP_DRAIN_MS, HOTKEY_SUPPRESS_MAX_MS,
@@ -485,6 +634,27 @@ mod tests {
         st.arm(0x58, 3000);
         assert!(st.should_suppress(3000 + HOTKEY_SUPPRESS_MAX_MS, true));
         assert!(!st.should_suppress(3000 + HOTKEY_SUPPRESS_MAX_MS + 1, true));
+
+        // Keydown suppression blocks repeats and IME VK_PROCESSKEY while trigger key is held,
+        // keeps tail drain alive on modifier keys, and immediately disarms on a fresh search key.
+        const VK_PROCESSKEY: u32 = 0xE5;
+        const VK_A: u32 = 0x41;
+        const VK_MENU: u32 = 0x12;
+        st.arm(0x58, 4000);
+        assert!(st.should_suppress_key_down(0x58, false, false, 4020, true));
+        assert!(st.should_suppress_key_down(VK_PROCESSKEY, true, false, 4030, true));
+        assert!(!st.should_suppress_key_down(VK_MENU, false, true, 4040, false));
+        assert!(st.should_suppress(4045, false));
+        assert!(!st.should_suppress_key_down(VK_A, false, false, 4050, false));
+        assert!(!st.should_suppress(4051, false));
+        // Rapidly typing the trigger key itself (e.g. 'x' for 'xiao') after release must NOT be swallowed.
+        st.arm(0x58, 4500);
+        st.on_key_up(0x58, 4510);
+        assert!(!st.should_suppress_key_down(0x58, false, false, 4520, false));
+        st.arm(0x58, 5000);
+        st.on_key_up(0x58, 5010);
+        assert!(!st.should_suppress_key_down(VK_PROCESSKEY, true, false, 5020, false));
+        assert!(!st.should_suppress(5021, false));
     }
 
     #[test]
@@ -524,10 +694,8 @@ mod tests {
     }
 
     #[test]
-    fn heterogeneous_dpi_popup_sizing_clamps_to_work_area_and_scales_gap_and_avoid_rect() {
-        use crate::window_ctl::{
-            choose_window_position_near_cursor_scaled, compute_clamped_physical_popup_size,
-        };
+    fn centered_upper_positioning_handles_dpi_portrait_negative_monitor_and_oversize() {
+        use crate::window_ctl::compute_clamped_physical_popup_size;
 
         // 200% DPI on a compact 1280x720 work area: 760x560 logical -> 1520x1120 raw -> clamped to 1280x720.
         let (pw, ph) = compute_clamped_physical_popup_size(760, 560, 2.0, 1280, 720);
@@ -537,18 +705,45 @@ mod tests {
         let (pw2, ph2) = compute_clamped_physical_popup_size(400, 520, 1.5, 2560, 1400);
         assert_eq!((pw2, ph2), (600, 780));
 
-        // Secondary monitor with negative coordinates at 200% DPI: gap scales to 36px,
-        // and final rect remains strictly inside the monitor's work area.
-        let (scr_x, scr_y, scr_w, scr_h) = (-3840, 0, 3840, 2080);
-        let (cx, cy) = (-2000, 1000);
-        let (x, y) = choose_window_position_near_cursor_scaled(
-            cx, cy, 720, 960, scr_x, scr_y, scr_w, scr_h, 2.0,
+        // 1080p@100% Normal (436x548) and Mini (316x398) -> centered X, 32% free-height Y.
+        assert_eq!(
+            choose_window_position_centered_upper(436, 548, 0, 0, 1920, 1040),
+            (742, 157)
         );
-        assert!(x >= scr_x && x + 720 <= scr_x + scr_w);
-        assert!(y >= scr_y && y + 960 <= scr_y + scr_h);
-        // At 200% scale, gap = 36px and avoid_rect is 600x168 around cursor, so the candidate
-        // placed to the right or left must clear the cursor by at least 36px horizontally.
-        assert!((x - cx).abs() >= 36);
+        assert_eq!(
+            choose_window_position_centered_upper(316, 398, 0, 0, 1920, 1040),
+            (802, 205)
+        );
+
+        // 1080p@150% (654x822) and 2K@150% (654x822) -> strictly on-screen, top margin < bottom margin.
+        let (x_1080_150, y_1080_150) =
+            choose_window_position_centered_upper(654, 822, 0, 0, 1920, 1020);
+        assert_eq!((x_1080_150, y_1080_150), (633, 63));
+        assert!(y_1080_150 < 1020 - 822 - y_1080_150);
+
+        let (x_2k_150, y_2k_150) =
+            choose_window_position_centered_upper(654, 822, 0, 0, 2560, 1380);
+        assert_eq!((x_2k_150, y_2k_150), (953, 178));
+        assert!(y_2k_150 < 1380 - 822 - y_2k_150);
+
+        // Portrait (1080x1880).
+        let (x_port, y_port) =
+            choose_window_position_centered_upper(436, 548, 0, 0, 1080, 1880);
+        assert_eq!((x_port, y_port), (322, 426));
+
+        // Secondary monitor with negative coordinates (-3840, 0, 3840, 2080).
+        let (scr_x, scr_y, scr_w, scr_h) = (-3840, 0, 3840, 2080);
+        let (xn, yn) =
+            choose_window_position_centered_upper(720, 960, scr_x, scr_y, scr_w, scr_h);
+        assert_eq!((xn, yn), (scr_x + (scr_w - 720) / 2, ((scr_h - 960) as i64 * 32 / 100) as i32));
+        assert!(xn >= scr_x && xn + 720 <= scr_x + scr_w);
+        assert!(yn >= scr_y && yn + 960 <= scr_y + scr_h);
+
+        // Oversized window clamps cleanly to (scr_x, scr_y).
+        assert_eq!(
+            choose_window_position_centered_upper(2000, 1200, -1920, 40, 1920, 1040),
+            (-1920, 40)
+        );
     }
 
     #[test]
@@ -658,5 +853,30 @@ mod tests {
                 assert!(!lbl.trim().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn tray_sync_tracks_initial_state_and_formats_pause_balloons() {
+        let daemon = TrayDaemonHandle::headless_for_test(None, TrayMenuSnapshot::default());
+        assert!(!daemon.has_synced_once());
+        daemon.sync_tray_state(TrayMenuSnapshot {
+            is_paused: true,
+            ..TrayMenuSnapshot::default()
+        });
+        assert!(daemon.has_synced_once());
+        assert!(daemon.current_menu_snapshot().is_paused);
+        assert!(crate::tray_daemon::tray_pause_balloon_message(true, true).contains("已暂停"));
+        assert!(crate::tray_daemon::tray_pause_balloon_message(true, false).contains("已恢复"));
+        assert!(crate::tray_daemon::tray_pause_balloon_message(false, true).contains("paused"));
+        assert!(crate::tray_daemon::tray_pause_balloon_message(false, false).contains("resumed"));
+    }
+
+    #[test]
+    fn auto_paste_generation_supersedes_prior_in_flight_workers() {
+        let g1 = crate::win32_paste::next_auto_paste_generation();
+        assert!(crate::win32_paste::is_auto_paste_generation_current(g1));
+        let g2 = crate::win32_paste::next_auto_paste_generation();
+        assert!(!crate::win32_paste::is_auto_paste_generation_current(g1));
+        assert!(crate::win32_paste::is_auto_paste_generation_current(g2));
     }
 }

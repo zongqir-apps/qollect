@@ -27,10 +27,25 @@ pub const TEXT_META: f32 = 11.0;
 pub const TEXT_CONTROL: f32 = 12.0;
 pub const TEXT_BODY: f32 = 13.0;
 
-pub const ANIM_FAST_MS: u64 = 75;
-pub const ANIM_DRAWER_MS: u64 = 90;
-pub const ANIM_FLASH_MS: u64 = 110;
-pub const ANIM_NEW_CARD_MS: u64 = 160;
+pub const ANIM_FAST_MS: u64 = 120;
+pub const ANIM_DRAWER_MS: u64 = 140;
+pub const ANIM_FLASH_MS: u64 = 150;
+pub const ANIM_NEW_CARD_MS: u64 = 180;
+
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_reduced_motion(enabled: bool) {
+    REDUCED_MOTION.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn anim_duration(base_ms: u64) -> std::time::Duration {
+    if REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+        std::time::Duration::from_millis(1)
+    } else {
+        std::time::Duration::from_millis(base_ms)
+    }
+}
 
 const BUNDLED_FONT_SPECS: &[(&str, &str)] = &[
     ("AlibabaPuHuiTi-3-Regular.ttf", "Alibaba PuHuiTi 3.0 55 Regular (TrueType)"),
@@ -52,18 +67,28 @@ fn font_candidate_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+static RESOLVED_APP_FONTS: parking_lot::RwLock<Option<(Option<SharedString>, Option<SharedString>)>> =
+    parking_lot::RwLock::new(None);
+
 /// Register PuHuiTi 3 TTFs into Windows' per-user OS font collection BEFORE GPUI initializes
 /// DirectWrite, enabling zero-heap-copy OS file-backed font mapping (saves ~35 MB Private Memory).
 pub fn pre_register_os_fonts() {
     for dir in font_candidate_dirs() {
-        let mut installed_any = false;
-        for (file_name, reg_display_name) in BUNDLED_FONT_SPECS {
-            let path = dir.join(file_name);
-            if path.is_file() && qollect_host::ensure_win32_user_font_installed(&path, reg_display_name) {
-                installed_any = true;
-            }
+        let specs: Vec<(PathBuf, &str)> = BUNDLED_FONT_SPECS
+            .iter()
+            .filter_map(|&(file_name, reg_display_name)| {
+                let path = dir.join(file_name);
+                path.is_file().then_some((path, reg_display_name))
+            })
+            .collect();
+        if specs.is_empty() {
+            continue;
         }
-        if installed_any { break; }
+        let refs: Vec<(&std::path::Path, &str)> =
+            specs.iter().map(|(p, name)| (p.as_path(), *name)).collect();
+        if qollect_host::ensure_win32_user_fonts_installed(&refs) {
+            break;
+        }
     }
 }
 
@@ -79,23 +104,26 @@ pub fn rgba_alpha(rgb_hex: u32, alpha: f32) -> Hsla {
     rgba((rgb_hex << 8) | ((alpha.clamp(0.0, 1.0) * 255.0).round() as u32 & 0xFF)).into()
 }
 
-/// Prefer OS-mapped fonts (0 bytes private heap copy); fall back to loading bundled weights.
-pub fn register_bundled_fonts(cx: &mut App) {
-    let has_puhuiti = resolve_puhuiti_family(cx).is_some();
-    let has_jbmono = cx.text_system().all_font_names().iter().any(|n| n == "JetBrains Mono");
-    if has_puhuiti && has_jbmono { return; }
-    for dir in font_candidate_dirs() {
-        let mut fonts = Vec::new();
-        for (idx, (file_name, _)) in BUNDLED_FONT_SPECS.iter().enumerate() {
-            if (idx < 2 && has_puhuiti) || (idx >= 2 && has_jbmono) { continue; }
-            if let Ok(bytes) = std::fs::read(dir.join(file_name)) && !bytes.is_empty() { fonts.push(Cow::Owned(bytes)); }
+pub(crate) fn find_puhuiti_in(names: &[String]) -> Option<SharedString> {
+    for preferred in [
+        "Alibaba PuHuiTi 3.0",
+        qollect_presenter::i18n_patterns::FONT_PUHUITI_CN_ALIAS,
+    ] {
+        if names.iter().any(|n| n == preferred) {
+            return Some(SharedString::from(preferred));
         }
-        if !fonts.is_empty() { let _ = cx.text_system().add_fonts(fonts); return; }
     }
+    names
+        .iter()
+        .find(|n| {
+            n.contains("PuHuiTi")
+                || n.contains(qollect_presenter::i18n_patterns::FONT_PUHUITI_CN_SUBSTR)
+        })
+        .cloned()
+        .map(SharedString::from)
 }
 
-fn resolve_code_font_family(cx: &App) -> Option<SharedString> {
-    let names = cx.text_system().all_font_names();
+pub(crate) fn find_code_font_in(names: &[String]) -> Option<SharedString> {
     for preferred in [
         "JetBrains Mono",
         "Cascadia Mono",
@@ -110,18 +138,51 @@ fn resolve_code_font_family(cx: &App) -> Option<SharedString> {
     None
 }
 
-/// Resolve the active Alibaba PuHuiTi 3.0 family name if registered on this platform.
-fn resolve_puhuiti_family(cx: &App) -> Option<SharedString> {
+fn resolved_app_fonts(cx: &App) -> (Option<SharedString>, Option<SharedString>) {
+    if let Some(cached) = RESOLVED_APP_FONTS.read().clone() {
+        return cached;
+    }
     let names = cx.text_system().all_font_names();
-    for preferred in ["Alibaba PuHuiTi 3.0", qollect_presenter::i18n_patterns::FONT_PUHUITI_CN_ALIAS] {
-        if names.iter().any(|n| n == preferred) {
-            return Some(SharedString::from(preferred));
+    let pair = (find_puhuiti_in(&names), find_code_font_in(&names));
+    *RESOLVED_APP_FONTS.write() = Some(pair.clone());
+    pair
+}
+
+/// Prefer OS-mapped fonts (0 bytes private heap copy); fall back to loading bundled weights.
+pub fn register_bundled_fonts(cx: &mut App) {
+    let names = cx.text_system().all_font_names();
+    let has_puhuiti = find_puhuiti_in(&names).is_some();
+    let has_jbmono = names.iter().any(|n| n == "JetBrains Mono");
+    let mut loaded_any = false;
+    if !(has_puhuiti && has_jbmono) {
+        for dir in font_candidate_dirs() {
+            let mut fonts = Vec::new();
+            for (idx, (file_name, _)) in BUNDLED_FONT_SPECS.iter().enumerate() {
+                if (idx < 2 && has_puhuiti) || (idx >= 2 && has_jbmono) {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(dir.join(file_name))
+                    && !bytes.is_empty()
+                {
+                    fonts.push(Cow::Owned(bytes));
+                }
+            }
+            if !fonts.is_empty() {
+                let _ = cx.text_system().add_fonts(fonts);
+                loaded_any = true;
+                break;
+            }
         }
     }
-    names
-        .into_iter()
-        .find(|n| n.contains("PuHuiTi") || n.contains(qollect_presenter::i18n_patterns::FONT_PUHUITI_CN_SUBSTR))
-        .map(SharedString::from)
+    let final_names = if loaded_any {
+        cx.text_system().all_font_names()
+    } else {
+        names
+    };
+    *RESOLVED_APP_FONTS.write() = Some((
+        find_puhuiti_in(&final_names),
+        find_code_font_in(&final_names),
+    ));
 }
 
 /// Apply user-selected `theme_mode` (`"light"` | `"dark"` | `"system"`) live across all GPUI windows.
@@ -140,8 +201,7 @@ pub fn apply_theme_mode(mode: &str, mut window: Option<&mut Window>, cx: &mut Ap
 
 /// Calibrate `gpui-component` global Theme tokens to match Qollect's bright minimalist aesthetic.
 pub fn apply_macos_theme_overrides(cx: &mut App) {
-    let puhuiti = resolve_puhuiti_family(cx);
-    let code_font = resolve_code_font_family(cx);
+    let (puhuiti, code_font) = resolved_app_fonts(cx);
     Theme::update(cx, |theme| {
         if let Some(family) = puhuiti {
             theme.font_family = family;
@@ -152,7 +212,7 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
         let (fg_rgb, muted_rgb, pri, sec, dan, ring_a, border_a, input_a, sel_a) = if theme.is_dark() {
             (0xECECF0, 0x92929D, (0x0A84FF, 0x409CFF, 0x0071E3), (0xFFFFFF, 0.07, 0.11, 0.15), (0xFF453A, 0xFF6961, 0xD70015), 0.38, 0.08, 0.10, 0.28)
         } else {
-            (0x36363C, 0x6B6B75, (0x007AFF, 0x0066D6, 0x0055B3), (0x000000, 0.042, 0.075, 0.11), (0xDC2626, 0xB91C1C, 0x991B1B), 0.25, 0.065, 0.075, 0.16)
+            (0x36363C, 0x6E6E78, (0x007AFF, 0x0066D6, 0x0055B3), (0x000000, 0.04, 0.07, 0.10), (0xDC2626, 0xB91C1C, 0x991B1B), 0.25, 0.055, 0.065, 0.15)
         };
         let (fg, white) = (rgba_alpha(fg_rgb, 1.0), rgba_alpha(0xFFFFFF, 1.0));
         let (p, ph, pa) = (rgba_alpha(pri.0, 1.0), rgba_alpha(pri.1, 1.0), rgba_alpha(pri.2, 1.0));
@@ -261,9 +321,9 @@ impl MacHudPalette {
         let g = raw_glass_opacity.clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
         if is_dark {
             // Strict dark luminance progression: L0 (#17171A) < L1 (#202024) < L2 (#26262B)
-            let win_a = (0.65 + g * 0.35).clamp(0.78, 0.98);
-            let card_a = (0.55 + g * 0.41).clamp(0.71, 0.96);
-            let drawer_a = (0.72 + g * 0.28).clamp(0.83, 1.0);
+            let win_a = (0.90 + g * 0.10).clamp(0.94, 1.0);
+            let card_a = (0.86 + g * 0.14).clamp(0.91, 1.0);
+            let drawer_a = (0.92 + g * 0.08).clamp(0.95, 1.0);
             Self {
                 is_dark: true,
                 window_bg: rgba_alpha(0x17171A, win_a),
@@ -298,41 +358,42 @@ impl MacHudPalette {
                 card_shadow: rgba_alpha(0x000000, 0.22),
             }
         } else {
-            let win_a = (0.76 + g * 0.24).clamp(0.85, 0.99);
-            let drawer_a = (0.65 + g * 0.35).clamp(0.80, 1.0);
-            let card_a = (0.45 + g * 0.53).clamp(0.68, 0.98);
+            // Keep light surfaces crisp and opaque without OS blur to prevent background text ghosting.
+            let win_a = (0.95 + g * 0.05).clamp(0.97, 1.0);
+            let drawer_a = (0.96 + g * 0.04).clamp(0.98, 1.0);
+            let card_a = (0.94 + g * 0.06).clamp(0.96, 1.0);
             Self {
                 is_dark: false,
-                window_bg: rgba_alpha(0xF6F6F8, win_a),
+                window_bg: rgba_alpha(0xF2F2F5, win_a),
                 window_border: rgba_alpha(0x000000, 0.11),
                 drawer_bg: rgba_alpha(0xFFFFFF, drawer_a),
-                input_bg: rgba_alpha(0xFFFFFF, (0.72 + g * 0.26).clamp(0.82, 0.98)),
-                input_border: rgba_alpha(0x000000, 0.075),
+                input_bg: rgba_alpha(0xFFFFFF, (0.94 + g * 0.06).clamp(0.96, 1.0)),
+                input_border: rgba_alpha(0x000000, 0.065),
                 hairline: rgba_alpha(0x000000, 0.065),
-                icon_circle_bg: rgba_alpha(0x000000, 0.04),
-                icon_muted: rgba_alpha(0x86868F, 1.0),
-                row_hover_bg: rgba_alpha(0x000000, 0.032),
-                row_focused_bg: rgba_alpha(0x007AFF, 0.065),
-                row_selected_bg: rgba_alpha(0x007AFF, 0.13),
+                icon_circle_bg: rgba_alpha(0x000000, 0.036),
+                icon_muted: rgba_alpha(0x74747E, 1.0),
+                row_hover_bg: rgba_alpha(0x000000, 0.028),
+                row_focused_bg: rgba_alpha(0x007AFF, 0.06),
+                row_selected_bg: rgba_alpha(0x007AFF, 0.12),
                 collection_card_bg: rgba_alpha(0xFFFFFF, card_a),
-                collection_card_border: rgba_alpha(0x000000, 0.085),
-                hover_pill_bg: rgba_alpha(0x000000, 0.048),
+                collection_card_border: rgba_alpha(0x000000, 0.075),
+                hover_pill_bg: rgba_alpha(0x000000, 0.045),
                 chip_bg: rgba_alpha(0x000000, 0.042),
                 accent: rgba_alpha(0x007AFF, 1.0),
                 accent_soft_bg: rgba_alpha(0x007AFF, 0.085),
                 favorite_gold: rgba_alpha(0xD97706, 1.0),
                 favorite_soft_bg: rgba_alpha(0xF59E0B, 0.11),
-                favorite_row_bg: rgba_alpha(0xF59E0B, 0.055),
-                favorite_row_border: rgba_alpha(0xF59E0B, 0.12),
+                favorite_row_bg: rgba_alpha(0xF59E0B, 0.05),
+                favorite_row_border: rgba_alpha(0xF59E0B, 0.11),
                 danger_hover_bg: rgba_alpha(0xFF3B30, 0.10),
                 danger_fg: rgba_alpha(0xDC2626, 1.0),
                 text_primary: rgba_alpha(0x36363C, 1.0),
-                text_secondary: rgba_alpha(0x575760, 1.0),
-                text_tertiary: rgba_alpha(0x6B6B75, 1.0),
+                text_secondary: rgba_alpha(0x5C5C66, 1.0),
+                text_tertiary: rgba_alpha(0x6E6E78, 1.0),
                 text_on_accent: rgba_alpha(0xFFFFFF, 1.0),
-                drawer_shadow_main: rgba_alpha(0x000000, 0.10),
-                drawer_shadow_edge: rgba_alpha(0x000000, 0.05),
-                card_shadow: rgba_alpha(0x000000, 0.04),
+                drawer_shadow_main: rgba_alpha(0x000000, 0.09),
+                drawer_shadow_edge: rgba_alpha(0x000000, 0.04),
+                card_shadow: rgba_alpha(0x000000, 0.035),
             }
         }
     }
@@ -340,6 +401,15 @@ impl MacHudPalette {
     pub fn type_icon_name(item_type: &str, code_language: Option<&str>) -> &'static str {
         if code_language.is_some() { return "braces"; }
         match item_type { "image" => "image", "link" => "link", "file" => "file", _ => "type" }
+    }
+
+    pub fn card_type_icon_name(card: &qollect_presenter::CardViewModel) -> &'static str {
+        if card.item_type == "file"
+            && let Some(ref f) = card.file_summary
+        {
+            return qollect_presenter::file_icon_for_ext(f.primary_ext.as_deref(), f.primary_is_dir);
+        }
+        Self::type_icon_name(&card.item_type, card.code_language.as_deref())
     }
 
     pub fn type_display_label(item_type: &str, code_language: Option<&str>, locale: qollect_presenter::Locale) -> &'static str {
@@ -353,7 +423,7 @@ impl MacHudPalette {
     pub fn field_surface_bg(&self) -> Hsla { if self.is_dark { self.input_bg } else { rgba_alpha(0x000000, 0.024) } }
     pub fn surface_inset_bg(&self) -> Hsla { if self.is_dark { self.input_bg } else { rgba_alpha(0x000000, 0.032) } }
     pub fn search_highlight_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.28) } else { rgba_alpha(0x007AFF, 0.16) } }
-    pub fn date_divider_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x8E8E96, 0.85) } else { rgba_alpha(0x6E6E77, 0.82) } }
+    pub fn date_divider_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x8E8E96, 0.85) } else { rgba_alpha(0x6E6E78, 0.92) } }
     pub fn modal_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.46 } else { 0.20 }) }
     pub fn drawer_strip_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.38 } else { 0.18 }) }
     pub fn segmented_active_bg(&self) -> Hsla { rgba_alpha(if self.is_dark { 0x32323A } else { 0xFFFFFF }, 1.0) }
@@ -368,7 +438,7 @@ impl MacHudPalette {
     pub fn toast_action_bg(&self, hovered: bool) -> Hsla { rgba_alpha(0xFFFFFF, if hovered { 0.28 } else { 0.16 }) }
     pub fn qr_surface_bg(&self) -> Hsla { rgba_alpha(0xFFFFFF, 1.0) }
     /// Opaque L0 neutral shell for the QuickNote overlay (no bleed-through ghosting).
-    pub fn quick_note_shell_bg(&self) -> Hsla { rgba_alpha(if self.is_dark { 0x17171A } else { 0xF6F6F8 }, 0.99) }
+    pub fn quick_note_shell_bg(&self) -> Hsla { rgba_alpha(if self.is_dark { 0x17171A } else { 0xF2F2F5 }, 1.0) }
     /// Opaque L1 editor card surface with subtle mineral paper tint; text stays 100% neutral.
     pub fn quick_note_editor_bg(&self, bg_id: Option<&str>) -> Hsla {
         let base = if self.is_dark { 0x202024 } else { 0xFFFFFF };
@@ -393,6 +463,15 @@ impl MacHudPalette {
             BoxShadow::new(px(-1.), px(0.), self.drawer_shadow_edge).blur_radius(px(2.)),
             BoxShadow::new(px(0.), px(1.), rim).inset(),
         ]
+    }
+
+    pub fn peek_card_shadows(&self) -> Vec<BoxShadow> {
+        let (main, edge, rim) = if self.is_dark {
+            (rgba_alpha(0x000000, 0.50), rgba_alpha(0x000000, 0.26), rgba_alpha(0xFFFFFF, 0.12))
+        } else {
+            (rgba_alpha(0x000000, 0.13), rgba_alpha(0x000000, 0.06), rgba_alpha(0xFFFFFF, 0.85))
+        };
+        vec![BoxShadow::new(px(0.), px(10.), main).blur_radius(px(26.)), BoxShadow::new(px(0.), px(2.), edge).blur_radius(px(6.)), BoxShadow::new(px(0.), px(1.), rim).inset()]
     }
 
     pub fn window_rim_shadows(&self) -> Vec<BoxShadow> {
@@ -442,7 +521,7 @@ pub fn light_syntax_highlight_style(name: &str) -> Option<HighlightStyle> {
     let (color, font_style) = match name {
         "property" => (0x36363C, None), "string" => (0x2E7D5B, None), "number" => (0x2B6CB0, None),
         "boolean" | "constant" => (0x9A5B25, None), "keyword" | "tag" => (0x6D5BD0, None),
-        "attribute" | "variable" => (0x475569, None), "comment" => (0x86868F, Some(FontStyle::Italic)),
+        "attribute" | "variable" => (0x526074, None), "comment" => (0x6E6E78, Some(FontStyle::Italic)),
         _ => return None,
     };
     Some(HighlightStyle { color: Some(rgba_alpha(color, 1.0)), font_style, ..Default::default() })

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -255,5 +256,57 @@ func TestMultiHeaderXFFAndPruneRemovesEmptyDirs(t *testing.T) {
 	c.pruneOldDays(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
 	if _, err := os.Stat(tmpDir + "/events/2020"); !os.IsNotExist(err) {
 		t.Fatalf("expected empty expired directory 2020 to be removed, stat err=%v", err)
+	}
+}
+
+func TestLoadConfigRejectsPreviewExceedingMaxTextChars(t *testing.T) {
+	t.Setenv("QOLLECT_TOKEN", "valid-production-token-123456")
+	t.Setenv("QOLLECT_MAX_TEXT_CHARS", "300")
+	t.Setenv("QOLLECT_PREVIEW_CHARS", "500")
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "QOLLECT_PREVIEW_CHARS") {
+		t.Fatalf("expected error when preview chars exceed max text chars, got %v", err)
+	}
+}
+
+func TestHandleEventRejectsTrailingJSONGarbage(t *testing.T) {
+	c := newCollector(config{
+		Token:        "secret-token-12345678",
+		DataDir:      t.TempDir(),
+		MaxTextChars: 200,
+		PreviewChars: 50,
+		Location:     time.UTC,
+	})
+	body := `{"event_id":"e1","content_type":"text","content":"ok"}{"extra":true}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/clipboard-events", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret-token-12345678")
+	rec := httptest.NewRecorder()
+	c.handleEvent(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON garbage, got %d", rec.Code)
+	}
+}
+
+func TestRateLimitFullTableFailsClosedAndRecoversAfterCooldown(t *testing.T) {
+	c := newCollector(config{Token: "secret-token-12345678"})
+	base := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+
+	c.rateMu.Lock()
+	for i := 0; i < maxTrackedRateIPs; i++ {
+		c.rate[fmt.Sprintf("198.51.%d.%d", i/256, i%256)] = []time.Time{base}
+	}
+	c.lastRatePrune = base
+	c.rateMu.Unlock()
+
+	// Unknown IP fails closed in O(1) while table is saturated inside cooldown.
+	if c.allowRequestAt("203.0.113.200", base.Add(time.Second)) {
+		t.Fatal("expected unknown IP to fail closed when rate table is full")
+	}
+	// Existing tracked IP is still served without eviction.
+	if !c.allowRequestAt("198.51.0.0", base.Add(time.Second)) {
+		t.Fatal("expected already-tracked legitimate IP to remain allowed")
+	}
+	// Once prior entries expire and cooldown elapses, table prunes and accepts new IPs again.
+	if !c.allowRequestAt("203.0.113.200", base.Add(2*time.Minute)) {
+		t.Fatal("expected new IP to succeed after expired buckets are pruned")
 	}
 }

@@ -6,9 +6,11 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Animation, AnimationExt as _, AnyElement, Context, Image, ImageFormat, MouseButton, ObjectFit, SharedString, TestSupportExt as _, Window, div, ease_out_quint, img, px};
+use gpui_kit::{Animation, AnimationExt as _, AnyElement, Context, Image, ImageFormat, ObjectFit, SharedString, TestSupportExt as _, Window, div, ease_out_quint, img, px};
 use qollect_presenter::{Locale, PreparedShareModal, PresenterResult, hud_text};
-use crate::modals::{modal_backdrop, modal_card, modal_close_btn, modal_header};
+use crate::modals::{
+    modal_backdrop, modal_card, modal_card_max_height, modal_close_btn, modal_header,
+};
 use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_XL, TEXT_MICRO, action_button, lucide_icon};
 
 #[derive(Clone)]
@@ -79,7 +81,7 @@ fn qr_preview_box(qr_image: &Arc<Image>, snippet: String, hint: String, palette:
 }
 
 pub fn render_share_modal<V: 'static, F>(
-    modal: &ShareModalState, locale: Locale, corner_r: f32, palette: &MacHudPalette, cx: &mut Context<V>, on_event: F,
+    modal: &ShareModalState, locale: Locale, corner_r: f32, palette: &MacHudPalette, window: &Window, cx: &mut Context<V>, on_event: F,
 ) -> AnyElement
 where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'static {
     let h = hud_text(locale);
@@ -151,9 +153,9 @@ where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
     let close_btn = modal_close_btn("btn-share-modal-close", None, palette)
         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_x(v, ShareModalEvent::Close, w, cx); }));
     modal_backdrop("hud-share-modal-backdrop", corner_r, palette)
-        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, ShareModalEvent::Close, w, cx); }))
-        .child(modal_card("hud-share-modal-card", 300.0, palette).test_support().max_h(px(410.)).overflow_y_scroll()
+        .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, ShareModalEvent::Close, w, cx); }))
+        .child(modal_card("hud-share-modal-card", 300.0, palette).test_support().max_h(px(modal_card_max_height(window))).overflow_y_scroll()
             .child(modal_header("qr-code", h.share_title, close_btn, palette)).child(body)
-            .with_animation(("hud-share-card-anim", modal.seq), Animation::new(std::time::Duration::from_millis(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0))))
+            .with_animation(("hud-share-card-anim", modal.seq), Animation::new(crate::theme::anim_duration(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0))))
         .into_any_element()
 }

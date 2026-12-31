@@ -596,3 +596,35 @@ fn system_port_orchestrates_autostart_and_hotkey_rollback_and_smtp_helpers() {
     assert_eq!(merged.smtp_port, 587);
     assert_eq!(merged.default_recipients, vec!["x@y.z", "m@n.o"]);
 }
+
+#[test]
+fn load_snapshot_async_and_nondisplay_general_save_skips_stream_reload() {
+    let rig = build_rig();
+    let rt = ensure_rt();
+    let settings = rig.presenter.settings();
+
+    let mut base = rt.block_on(settings.load_snapshot_async()).general;
+    base.language = "zh-CN".to_string();
+    base.filter_noise_digits_enabled = true;
+    rt.block_on(settings.save_general_async(base.clone())).unwrap();
+
+    let async_snap = rt.block_on(settings.load_snapshot_async());
+    assert_eq!(async_snap.general.language, "zh-CN");
+    assert!(async_snap.general.filter_noise_digits_enabled);
+
+    let rev_before = rig.presenter.snapshot().revision;
+    let mut toggle_only = async_snap.general;
+    toggle_only.filter_noise_digits_enabled = false;
+    rt.block_on(settings.save_general_async(toggle_only.clone())).unwrap();
+    assert_eq!(
+        rig.presenter.snapshot().revision,
+        rev_before,
+        "non-display toggle must not reload stream or bump presenter revision"
+    );
+
+    let mut lang_change = toggle_only;
+    lang_change.language = "en-US".to_string();
+    rt.block_on(settings.save_general_async(lang_change)).unwrap();
+    assert!(rig.presenter.snapshot().revision > rev_before);
+    assert_eq!(rig.presenter.snapshot().language, "en-US");
+}

@@ -496,3 +496,227 @@
             let _ = std::fs::remove_file(PathBuf::from(p));
         }
     }
+
+    #[tokio::test]
+    async fn v14_partial_tags_index_covers_get_tag_facets_and_counts_accurately() {
+        use crate::core::models::{ClipboardItem, WindowMetadata};
+
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_repo_v14_tags_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = ClipboardRepository::new(db_path.clone()).await.unwrap();
+        let meta = || WindowMetadata {
+            source_app: "Notes".to_string(),
+            window_title: "Doc".to_string(),
+            source_url: None,
+            is_self: false,
+        };
+        let cases: &[(&str, Option<&str>, bool)] = &[
+            ("null tags", None, false),
+            ("empty tags", Some(""), false),
+            ("empty json array", Some("[]"), false),
+            ("manual+ai", Some(r#"["work","AI:code","Source:Notes","Type:text"]"#), true),
+            ("manual+dup ai", Some(r#"["WORK","AI:work","ai:summary"]"#), false),
+        ];
+        for (content, tags, fav) in cases {
+            let mut item = ClipboardItem::new_text((*content).to_string(), meta());
+            item.tags = tags.map(ToString::to_string);
+            item.is_favorite = *fav;
+            repo.insert(&item).await.unwrap();
+        }
+
+        let all_facets = repo.get_tag_facets(50, false).await.unwrap();
+        assert_eq!(all_facets.len(), 3);
+        let find = |name: &str| {
+            all_facets
+                .iter()
+                .find(|f| f.tag.eq_ignore_ascii_case(name))
+                .expect(name)
+        };
+        assert_eq!(find("work").count, 2);
+        assert!(!find("work").is_ai_only);
+        assert_eq!(find("code").count, 1);
+        assert!(find("code").is_ai_only);
+        assert_eq!(find("summary").count, 1);
+        assert!(find("summary").is_ai_only);
+
+        let fav_facets = repo.get_tag_facets(50, true).await.unwrap();
+        assert_eq!(fav_facets.len(), 2);
+
+        let explain_sql = r#"
+            EXPLAIN QUERY PLAN
+            SELECT
+                norm_tag,
+                COUNT(DISTINCT item_id) AS item_count,
+                MIN(is_ai) AS is_ai_only
+            FROM (
+                SELECT
+                    ci.id AS item_id,
+                    ci.updated_at AS updated_at,
+                    TRIM(
+                        CASE
+                            WHEN SUBSTR(UPPER(TRIM(CAST(j.value AS TEXT))), 1, 3) = 'AI:'
+                                THEN SUBSTR(TRIM(CAST(j.value AS TEXT)), 4)
+                            ELSE TRIM(CAST(j.value AS TEXT))
+                        END
+                    ) AS norm_tag,
+                    CASE
+                        WHEN SUBSTR(UPPER(TRIM(CAST(j.value AS TEXT))), 1, 3) = 'AI:' THEN 1
+                        ELSE 0
+                    END AS is_ai
+                FROM clipboard_items AS ci
+                JOIN json_each(ci.tags) AS j
+                WHERE ci.is_deleted = 0
+                  AND ci.tags IS NOT NULL
+                  AND ci.tags != ''
+                  AND ci.tags != '[]'
+                  AND json_valid(ci.tags) = 1
+                  AND (? = 0 OR ci.is_favorite = 1)
+            )
+            WHERE norm_tag != ''
+              AND SUBSTR(UPPER(norm_tag), 1, 7) != 'SOURCE:'
+              AND SUBSTR(UPPER(norm_tag), 1, 5) != 'TYPE:'
+            GROUP BY LOWER(norm_tag)
+            ORDER BY is_ai_only ASC, item_count DESC, MAX(updated_at) DESC, norm_tag COLLATE NOCASE ASC
+            LIMIT 120
+        "#;
+        for only_fav in [0i64, 1i64] {
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(explain_sql)
+                .bind(only_fav)
+                .fetch_all(repo.pool())
+                .await
+                .unwrap();
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("COVERING INDEX idx_items_tags_partial")),
+                "expected COVERING INDEX idx_items_tags_partial for only_favorite={only_fav}, got: {details:?}"
+            );
+        }
+
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_mid_token_substring_is_not_shadowed_by_older_fts_prefix_or_note_hit() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_repo_mid_sub_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = ClipboardRepository::new(db_path.clone()).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        let mut old_prefix = ClipboardItem::new_text(
+            "legacy code 39200 archive".to_string(),
+            test_metadata("Notepad.exe"),
+        );
+        old_prefix.user_note = Some("服务器392".to_string());
+        old_prefix.created_at = now - 3600;
+        old_prefix.updated_at = now - 3600;
+        repo.insert(&old_prefix).await.unwrap();
+
+        let mut recent_phone = ClipboardItem::new_text(
+            "收件人电话 13800139204 顺丰单号".to_string(),
+            test_metadata("WeChat.exe"),
+        );
+        recent_phone.created_at = now;
+        recent_phone.updated_at = now;
+        repo.insert(&recent_phone).await.unwrap();
+
+        let results = repo
+            .search("392", &SearchFilters::default(), 50)
+            .await
+            .unwrap();
+        assert!(
+            results.iter().any(|it| it.id == recent_phone.id),
+            "mid-number substring match in recent item must not be shadowed by older FTS/note hit: {:?}",
+            results.iter().map(|i| &i.content).collect::<Vec<_>>()
+        );
+
+        let ids = repo
+            .search_ids("392", &SearchFilters::default(), 50, None)
+            .await
+            .unwrap();
+        assert!(
+            ids.iter().any(|id| id == &recent_phone.id),
+            "search_ids must also recall recent mid-number substring matches"
+        );
+
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }
+
+    #[tokio::test]
+    async fn find_by_hash_prefers_favorite_newest_and_restore_deleted_absorbs_undo_window_twin() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_repo_undo_twin_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = ClipboardRepository::new(db_path.clone()).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        let mut fav_orig = ClipboardItem::new_text(
+            "same duplicate content".to_string(),
+            test_metadata("Chrome.exe"),
+        );
+        fav_orig.is_favorite = true;
+        fav_orig.user_note = Some("珍贵备注".to_string());
+        fav_orig.created_at = now - 200;
+        fav_orig.updated_at = now - 200;
+        let orig_id = fav_orig.id.clone();
+        let hash = fav_orig.content_hash.clone();
+        repo.insert(&fav_orig).await.unwrap();
+
+        // Soft-delete the original, then copy the same text during the 4s undo window.
+        assert!(repo.soft_delete(&orig_id).await.unwrap());
+        let mut twin = ClipboardItem::new_text(
+            "same duplicate content".to_string(),
+            test_metadata("Notepad.exe"),
+        );
+        twin.created_at = now;
+        twin.updated_at = now;
+        let twin_id = twin.id.clone();
+        repo.insert(&twin).await.unwrap();
+
+        // Restoring original must absorb the temporary twin so zero duplicate hashes remain.
+        assert!(repo.restore_deleted(&orig_id).await.unwrap());
+        let recent = repo.get_recent(20).await.unwrap();
+        let matching: Vec<_> = recent.iter().filter(|it| it.content_hash == hash).collect();
+        assert_eq!(matching.len(), 1, "undo must not leave twin active rows with identical hash");
+        assert_eq!(matching[0].id, orig_id);
+        assert_eq!(matching[0].user_note.as_deref(), Some("珍贵备注"));
+        assert!(repo.find_by_id(&twin_id).await.unwrap().is_none());
+
+        // When multiple active rows share a hash (e.g. dedupe was toggled off earlier),
+        // find_by_hash deterministically prefers favorite / newest row.
+        let mut plain_newer = ClipboardItem::new_text(
+            "same duplicate content".to_string(),
+            test_metadata("Edge.exe"),
+        );
+        plain_newer.created_at = now + 50;
+        plain_newer.updated_at = now + 50;
+        repo.insert(&plain_newer).await.unwrap();
+        let picked = repo.find_by_hash(&hash).await.unwrap().unwrap();
+        assert_eq!(picked.id, orig_id, "favorite item should win find_by_hash tie-breaker");
+
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }

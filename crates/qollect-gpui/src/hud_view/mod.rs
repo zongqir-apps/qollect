@@ -1,23 +1,30 @@
-use std::{collections::HashSet, ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
-use gpui_kit::base::{StyledExt as _, VirtualListScrollHandle, input::{EditorState, TextareaState}, v_virtual_list};
+use std::{ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
+use gpui_kit::base::{StyledExt as _, input::TextareaState, v_virtual_list};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::{Input, InputEvent, InputState}, v_flex};
-use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Pixels, Point, Role, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
-use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, WindowDensity, extract_trailing_tag_prefix_with_known_tags, hud_text};
+use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Role, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
+use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, WindowDensity, build_card_peek_content, extract_trailing_tag_prefix_with_known_tags, hud_text};
 use crate::context_menu::{CardContextMenuState, ContextMenuCommand, render_card_context_menu};
 use crate::host::HudShellHost;
-use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudConfirmMergePaste, HudConfirmPaste, HudConfirmPlainPaste, HudCopyOnly, HudCycleQueueMode, HudDeleteCard, HudFocusSearch, HudJumpLast7Days, HudJumpOlder, HudJumpToday, HudJumpYesterday, HudMoveDown, HudMoveUp, HudOpenSettings, HudQuickNote, HudQuickPaste1, HudQuickPaste2, HudQuickPaste3, HudQuickPaste4, HudQuickPaste5, HudQuickPaste6, HudQuickPaste7, HudQuickPaste8, HudQuickPaste9, HudQuickTag, HudSaveQuickNote, HudSelectAllCards, HudSmartEscape, HudToggleDensity, HudToggleFavorite, HudToggleShortcutHelp, HudToggleSurface};
-use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxLocalOutcome, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_ai_modal, render_email_modal, render_lightbox_modal, render_multi_select_bar, render_share_modal, render_tag_filter_panel, render_tag_picker_modal};
-use crate::preview::overlays::{quick_transforms_for_card, render_date_group_header, render_highlighted_text, render_rich_card_body, render_swatch_chip};
+use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_EMPTY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudClosePreview, HudConfirmMergePaste, HudConfirmPaste, HudConfirmPlainPaste, HudCopyOnly, HudCycleQueueMode, HudDeleteCard, HudFocusSearch, HudJumpLast7Days, HudJumpOlder, HudJumpToday, HudJumpYesterday, HudMoveDown, HudMoveFirst, HudMoveLast, HudMovePageDown, HudMovePageUp, HudMoveUp, HudOpenPreview, HudOpenSettings, HudQuickNote, HudQuickPaste1, HudQuickPaste2, HudQuickPaste3, HudQuickPaste4, HudQuickPaste5, HudQuickPaste6, HudQuickPaste7, HudQuickPaste8, HudQuickPaste9, HudQuickPlainPaste1, HudQuickPlainPaste2, HudQuickPlainPaste3, HudQuickPlainPaste4, HudQuickPlainPaste5, HudQuickPlainPaste6, HudQuickPlainPaste7, HudQuickPlainPaste8, HudQuickPlainPaste9, HudQuickTag, HudSaveQuickNote, HudSelectAllCards, HudSelectDown, HudSelectUp, HudSmartEscape, HudToggleDensity, HudToggleFavorite, HudTogglePreview, HudToggleShortcutHelp, HudToggleSurface};
+use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxLocalOutcome, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_multi_select_bar, render_tag_filter_panel};
+use crate::preview::overlays::{CARD_PEEK_DELAY_MS, quick_transforms_for_card, render_date_group_header, render_docked_card_peek, render_highlighted_text, render_rich_card_body, render_swatch_chip};
 use crate::settings::SettingsRuntimeHandles;
-use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MAX_GLASS_OPACITY, MIN_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_CONTROL, TEXT_MICRO, lucide_icon, text_tooltip};
+use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_CONTROL, TEXT_MICRO, anim_duration, lucide_icon, text_tooltip};
 
 mod actions;
 mod chrome;
+mod ephemeral;
 mod image_cache;
+mod overlay;
 mod state;
 mod stream;
+mod view_state;
 
+pub(crate) use crate::preview::PreviewDrawerState;
+pub(crate) use ephemeral::{HudEphemeralState, enqueue_coalesced_intent};
 pub(crate) use image_cache::BoundedImageCache;
+pub(crate) use overlay::{ActiveModal, HudOverlayState};
+pub(crate) use view_state::{SearchBarState, StreamViewportState};
 
 pub(crate) const NORMAL_TITLE_BAR_HEIGHT_PX: f32 = 34.0;
 pub(crate) const PREVIEW_DRAWER_INDENT_PX: f32 = 58.0;
@@ -31,15 +38,21 @@ pub(crate) fn preview_drawer_geometry(is_compact: bool) -> (f32, f32) {
 }
 
 pub(super) const HISTORY_ROW_COMPACT_PX: f32 = 60.0;
+pub(super) const HISTORY_ROW_MINI_PX: f32 = 56.0;
 pub(super) const HISTORY_ROW_IMAGE_PX: f32 = 122.0;
+pub(super) const HISTORY_ROW_IMAGE_MINI_PX: f32 = 96.0;
 pub(super) const HISTORY_ROW_EXTRA_PX: f32 = 84.0;
+pub(super) const HISTORY_ROW_EXTRA_MINI_PX: f32 = 78.0;
 pub(super) const COLOR_PICKER_STRIP_PX: f32 = 30.0;
 pub(super) const COLLECTION_CARD_COMPACT_PX: f32 = 70.0;
+pub(super) const COLLECTION_CARD_COMPACT_MINI_PX: f32 = 58.0;
 pub(super) const COLLECTION_CARD_HEIGHT_PX: f32 = 96.0;
+pub(super) const COLLECTION_CARD_HEIGHT_MINI_PX: f32 = 80.0;
 pub(super) const DATE_GROUP_HEADER_PX: f32 = 22.0;
 const MAX_HUD_CACHED_IMAGES: usize = 12;
 const COMPACT_WIDTH_THRESHOLD_PX: f32 = 380.0;
-const WAKE_TYPE_TO_SEARCH_GRACE: Duration = Duration::from_millis(90);
+const WAKE_TYPE_TO_SEARCH_GRACE: Duration = Duration::from_millis(45);
+pub(crate) const HIDDEN_IMAGE_CACHE_GRACE: Duration = Duration::from_secs(30);
 
 pub(super) struct HudToastState {
     pub(super) message: SharedString,
@@ -67,60 +80,19 @@ pub struct QollectHudView {
     pub(super) settings_handles: Option<SettingsRuntimeHandles>,
     pub(crate) snapshot: Arc<ViewSnapshot>,
     pub(super) focus_handle: FocusHandle,
-    pub(super) search_input: Entity<InputState>,
-    pub(super) _search_subscription: Subscription,
-    pub(super) tag_filter_search: Entity<InputState>,
-    pub(super) _tag_filter_search_sub: Subscription,
     pub(super) _blur_subscription: Option<Subscription>,
-    pub(super) last_shown_at: Instant,
-    pub(crate) preview_textarea: Entity<EditorState>,
-    pub(super) synced_preview_text: String,
-    pub(super) last_synced_preview_id: Option<String>, pub(super) last_synced_preview_lang: Option<String>,
-    pub(super) preview_sync_seq: u64,
-    pub(super) last_preview_source_text: String,
-    pub(super) cached_item_sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
-    pub(super) cached_sizes_key: (u64, Option<String>, bool),
-    pub(crate) glass_opacity: f32,
-    pub(super) scroll_handle: VirtualListScrollHandle,
     pub(crate) image_cache: Entity<BoundedImageCache>,
-    pub(super) overlay_editor: Option<ItemNoteInlineEditor>,
-    pub(super) tag_picker: Option<TagPickerState>,
-    pub(crate) quick_note_modal: Option<QuickNoteModal>,
-    pub(super) context_menu: Option<CardContextMenuState>,
-    pub(crate) share_modal: Option<ShareModalState>,
-    pub(crate) email_modal: Option<EmailModalState>,
-    pub(crate) ai_modal: Option<AiModalState>,
-    pub(crate) lightbox: Option<LightboxState>,
-    pub(super) share_seq: u64,
-    pub(super) ai_seq: u64,
-    pub(crate) pending_delete_id: Option<String>,
-    pub(super) pending_delete_seq: u64,
-    pub(crate) in_flight_ocr_ids: HashSet<String>,
-    pub(crate) in_flight_ai_tag_ids: HashSet<String>,
+    pub(super) hidden_image_cache_grace: Duration,
+    pub(crate) overlays: HudOverlayState,
+    pub(crate) ephemeral: HudEphemeralState,
+    pub(crate) preview: PreviewDrawerState,
+    pub(crate) search: SearchBarState,
+    pub(crate) stream: StreamViewportState,
+    pub(super) last_shown_at: Instant,
+    pub(crate) glass_opacity: f32,
     pub(crate) last_quick_note_theme: QuickNoteThemeId,
-    pub(crate) color_picker_item_id: Option<String>,
-    pub(crate) preview_drawer_open: bool,
-    pub(crate) preview_open_seq: u64,
-    pub(crate) copy_flash: Option<(String, u64)>,
-    pub(super) copy_flash_seq: u64,
-    pub(crate) new_card_flash: Option<(String, u64)>,
-    pub(super) new_card_flash_seq: u64,
-    pub(super) last_capture_seq: u64,
-    pub(super) middle_down: Option<(String, Point<Pixels>)>,
     pub(super) tray_pin_hint_visible: bool,
-    pub(super) type_filter_open: bool,
-    pub(super) tag_filter_open: bool,
-    pub(crate) more_actions_open: bool,
-    pub(crate) shortcut_help_open: bool,
-    pub(super) search_focused: bool,
-    pub(super) tag_filter_search_focused: bool,
-    pub(super) scrolled_past_top: bool,
-    pub(super) last_scroll_to_top_seq: u64,
-    pub(crate) expanded_preview_id: Option<String>,
-    pub(super) auto_load_pending_for_len: Option<usize>,
-    pub(super) toast: Option<HudToastState>,
-    pub(super) toast_seq: u64,
-    pub(super) suppress_search_change: bool,
+    pub(crate) queue_auto_pinned: bool,
 }
 
 impl QollectHudView {
@@ -131,6 +103,7 @@ impl QollectHudView {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_snapshot = presenter.snapshot();
+        crate::theme::set_reduced_motion(presenter.prefers_reduced_motion());
         let initial_locale = Locale::from_tag(&initial_snapshot.language);
         let placeholder = search_placeholder(initial_snapshot.surface_mode, initial_locale);
         let initial_query = initial_snapshot.active_filter.input_query.clone();
@@ -142,10 +115,6 @@ impl QollectHudView {
         });
 
         let ui_prefs = presenter.load_ui_prefs();
-        let saved_glass = ui_prefs
-            .glass_opacity
-            .unwrap_or(DEFAULT_GLASS_OPACITY)
-            .clamp(MIN_GLASS_OPACITY, MAX_GLASS_OPACITY);
         let saved_qn_theme = QuickNoteThemeId::from_saved(ui_prefs.quick_note_bg.as_deref());
 
         let search_subscription = cx.subscribe_in(
@@ -153,31 +122,23 @@ impl QollectHudView {
             window,
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    if this.suppress_search_change { return; }
+                    if this.search.is_change_suppressed() {
+                        return;
+                    }
                     let current = state.read(cx).value().to_string();
                     if current != this.snapshot.active_filter.input_query {
                         this.dispatch_intent(PresenterAction::UpdateSearchInput(current), window, cx);
                     }
                 }
                 InputEvent::PressEnter { secondary, shift } => {
-                    if this.has_active_modal() {
+                    if this.has_active_modal() || state.read(cx).is_composing() {
                         return;
                     }
                     let current = state.read(cx).value().to_string();
-                    // 1) If typing trailing `#prefix`, Enter completes the top matching tag instead of pasting.
-                    if let Some(prefix) = extract_trailing_tag_prefix_with_known_tags(
-                        &current,
-                        &this.snapshot.available_tags,
-                    )
-                    .map(str::to_lowercase)
-                    {
-                        if let Some(first_tag) = this.snapshot.tag_facets.iter()
-                            .find(|f| prefix.is_empty() || f.tag.to_lowercase().contains(&prefix))
-                            .map(|f| f.tag.clone())
-                        {
-                            this.dispatch_intent(PresenterAction::ApplyInlineTagSuggestion { tag: first_tag }, window, cx);
-                            return;
-                        }
+                    // 1) If typing trailing `#prefix`, Enter completes the top visible manual tag instead of pasting.
+                    if let Some(first_tag) = this.top_inline_tag_match(&current) {
+                        this.dispatch_intent(PresenterAction::ApplyInlineTagSuggestion { tag: first_tag }, window, cx);
+                        return;
                     }
                     // 2) If inside 40ms debounce window (live input != committed query), commit & paste top match directly.
                     if current.trim() != this.snapshot.active_filter.committed_query.trim() {
@@ -186,16 +147,51 @@ impl QollectHudView {
                     }
                     this.dispatch_intent(PresenterAction::ConfirmPaste { plain_text_only: *secondary || *shift }, window, cx);
                 }
-                InputEvent::Focus => { this.search_focused = true; cx.notify(); }
-                InputEvent::Blur => { this.search_focused = false; cx.notify(); }
+                InputEvent::Focus => {
+                    this.search.on_focus();
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.search.on_blur();
+                    cx.notify();
+                }
             },
         );
 
         let tag_filter_search = cx.new(|cx| InputState::new(window, cx).placeholder(hud_text(initial_locale).ph_tag_filter_search));
-        let tag_filter_search_sub = cx.subscribe_in(&tag_filter_search, window, |this, _, ev: &InputEvent, _, cx| match ev {
+        let tag_filter_search_sub = cx.subscribe_in(&tag_filter_search, window, |this, state, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => cx.notify(),
-            InputEvent::Focus => { this.tag_filter_search_focused = true; cx.notify(); }
-            InputEvent::Blur => { this.tag_filter_search_focused = false; cx.notify(); }
+            InputEvent::PressEnter { .. } => {
+                if state.read(cx).is_composing() { return; }
+                let q = state.read(cx).value().trim().to_lowercase();
+                if let Some(tag) = this.snapshot.tag_facets.iter()
+                    .find(|f| !f.is_ai_only && (q.is_empty() || f.tag.to_lowercase().contains(&q)))
+                    .map(|f| f.tag.clone())
+                {
+                    this.dispatch_intent(PresenterAction::ToggleTagFilter(tag), window, cx);
+                }
+            }
+            InputEvent::Focus => {
+                this.search.tag_filter_focused = true;
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                this.search.tag_filter_focused = false;
+                cx.notify();
+            }
+        });
+
+        let preview_find_input = cx.new(|cx| InputState::new(window, cx).placeholder(hud_text(initial_locale).ph_preview_find));
+        let preview_find_sub = cx.subscribe_in(&preview_find_input, window, |this, state, ev: &InputEvent, _w, cx| match ev {
+            InputEvent::Change => {
+                this.preview.find_idx = 0;
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift, .. } => {
+                if !state.read(cx).is_composing() {
+                    this.step_preview_find_match(!*shift, cx);
+                }
+            }
             _ => {}
         });
 
@@ -211,7 +207,20 @@ impl QollectHudView {
         let preview_drawer_open = false;
         let focus_handle = cx.focus_handle();
         let image_cache = BoundedImageCache::new(MAX_HUD_CACHED_IMAGES, cx);
-        focus_handle.focus(window, cx);
+        let start_search_focused = initial_snapshot.is_panel_visible;
+        if start_search_focused {
+            search_input.update(cx, |inp, cx| inp.focus(window, cx));
+        } else {
+            focus_handle.focus(window, cx);
+        }
+        let presenter_for_preview = Arc::clone(&presenter);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = presenter_for_preview
+                    .dispatch_async(PresenterAction::SetPreviewOpen(false))
+                    .await;
+            })
+            .detach();
 
         let mut entity_watch_rx = presenter.subscribe();
         let _ = entity_watch_rx.borrow_and_update();
@@ -244,6 +253,8 @@ impl QollectHudView {
         .detach();
 
         let initial_capture_seq = initial_snapshot.latest_capture_seq;
+        let initial_cleared_seq = initial_snapshot.data_cleared_seq;
+        let saved_glass_opacity = ui_prefs.glass_opacity.unwrap_or(DEFAULT_GLASS_OPACITY);
         let last_synced_preview_id = initial_snapshot.preview.as_ref().map(|p| p.id.clone());
         Self {
             presenter,
@@ -251,60 +262,37 @@ impl QollectHudView {
             settings_handles: None,
             snapshot: initial_snapshot,
             focus_handle,
-            search_input,
-            _search_subscription: search_subscription,
-            tag_filter_search,
-            _tag_filter_search_sub: tag_filter_search_sub,
             _blur_subscription: None,
-            last_shown_at: Instant::now(),
-            preview_textarea,
-            synced_preview_text: initial_preview_text.clone(),
-            last_synced_preview_id, last_synced_preview_lang,
-            preview_sync_seq: 0,
-            last_preview_source_text: initial_preview_text,
-            cached_item_sizes: Rc::new(Vec::new()),
-            cached_sizes_key: (u64::MAX, None, false),
-            glass_opacity: saved_glass,
-            scroll_handle: VirtualListScrollHandle::new(),
             image_cache,
-            overlay_editor: None,
-            tag_picker: None,
-            quick_note_modal: None,
-            context_menu: None,
-            share_modal: None,
-            email_modal: None,
-            ai_modal: None,
-            lightbox: None,
-            share_seq: 0,
-            ai_seq: 0,
-            pending_delete_id: None,
-            pending_delete_seq: 0,
-            in_flight_ocr_ids: HashSet::new(),
-            in_flight_ai_tag_ids: HashSet::new(),
+            hidden_image_cache_grace: HIDDEN_IMAGE_CACHE_GRACE,
+            overlays: HudOverlayState::default(),
+            ephemeral: HudEphemeralState::with_initial_seqs(initial_capture_seq, initial_cleared_seq),
+            preview: PreviewDrawerState {
+                open: preview_drawer_open,
+                textarea: preview_textarea,
+                synced_text: initial_preview_text.clone(),
+                last_synced_id: last_synced_preview_id,
+                last_synced_lang: last_synced_preview_lang,
+                last_source_text: initial_preview_text,
+                expanded_id: None,
+                find_open: false,
+                find_input: preview_find_input,
+                _find_sub: preview_find_sub,
+                find_idx: 0,
+            },
+            search: SearchBarState::new(
+                search_input,
+                search_subscription,
+                tag_filter_search,
+                tag_filter_search_sub,
+                start_search_focused,
+            ),
+            stream: StreamViewportState::new(),
+            last_shown_at: Instant::now(),
+            glass_opacity: saved_glass_opacity,
             last_quick_note_theme: saved_qn_theme,
-            color_picker_item_id: None,
-            preview_drawer_open,
-            preview_open_seq: 0,
-            copy_flash: None,
-            copy_flash_seq: 0,
-            new_card_flash: None,
-            new_card_flash_seq: 0,
-            last_capture_seq: initial_capture_seq,
-            middle_down: None,
             tray_pin_hint_visible: cfg!(target_os = "windows") && !ui_prefs.tray_pin_hint_dismissed,
-            type_filter_open: false,
-            tag_filter_open: false,
-            more_actions_open: false,
-            shortcut_help_open: false,
-            search_focused: false,
-            tag_filter_search_focused: false,
-            scrolled_past_top: false,
-            last_scroll_to_top_seq: 0,
-            expanded_preview_id: None,
-            auto_load_pending_for_len: None,
-            toast: None,
-            toast_seq: 0,
-            suppress_search_change: false,
+            queue_auto_pinned: false,
         }
     }
 
@@ -344,19 +332,12 @@ impl QollectHudView {
         self._blur_subscription = Some(sub);
     }
 
-    pub(super) fn has_blocking_modal(&self) -> bool {
-        self.shortcut_help_open
-            || self.lightbox.is_some()
-            || self.ai_modal.is_some()
-            || self.share_modal.is_some()
-            || self.email_modal.is_some()
-            || self.quick_note_modal.is_some()
-            || self.tag_picker.is_some()
-            || self.overlay_editor.is_some()
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.overlays.has_blocking_modal()
     }
 
-    pub(super) fn has_active_modal(&self) -> bool {
-        self.context_menu.is_some() || self.has_blocking_modal()
+    pub(crate) fn has_active_modal(&self) -> bool {
+        self.overlays.has_active_modal()
     }
 
     pub fn set_settings_handles(&mut self, handles: SettingsRuntimeHandles) {
@@ -367,34 +348,52 @@ impl QollectHudView {
         self.image_cache.read(cx).len(cx)
     }
 
-    pub fn focus_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview_drawer_open {
-            self.preview_drawer_open = false;
-            self.more_actions_open = false;
-            cx.notify();
-        }
-        self.search_input.update(cx, |input, cx| input.focus(window, cx));
+    #[inline]
+    pub(crate) fn should_render_thumbnails(&self) -> bool {
+        self.snapshot.is_panel_visible || self.shell_host.is_native_hud_visible()
     }
 
-    pub(crate) fn open_preview_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.preview_drawer_open {
-            self.preview_drawer_open = true;
-            self.preview_open_seq = self.preview_open_seq.wrapping_add(1);
-            self.sync_preview_textarea_now(window, cx);
+    fn focus_search_box_inner(&mut self, reveal_recent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.open {
+            self.preview.open = false;
+            self.overlays.more_actions_open = false;
+            self.dispatch_intent(PresenterAction::SetPreviewOpen(false), window, cx);
         }
+        self.search.focus_box(reveal_recent, window, cx);
+        cx.notify();
+    }
+
+    pub fn focus_search_box_for_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_search_box_inner(false, window, cx);
+    }
+
+    pub fn focus_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_search_box_inner(true, window, cx);
     }
 
     pub(crate) fn flash_copied_item(&mut self, item_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.copy_flash_seq = self.copy_flash_seq.wrapping_add(1);
-        let seq = self.copy_flash_seq;
-        self.copy_flash = Some((item_id, seq));
+        let seq = self.ephemeral.copy_flash_seq.bump();
+        self.ephemeral.copy_flash = Some((item_id, seq));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(200)).await;
             let _ = this.update(cx, |view, cx| {
-                if view.copy_flash_seq == seq { view.copy_flash = None; cx.notify(); }
+                if view.ephemeral.copy_flash_seq.matches(seq) { view.ephemeral.copy_flash = None; cx.notify(); }
             });
         }).detach();
+    }
+
+    pub(super) fn top_inline_tag_match(&self, raw_query: &str) -> Option<String> {
+        let prefix = extract_trailing_tag_prefix_with_known_tags(
+            raw_query,
+            &self.snapshot.available_tags,
+        )?
+        .to_lowercase();
+        self.snapshot
+            .tag_facets
+            .iter()
+            .find(|f| !f.is_ai_only && (prefix.is_empty() || f.tag.to_lowercase().contains(&prefix)))
+            .map(|f| f.tag.clone())
     }
 
     pub fn focus_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -412,14 +411,14 @@ impl QollectHudView {
 impl Render for QollectHudView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MacHudPalette::resolve(cx.theme().is_dark(), self.glass_opacity);
-        self.sync_item_sizes_cache();
         let vp_w = f32::from(window.viewport_size().width);
         let is_compact = if vp_w > 0.0 {
             vp_w < COMPACT_WIDTH_THRESHOLD_PX
         } else {
             self.snapshot.density == WindowDensity::Mini
         };
-        let show_drawer = self.preview_drawer_open && self.snapshot.preview.is_some();
+        self.sync_item_sizes_cache(is_compact);
+        let show_drawer = self.preview.open && self.snapshot.preview.is_some();
         let os_r = self.presenter.window_corner_radius_px();
         let corner_r = if is_compact { os_r.min(10.0) } else { os_r };
         let (drawer_top, drawer_indent) = preview_drawer_geometry(is_compact);
@@ -443,49 +442,61 @@ impl Render for QollectHudView {
                 }
             }))
             .on_action(cx.listener(|t, _: &HudToggleShortcutHelp, w, cx| {
-                if t.shortcut_help_open {
-                    t.shortcut_help_open = false;
+                if t.overlays.modal.is_shortcut_help() {
+                    t.overlays.modal = ActiveModal::None;
                     t.focus_root(w, cx);
                 } else if !t.has_active_modal() {
-                    t.shortcut_help_open = true;
+                    t.overlays.open_modal(ActiveModal::ShortcutHelp);
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|t, _: &HudToggleSurface, w, cx| {
                 if t.has_active_modal() { return; }
+                if t.search.focused && t.search.input.read(cx).is_composing() { return; }
                 let q = t.snapshot.active_filter.input_query.clone();
-                if t.search_focused && !q.trim().is_empty() {
-                    if let Some(prefix) = extract_trailing_tag_prefix_with_known_tags(
-                        &q,
-                        &t.snapshot.available_tags,
-                    )
-                    .map(str::to_lowercase)
-                    {
-                        if let Some(first_tag) = t.snapshot.tag_facets.iter()
-                            .find(|f| !f.is_ai_only && (prefix.is_empty() || f.tag.to_lowercase().contains(&prefix)))
-                            .map(|f| f.tag.clone())
-                        {
-                            t.dispatch_intent(PresenterAction::ApplyInlineTagSuggestion { tag: first_tag }, w, cx);
-                        }
+                if t.search.focused && !q.trim().is_empty() {
+                    if let Some(first_tag) = t.top_inline_tag_match(&q) {
+                        t.dispatch_intent(PresenterAction::ApplyInlineTagSuggestion { tag: first_tag }, w, cx);
+                        return;
                     }
-                    return;
                 }
                 t.dispatch_intent(PresenterAction::ToggleSurfaceMode, w, cx);
             }))
+            .on_action(cx.listener(|t, _: &HudTogglePreview, w, cx| t.toggle_preview_drawer(w, cx)))
+            .on_action(cx.listener(|t, _: &HudOpenPreview, w, cx| {
+                if !t.has_active_modal() && !t.preview.open && (t.snapshot.preview.is_some() || !t.snapshot.cards.is_empty()) {
+                    t.open_preview_drawer(w, cx);
+                    t.focus_root(w, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|t, _: &HudClosePreview, w, cx| {
+                if !t.has_active_modal() && t.preview.open {
+                    t.close_preview_drawer(w, cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &HudSmartEscape, w, cx| {
-                if t.has_active_modal() || t.color_picker_item_id.is_some() {
+                if t.has_active_modal() || t.overlays.color_picker_item_id.is_some() {
                     t.close_overlay(w, cx);
-                } else if t.type_filter_open || t.tag_filter_open || t.more_actions_open {
-                    t.type_filter_open = false;
-                    t.tag_filter_open = false;
-                    t.tag_filter_search_focused = false;
-                    t.more_actions_open = false;
+                } else if t.overlays.has_transient_popover() {
+                    t.overlays.dismiss_popovers();
+                    t.search.tag_filter_focused = false;
                     t.focus_root(w, cx);
                     cx.notify();
-                } else if t.preview_drawer_open {
-                    t.preview_drawer_open = false;
+                } else if t.preview.find_open {
+                    t.preview.find_open = false;
                     t.focus_root(w, cx);
                     cx.notify();
+                } else if t.preview.open {
+                    t.close_preview_drawer(w, cx);
+                } else if t.snapshot.selected_ids.is_empty()
+                    && !t.snapshot.active_filter.has_user_applied_filters()
+                    && t.search.input.read(cx).value().trim().is_empty()
+                    && !t.search.input.read(cx).is_composing()
+                {
+                    t.focus_root(w, cx);
+                    t.shell_host.on_hide_window();
+                    t.dispatch_intent(PresenterAction::SetPanelVisible(false), w, cx);
                 } else {
                     t.dispatch_intent(PresenterAction::HandleEscape, w, cx);
                 }
@@ -503,11 +514,29 @@ impl Render for QollectHudView {
         macro_rules! bind_hud_actions { ($($a:ty => $act:expr),+ $(,)?) => { $(
             root = root.on_action(cx.listener(|t, _: &$a, w, cx| t.dispatch_if_no_modal($act, w, cx)));
         )+ }; }
+        root = root.on_action(cx.listener(|t, _: &HudCopyOnly, w, cx| {
+            if let Some(lb) = t.overlays.modal.lightbox() {
+                let item_id = lb.item_id.clone();
+                t.dispatch_intent(PresenterAction::CopyItemOnly { item_id, plain_text_only: false }, w, cx);
+            } else {
+                t.dispatch_if_no_modal(PresenterAction::CopyFocusedOrSelected, w, cx);
+            }
+        }));
+        root = root.on_action(cx.listener(|t, _: &HudFocusSearch, w, cx| {
+            if t.has_active_modal() { return; }
+            if t.preview.open {
+                t.open_preview_find(w, cx);
+            } else {
+                t.dispatch_intent(PresenterAction::FocusSearchInput, w, cx);
+            }
+        }));
         bind_hud_actions!(
             HudMoveDown => PresenterAction::MoveFocusDown, HudMoveUp => PresenterAction::MoveFocusUp,
+            HudMovePageDown => PresenterAction::MoveFocusPageDown, HudMovePageUp => PresenterAction::MoveFocusPageUp,
+            HudMoveFirst => PresenterAction::MoveFocusFirst, HudMoveLast => PresenterAction::MoveFocusLast,
+            HudSelectDown => PresenterAction::ExtendSelectionDown, HudSelectUp => PresenterAction::ExtendSelectionUp,
             HudConfirmPaste => PresenterAction::ConfirmPaste { plain_text_only: false },
             HudConfirmPlainPaste => PresenterAction::ConfirmPaste { plain_text_only: true },
-            HudCopyOnly => PresenterAction::CopyFocusedOrSelected, HudFocusSearch => PresenterAction::FocusSearchInput,
             HudSelectAllCards => PresenterAction::SelectAllVisible, HudCycleQueueMode => PresenterAction::CyclePasteQueueMode,
             HudConfirmMergePaste => PresenterAction::ConfirmMergeSelectedPaste { separator: None },
             HudToggleFavorite => PresenterAction::ToggleCollectionFavorite { item_id: None },
@@ -517,35 +546,37 @@ impl Render for QollectHudView {
             HudJumpLast7Days => PresenterAction::JumpToTimelineBucket(TimelineBucket::Last7Days),
             HudJumpOlder => PresenterAction::JumpToTimelineBucket(TimelineBucket::Older),
         );
-        macro_rules! bind_quick_paste { ($(($a:ty, $i:expr)),+ $(,)?) => { $(
-            root = root.on_action(cx.listener(|t, _: &$a, w, cx| t.dispatch_if_no_modal(PresenterAction::QuickPasteVisibleIndex { index: $i, plain_text_only: false }, w, cx)));
+        macro_rules! bind_quick_paste { ($(($a:ty, $i:expr, $plain:expr)),+ $(,)?) => { $(
+            root = root.on_action(cx.listener(|t, _: &$a, w, cx| t.dispatch_if_no_modal(PresenterAction::QuickPasteVisibleIndex { index: $i, plain_text_only: $plain }, w, cx)));
         )+ }; }
         bind_quick_paste!(
-            (HudQuickPaste1, 0), (HudQuickPaste2, 1), (HudQuickPaste3, 2),
-            (HudQuickPaste4, 3), (HudQuickPaste5, 4), (HudQuickPaste6, 5),
-            (HudQuickPaste7, 6), (HudQuickPaste8, 7), (HudQuickPaste9, 8),
+            (HudQuickPaste1, 0, false), (HudQuickPaste2, 1, false), (HudQuickPaste3, 2, false),
+            (HudQuickPaste4, 3, false), (HudQuickPaste5, 4, false), (HudQuickPaste6, 5, false),
+            (HudQuickPaste7, 6, false), (HudQuickPaste8, 7, false), (HudQuickPaste9, 8, false),
+            (HudQuickPlainPaste1, 0, true), (HudQuickPlainPaste2, 1, true), (HudQuickPlainPaste3, 2, true),
+            (HudQuickPlainPaste4, 3, true), (HudQuickPlainPaste5, 4, true), (HudQuickPlainPaste6, 5, true),
+            (HudQuickPlainPaste7, 6, true), (HudQuickPlainPaste8, 7, true), (HudQuickPlainPaste9, 8, true),
         );
         root
             .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
-                if t.has_active_modal() || t.search_focused || t.last_shown_at.elapsed() < WAKE_TYPE_TO_SEARCH_GRACE { return; }
+                if t.handle_overlay_key_down(ev, w, cx) { return; }
+                if t.has_active_modal() || t.search.focused || t.preview.find_open || t.last_shown_at.elapsed() < WAKE_TYPE_TO_SEARCH_GRACE { return; }
                 let m = &ev.keystroke.modifiers;
                 if m.control || m.alt || m.platform { return; }
                 let Some(ch) = ev.keystroke.key_char.as_deref() else { return; };
                 if ch.is_empty() || ch == "/" || ch == "?" || ch.trim().is_empty() || ch.chars().any(char::is_control) { return; }
                 cx.stop_propagation();
-                let mut next = t.search_input.read(cx).value().to_string();
+                let mut next = t.search.input.read(cx).value().to_string();
                 next.push_str(ch);
                 t.focus_search_box(w, cx);
-                t.suppress_search_change = true;
-                t.search_input.update(cx, |inp, cx| inp.set_value(next.clone(), w, cx));
-                t.suppress_search_change = false;
+                t.search.set_value_silently(next.clone(), None, w, cx);
                 t.dispatch_intent(PresenterAction::UpdateSearchInput(next), w, cx);
             }))
             .child(self.render_top_bar(is_compact, &palette, cx))
             .child(div().flex_1().w_full().overflow_hidden().child(self.render_virtual_stream(is_compact, corner_r, &palette, cx)))
             .when(!self.snapshot.selected_ids.is_empty(), |root| {
                 let batch_key = format!("__batch_{}", self.snapshot.selected_ids.len());
-                let armed = self.pending_delete_id.as_deref() == Some(batch_key.as_str());
+                let armed = self.ephemeral.pending_delete_id.as_deref() == Some(batch_key.as_str());
                 root.child(render_multi_select_bar(
                     self.snapshot.selected_ids.len(),
                     self.snapshot.queue_mode,
@@ -557,6 +588,14 @@ impl Render for QollectHudView {
                     |view, ev, window, cx| view.handle_multi_select_event(ev, window, cx),
                 ))
             })
+            .when_some(
+                self.overlays.modal.note_editor().filter(|o| {
+                    !(show_drawer
+                        && self.snapshot.preview.as_ref().map(|p| p.id.as_str())
+                            == Some(o.item_id.as_str()))
+                }),
+                |root, overlay| root.child(self.render_docked_note_bar(overlay, is_compact, corner_r, &palette, cx)),
+            )
             .when(show_drawer, |root| {
                 let preview = self.snapshot.preview.as_ref().unwrap();
                 root.when(!is_compact && drawer_indent > 0.0, |r| {
@@ -564,74 +603,32 @@ impl Render for QollectHudView {
                         div().id("hud-preview-backdrop-strip").absolute().top(px(drawer_top)).bottom_0().left_0().w(px(drawer_indent))
                             .rounded_bl(px(corner_r)).bg(palette.drawer_strip_scrim()).cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.preview_drawer_open = false;
-                                this.more_actions_open = false;
-                                this.focus_root(window, cx);
-                                cx.notify();
+                                this.close_preview_drawer(window, cx);
                             })),
                     )
                 })
-                .child(self.render_indented_preview_drawer(preview, is_compact, corner_r, &palette, cx))
+                .child(self.render_indented_preview_drawer(preview, is_compact, corner_r, &palette, window, cx))
             })
-            .when_some(self.overlay_editor.as_ref(), |root, overlay| {
-                let inline_in_drawer = show_drawer
-                    && self.snapshot.preview.as_ref().map(|p| p.id.as_str())
-                        == Some(overlay.item_id.as_str());
-                if inline_in_drawer {
-                    root
-                } else {
-                    root.child(self.render_docked_note_bar(overlay, corner_r, &palette, cx))
-                }
-            })
-            .when_some(self.tag_picker.as_ref(), |root, picker| {
-                root.child(render_tag_picker_modal(
-                    picker,
-                    &self.snapshot.tag_facets,
-                    self.locale(),
-                    corner_r,
-                    &palette,
-                    cx,
-                    |view, ev, window, cx| view.handle_tag_picker_event(ev, window, cx),
-                ))
-            })
-            .when_some(self.quick_note_modal.as_ref(), |root, modal| {
-                root.child(self.render_quick_note_overlay(modal, corner_r, &palette, cx))
-            })
-            .when_some(self.share_modal.as_ref(), |root, modal| {
-                root.child(render_share_modal(modal, self.locale(), corner_r, &palette, cx, |view, ev, window, cx| {
-                    view.handle_share_modal_event(ev, window, cx);
-                }))
-            })
-            .when_some(self.email_modal.as_ref(), |root, modal| {
-                root.child(render_email_modal(modal, self.locale(), corner_r, &palette, cx, |v, ev, w, cx| v.handle_email_modal_event(ev, w, cx)))
-            })
-            .when_some(self.ai_modal.as_ref(), |root, modal| {
-                root.child(render_ai_modal(modal, self.locale(), corner_r, &palette, cx, |view, ev, window, cx| {
-                    view.handle_ai_modal_event(ev, window, cx);
-                }))
-            })
-            .when_some(self.lightbox.as_ref(), |root, lb| {
-                root.child(render_lightbox_modal(lb, &self.image_cache, self.locale(), corner_r, &palette, window, cx, |view, ev, window, cx| {
-                    view.handle_lightbox_event(ev, window, cx);
-                }))
-            })
-            .when(self.shortcut_help_open, |root| {
-                root.child(crate::preview::overlays::render_shortcut_help_overlay(self.locale(), corner_r, &palette, cx))
-            })
-            .when_some(self.context_menu.as_ref(), |root, menu| {
+            .when_some(self.render_active_modal(corner_r, &palette, window, cx), |root, el| root.child(el))
+            .when_some(self.overlays.context_menu.as_ref(), |root, menu| {
                 let effective_sel = if self.snapshot.selected_ids.contains(&menu.item_id) { self.snapshot.selected_ids.len() } else { 0 };
                 root.child(render_card_context_menu(
                     menu,
                     effective_sel,
-                    self.pending_delete_id.as_deref(),
+                    self.ephemeral.pending_delete_id.as_deref(),
                     self.locale(),
                     &palette,
                     window,
                     cx,
                     |view, _, cx| {
-                        view.pending_delete_id = None;
-                        view.context_menu = None;
+                        view.ephemeral.pending_delete_id = None;
+                        view.overlays.context_menu = None;
                         cx.notify();
+                    },
+                    |view, ix, cx| {
+                        if let Some(m) = view.overlays.context_menu.as_mut() {
+                            if m.selected_row != ix { m.selected_row = ix; cx.notify(); }
+                        }
                     },
                     |view, cmd, menu, window, cx| {
                         view.handle_context_menu_command(cmd, menu, window, cx);
@@ -639,7 +636,12 @@ impl Render for QollectHudView {
                 ))
             })
             .when(
-                self.scrolled_past_top && !self.snapshot.cards.is_empty() && !show_drawer && !self.has_blocking_modal(),
+                self.stream.scrolled_past_top
+                    && self.ephemeral.toast.is_none()
+                    && !(self.stream.peek_card_id.is_some() && !self.stream.peek_anchor_top)
+                    && !self.snapshot.cards.is_empty()
+                    && !show_drawer
+                    && !self.has_blocking_modal(),
                 |root| {
                     let bottom_px = if self.snapshot.selected_ids.is_empty() { 14.0 } else { 52.0 };
                     root.child(
@@ -649,15 +651,14 @@ impl Render for QollectHudView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|t, _, _, cx| {
                                 cx.stop_propagation();
-                                t.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-                                t.scrolled_past_top = false;
+                                t.stream.scroll_to_top();
                                 cx.notify();
                             }))
                             .child(lucide_icon("arrow-up", 14.0, palette.text_secondary)),
                     )
                 },
             )
-            .when_some(self.toast.as_ref().map(|t| (t.message.clone(), t.undo.clone())), |root, (msg, undo_opt)| {
+            .when_some(self.ephemeral.toast.as_ref().map(|t| (t.message.clone(), t.undo.clone())), |root, (msg, undo_opt)| {
                 let toast_bg = palette.toast_bg(false);
                 let bottom_offset = if self.snapshot.selected_ids.is_empty() { 16.0 } else { 52.0 };
                 root.child(
@@ -676,7 +677,7 @@ impl Render for QollectHudView {
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .on_click(cx.listener(move |v, _, w, cx| {
                                                 cx.stop_propagation();
-                                                v.toast = None;
+                                                v.ephemeral.toast = None;
                                                 let action = match undo.clone() {
                                                     UndoAction::RestoreDeleted(item_ids) => PresenterAction::RestoreDeletedItems { item_ids },
                                                     UndoAction::RestoreFavorite(item_ids) => PresenterAction::BatchSetFavorite { item_ids, favorite: true },
@@ -687,7 +688,7 @@ impl Render for QollectHudView {
                                     )
                                 }),
                         )
-                        .with_animation(("hud-toast-anim", self.toast_seq), Animation::new(Duration::from_millis(ANIM_DRAWER_MS)).with_easing(ease_out_quint()), move |el, d| {
+                        .with_animation(("hud-toast-anim", self.ephemeral.toast_seq.get()), Animation::new(anim_duration(ANIM_DRAWER_MS)).with_easing(ease_out_quint()), move |el, d| {
                             el.opacity(0.35 + 0.65 * d).bottom(px((bottom_offset - 6.0) + 6.0 * d))
                         }),
                 )
@@ -697,24 +698,63 @@ impl Render for QollectHudView {
 }
 
 
-pub(crate) fn collapse_whitespace_snippet(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars + 16));
+fn collapse_whitespace(raw: &str, max_chars: usize, append_ellipsis: bool) -> String {
+    let src = if append_ellipsis { raw } else { raw.trim().trim_end_matches('…') };
+    let mut out = String::with_capacity(src.len().min(max_chars + 16));
     let (mut prev_ws, mut chars) = (false, 0usize);
-    for ch in raw.chars() {
+    for ch in src.chars() {
         if ch.is_whitespace() {
             if !prev_ws && !out.is_empty() { out.push(' '); prev_ws = true; chars += 1; }
         } else { out.push(ch); prev_ws = false; chars += 1; }
-        if chars >= max_chars { out.push('…'); break; }
+        if chars >= max_chars { if append_ellipsis { out.push('…'); } break; }
     }
     out.trim().to_string()
 }
 
+pub(crate) fn collapse_whitespace_snippet(raw: &str, max_chars: usize) -> String {
+    collapse_whitespace(raw, max_chars, true)
+}
+
+pub(crate) fn collapse_whitespace_plain(raw: &str, max_chars: usize) -> String {
+    collapse_whitespace(raw, max_chars, false)
+}
+
 pub(crate) fn resolve_preview_display_text(preview: &PreviewViewModel, locale: Locale) -> String {
-    if let Some(ref transformed) = preview.transformed_preview_text { transformed.clone() }
-    else if preview.body_text.is_empty() { preview.ocr_text.clone().unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string()) }
-    else { preview.body_text.clone() }
+    if let Some(ref transformed) = preview.transformed_preview_text {
+        transformed.clone()
+    } else if preview.item_type == "image" {
+        preview
+            .ocr_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string())
+    } else if preview.body_text.is_empty() {
+        preview
+            .ocr_text
+            .clone()
+            .unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string())
+    } else {
+        preview.body_text.clone()
+    }
 }
 
 fn search_placeholder(mode: SurfaceMode, locale: Locale) -> SharedString {
     SharedString::from(qollect_presenter::i18n::hud::search_placeholder(locale, mode))
+}
+
+#[cfg(test)]
+pub(crate) use stream::estimate_row_height_px;
+
+#[cfg(test)]
+impl QollectHudView {
+    pub(crate) fn image_cache_contains_path(&self, path: &std::path::Path, cx: &App) -> bool {
+        let res = gpui_kit::Resource::from(path.to_path_buf());
+        self.image_cache.read(cx).contains(&res)
+    }
+
+    pub(crate) fn set_hidden_image_cache_grace_for_test(&mut self, grace: Duration) {
+        self.hidden_image_cache_grace = grace;
+    }
 }

@@ -367,6 +367,29 @@ impl ClipboardItem {
         blake3::hash(content.as_bytes()).to_hex().to_string()
     }
 
+    /// Order- and case-insensitive hash over normalized file path lines so selecting the same
+    /// batch of files in different order or drive-letter casing deduplicates cleanly.
+    pub fn calculate_file_paths_hash(paths_str: &str) -> String {
+        let mut normalized: Vec<String> = paths_str
+            .lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let unified = p.replace('/', "\\");
+                let stripped = unified.trim_end_matches('\\');
+                if stripped.is_empty() {
+                    unified.to_ascii_lowercase()
+                } else {
+                    stripped.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        let canonical = normalized.join("\n");
+        Self::calculate_raw_hash(&canonical)
+    }
+
     /// Calculate stable image content hash from decoded RGBA pixels,
     /// so duplicate images in different container/compression formats
     /// (e.g. BMP/DIB vs PNG) produce identical hashes.

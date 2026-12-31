@@ -470,6 +470,38 @@ impl ClipboardManager {
         Ok(tags)
     }
 
+    fn build_ai_assistant_prompts(
+        content: &str,
+        preset: &str,
+        custom_prompt: Option<&str>,
+    ) -> (String, String, u32, f32) {
+        if preset == "translate" {
+            let has_cjk = content.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let target = if has_cjk { "English" } else { "Simplified Chinese" };
+            let system_prompt = format!(
+                "You are a professional, accurate translation engine. Translate the provided text from the original language into {target}.\nStrict rules:\n- Output ONLY the direct translation, nothing else.\n- Do not include quotes, markdown wrappers, conversational prefixes, notes, or explanations.\n- Accurately preserve numbers, technical terms, code identifiers, formatting, and line breaks."
+            );
+            let bounded: String = content.chars().take(12_000).collect();
+            let max_tokens = (bounded.chars().count().min(u32::MAX as usize) as u32)
+                .saturating_mul(2)
+                .clamp(128, 2048);
+            return (system_prompt, bounded, max_tokens, 0.3);
+        }
+        let system_prompt = match preset {
+            "extract" => "You are a sharp analytical assistant. Extract the core mechanism, key tension/contradiction, and one executable takeaway. Output concise plain text in the same language as the input, without Markdown boilerplate or fluff.",
+            "summarize" => "Summarize the input into concise, decision-relevant bullet points in the same language. Remove repetition and preserve exact numbers/entities.",
+            "rewrite" => "Polish and improve the clarity, flow, and tone of the text while strictly preserving all named entities, numbers, facts, and intent. Return only the rewritten text.",
+            "reply" => "Draft a concise, natural, directly sendable reply to the input message in the same language. No placeholders, no preamble, no explanation.",
+            _ => "Follow the user's instruction accurately and concisely based on the provided clipboard content. Return only the resulting output without filler.",
+        }
+        .to_string();
+        let user_prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(instr) => format!("Instruction:\n{instr}\n\nClipboard content:\n{content}"),
+            None => content.to_string(),
+        };
+        (system_prompt, user_prompt, 1200, 0.35)
+    }
+
     /// Execute a signature Qollect AI Assistant preset (`extract`/`summarize`/`rewrite`/`translate`/`reply`)
     /// or custom user instruction against clipboard content.
     pub async fn run_ai_assistant_action(
@@ -487,29 +519,43 @@ impl ClipboardManager {
             return Err("请先在设置 → 集成与识别中启用 AI 并填入 API Key".to_string());
         }
         let service = AIService::new(ai_cfg);
-        if preset == "translate" {
-            let has_cjk = trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
-            let target = if has_cjk { "en-US" } else { "zh-CN" };
-            return service
-                .translate_text(trimmed, "auto", target)
-                .await
-                .map_err(|e| format!("AI 翻译失败: {e}"));
-        }
-        let system_prompt = match preset {
-            "extract" => "You are a sharp analytical assistant. Extract the core mechanism, key tension/contradiction, and one executable takeaway. Output concise plain text in the same language as the input, without Markdown boilerplate or fluff.",
-            "summarize" => "Summarize the input into concise, decision-relevant bullet points in the same language. Remove repetition and preserve exact numbers/entities.",
-            "rewrite" => "Polish and improve the clarity, flow, and tone of the text while strictly preserving all named entities, numbers, facts, and intent. Return only the rewritten text.",
-            "reply" => "Draft a concise, natural, directly sendable reply to the input message in the same language. No placeholders, no preamble, no explanation.",
-            _ => "Follow the user's instruction accurately and concisely based on the provided clipboard content. Return only the resulting output without filler.",
-        };
-        let user_prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(instr) => format!("Instruction:\n{instr}\n\nClipboard content:\n{trimmed}"),
-            None => trimmed.to_string(),
-        };
+        let (system_prompt, user_prompt, max_tokens, temp) =
+            Self::build_ai_assistant_prompts(trimmed, preset, custom_prompt);
+        let err_prefix = if preset == "translate" { "AI 翻译失败" } else { "AI 处理失败" };
         service
-            .generate_structured_text(system_prompt, &user_prompt, 1200, 0.35)
+            .generate_structured_text(&system_prompt, &user_prompt, max_tokens, temp)
             .await
-            .map_err(|e| format!("AI 处理失败: {e}"))
+            .map_err(|e| format!("{err_prefix}: {e}"))
+    }
+
+    /// Streaming variant of [`Self::run_ai_assistant_action`] supporting live token chunks and cancellation.
+    pub async fn run_ai_assistant_action_stream<F>(
+        &self,
+        content: &str,
+        preset: &str,
+        custom_prompt: Option<&str>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_delta: F,
+    ) -> Result<String, String>
+    where
+        F: FnMut(&str) + Send,
+    {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err("当前条目没有可供 AI 处理的文本".to_string());
+        }
+        let ai_cfg = self.load_ai_config().await.unwrap_or_default();
+        if !ai_cfg.enabled || ai_cfg.get_current_api_key().trim().is_empty() {
+            return Err("请先在设置 → 集成与识别中启用 AI 并填入 API Key".to_string());
+        }
+        let service = AIService::new(ai_cfg);
+        let (system_prompt, user_prompt, max_tokens, temp) =
+            Self::build_ai_assistant_prompts(trimmed, preset, custom_prompt);
+        let err_prefix = if preset == "translate" { "AI 翻译失败" } else { "AI 处理失败" };
+        service
+            .generate_structured_text_stream(&system_prompt, &user_prompt, max_tokens, temp, cancel, on_delta)
+            .await
+            .map_err(|e| format!("{err_prefix}: {e}"))
     }
 
 }

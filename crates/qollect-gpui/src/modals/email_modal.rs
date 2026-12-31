@@ -3,7 +3,6 @@
 //! Zero hardcoded CJK literals (uses `qollect_presenter::email_text`), zero `qollect_core::`, zero `unsafe`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use gpui_kit::component::{h_flex, input::InputState, v_flex};
 use gpui_kit::prelude::*;
@@ -17,8 +16,11 @@ use qollect_presenter::{
 };
 
 use crate::keymap::{HudSaveQuickNote, HudSmartEscape};
-use crate::modals::{field_input_box, modal_backdrop, modal_card, modal_close_btn, modal_header};
-use crate::theme::{ANIM_FAST_MS, MacHudPalette, RADIUS_MD, TEXT_META, rect_action_btn};
+use crate::modals::{
+    field_input_box, modal_backdrop, modal_card, modal_card_max_height, modal_close_btn,
+    modal_header,
+};
+use crate::theme::{ANIM_FAST_MS, MacHudPalette, RADIUS_MD, TEXT_META, TEXT_MICRO, rect_action_btn};
 
 static EMAIL_MODAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -152,18 +154,26 @@ where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + 'static {
         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_ev(v, ev, w, cx); })).child(label)
 }
 
-pub fn render_email_modal<V: 'static, F>(modal: &EmailModalState, locale: Locale, corner_r: f32, p: &MacHudPalette, cx: &mut Context<V>, on_event: F) -> AnyElement
+fn labeled_email_field(label: &'static str, state: &Entity<InputState>, id: &'static str, p: &MacHudPalette) -> impl IntoElement {
+    v_flex().w_full().min_w_0().gap(px(2.))
+        .child(div().text_size(px(TEXT_MICRO)).text_color(p.text_tertiary).truncate().child(label))
+        .child(field_input_box(state, id, Some(label), p))
+}
+
+pub fn render_email_modal<V: 'static, F>(modal: &EmailModalState, locale: Locale, corner_r: f32, p: &MacHudPalette, window: &Window, cx: &mut Context<V>, on_event: F) -> AnyElement
 where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'static {
     let t = email_text(locale);
     let title = if modal.config_mode { t.modal_title_config } else { t.modal_title_send };
     let summary = if modal.item_summary.trim().is_empty() { t.summary_empty } else { modal.item_summary.as_str() };
-    let (on_bg, on_esc, on_enter, on_x) = (on_event.clone(), on_event.clone(), on_event.clone(), on_event.clone());
+    let (on_esc, on_enter, on_x) = (on_event.clone(), on_event.clone(), on_event.clone());
     let primary_ev = if modal.config_mode { EmailModalEvent::SaveConfig } else { EmailModalEvent::SendNow };
     let body = if modal.config_mode {
         v_flex().w_full().gap(px(6.))
-            .child(h_flex().w_full().min_w_0().gap(px(6.)).child(div().flex_1().min_w_0().child(field_input_box(&modal.smtp_host, "em-host", None, p))).child(div().w(px(74.)).flex_shrink_0().child(field_input_box(&modal.smtp_port, "em-port", None, p))))
-            .child(field_input_box(&modal.from_address, "em-from", None, p)).child(field_input_box(&modal.username, "em-user", None, p))
-            .child(field_input_box(&modal.password, "em-pass", None, p)).child(field_input_box(&modal.default_recipients, "em-def-recips", None, p))
+            .child(h_flex().w_full().min_w_0().gap(px(6.)).child(div().flex_1().min_w_0().child(labeled_email_field(t.lbl_smtp_host, &modal.smtp_host, "em-host", p))).child(div().w(px(74.)).flex_shrink_0().child(labeled_email_field(t.lbl_smtp_port, &modal.smtp_port, "em-port", p))))
+            .child(labeled_email_field(t.lbl_from_address, &modal.from_address, "em-from", p))
+            .child(labeled_email_field(t.lbl_username, &modal.username, "em-user", p))
+            .child(labeled_email_field(t.lbl_password, &modal.password, "em-pass", p))
+            .child(labeled_email_field(t.lbl_default_recipients, &modal.default_recipients, "em-def-recips", p))
             .child(h_flex().w_full().flex_wrap().gap(px(5.))
                 .child(chip_btn("btn-email-enable", t.label_enable_relay, modal.enabled, p, cx, EmailModalEvent::ToggleEnabled, on_event.clone()))
                 .child(chip_btn("btn-email-enc", modal.encryption_label(locale), true, p, cx, EmailModalEvent::CycleEncryption, on_event.clone()))
@@ -172,7 +182,9 @@ where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
     } else {
         v_flex().w_full().gap(px(6.))
             .child(div().w_full().px(px(8.)).py(px(5.)).rounded(px(RADIUS_MD)).bg(p.chip_bg).text_size(px(TEXT_META)).text_color(p.text_secondary).truncate().child(summary.to_string()))
-            .child(field_input_box(&modal.recipients, "em-recips", None, p)).child(field_input_box(&modal.subject, "em-subject", None, p)).child(field_input_box(&modal.note, "em-note", None, p))
+            .child(labeled_email_field(t.lbl_recipients, &modal.recipients, "em-recips", p))
+            .child(labeled_email_field(t.lbl_subject, &modal.subject, "em-subject", p))
+            .child(labeled_email_field(t.lbl_note, &modal.note, "em-note", p))
             .into_any_element()
     };
     let (on_mode, on_test, on_pri) = (on_event.clone(), on_event.clone(), on_event);
@@ -181,9 +193,9 @@ where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
     modal_backdrop("hud-email-modal", corner_r, p)
         .on_action(cx.listener(move |v, _: &HudSmartEscape, w, cx| { cx.stop_propagation(); on_esc(v, EmailModalEvent::Close, w, cx); }))
         .on_action(cx.listener(move |v, _: &HudSaveQuickNote, w, cx| { cx.stop_propagation(); on_enter(v, primary_ev, w, cx); }))
-        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, EmailModalEvent::Close, w, cx); }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            modal_card("hud-email-card", 360.0, p).max_h(px(410.)).overflow_y_scroll()
+            modal_card("hud-email-card", 360.0, p).max_h(px(modal_card_max_height(window))).overflow_y_scroll()
                 .child(modal_header("mail", title, close_btn, p))
                 .child(body)
                 .when_some(modal.send_error.clone(), |col, err| col.child(div().text_size(px(TEXT_META)).text_color(p.danger_fg).child(err)))
@@ -198,7 +210,7 @@ where F: Fn(&mut V, EmailModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
                         ).h(px(26.)).px(px(12.)).on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_pri(v, primary_ev, w, cx); })))))
                 .with_animation(
                     ("hud-email-card-anim", modal.seq),
-                    Animation::new(Duration::from_millis(ANIM_FAST_MS)).with_easing(ease_out_quint()),
+                    Animation::new(crate::theme::anim_duration(ANIM_FAST_MS)).with_easing(ease_out_quint()),
                     |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0)),
                 ),
         )

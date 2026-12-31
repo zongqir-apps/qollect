@@ -257,3 +257,72 @@
         manager.prepare_shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn dedupe_metadata_merge_zero_width_cleanup_file_hash_and_rdp_guard() {
+        let existing = serde_json::json!({
+            "source_app": "Notepad.exe",
+            "window_title": "draft.txt",
+            "card_bg": "sky",
+            "naming": { "title": "Custom AI Title" }
+        })
+        .to_string();
+        let incoming = WindowMetadata {
+            source_app: "Chrome.exe".into(),
+            window_title: "API Docs".into(),
+            source_url: Some("https://docs.example.com/ref".into()),
+            is_self: false,
+        };
+        let merged = ClipboardManager::merge_duplicate_metadata(Some(&existing), &incoming)
+            .expect("metadata should update on fresh source/url");
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["source_app"], "Chrome.exe");
+        assert_eq!(parsed["window_title"], "API Docs");
+        assert_eq!(parsed["source_url"], "https://docs.example.com/ref");
+        assert_eq!(parsed["card_bg"], "sky");
+        assert_eq!(parsed["naming"]["title"], "Custom AI Title");
+
+        // Zero-width and CRLF variants are recognized as dirtier than clean copies.
+        assert!(ClipboardManager::is_cleaner_text_variant(
+            "hello\u{200B}\u{FEFF}",
+            "hello"
+        ));
+        assert!(ClipboardManager::is_cleaner_text_variant(
+            "line1\r\nline2",
+            "line1\nline2"
+        ));
+        assert!(!ClipboardManager::is_cleaner_text_variant(
+            "hello",
+            "hello\u{200B}"
+        ));
+
+        // Multi-file path hash is order- and case-insensitive.
+        assert_eq!(
+            ClipboardItem::calculate_file_paths_hash("C:\\Docs\\A.pdf\nC:\\Docs\\B.pdf"),
+            ClipboardItem::calculate_file_paths_hash("c:/docs/b.pdf\nC:\\docs\\a.pdf\\")
+        );
+
+        // Remote desktop prefix cleanup guard excludes local desktop apps.
+        assert!(crate::core::content_policy::is_remote_desktop_source("mstsc.exe"));
+        assert!(crate::core::content_policy::is_remote_desktop_source("ToDesk.exe"));
+        assert!(!crate::core::content_policy::is_remote_desktop_source("Code.exe"));
+        assert!(!crate::core::content_policy::is_remote_desktop_source("Chrome.exe"));
+
+        // Image file integrity check flags deleted original/thumbnail files.
+        let root = std::env::temp_dir().join(format!("qollect_img_intact_{}", uuid::Uuid::new_v4()));
+        let img_dir = root.join("images");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let orig = img_dir.join("a.png");
+        let thumb = img_dir.join("a_thumb.png");
+        std::fs::write(&orig, b"png").unwrap();
+        std::fs::write(&thumb, b"png").unwrap();
+        let paths_json = serde_json::json!({
+            "original": orig.to_string_lossy().to_string(),
+            "thumbnail": thumb.to_string_lossy().to_string(),
+        })
+        .to_string();
+        assert!(ClipboardManager::are_image_files_intact(&img_dir, Some(&paths_json)));
+        let _ = std::fs::remove_file(&orig);
+        assert!(!ClipboardManager::are_image_files_intact(&img_dir, Some(&paths_json)));
+        let _ = std::fs::remove_dir_all(&root);
+    }

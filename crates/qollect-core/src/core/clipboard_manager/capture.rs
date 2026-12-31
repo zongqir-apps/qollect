@@ -220,6 +220,49 @@ impl ClipboardManager {
         content_policy::should_trigger_ai_enrichment(content)
     }
 
+    /// Merge fresh capture `source_app`/`window_title`/`source_url` into an existing item's
+    /// metadata JSON while strictly preserving user/AI fields (`card_bg`, `naming`, `ai_title`, etc.).
+    pub(super) fn merge_duplicate_metadata(
+        existing_json: Option<&str>,
+        incoming: &WindowMetadata,
+    ) -> Option<String> {
+        let mut map = existing_json
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut changed = false;
+
+        let app = incoming.source_app.trim();
+        if !app.is_empty()
+            && !app.eq_ignore_ascii_case("unknown")
+            && !Self::is_qollect_managed_source(app)
+            && map.get("source_app").and_then(|v| v.as_str()) != Some(app)
+        {
+            map.insert("source_app".into(), serde_json::Value::String(app.to_string()));
+            changed = true;
+        }
+        let title = incoming.window_title.trim();
+        if !title.is_empty() && map.get("window_title").and_then(|v| v.as_str()) != Some(title) {
+            map.insert(
+                "window_title".into(),
+                serde_json::Value::String(title.to_string()),
+            );
+            changed = true;
+        }
+        if let Some(url) = incoming
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            if map.get("source_url").and_then(|v| v.as_str()) != Some(url) {
+                map.insert("source_url".into(), serde_json::Value::String(url.to_string()));
+                changed = true;
+            }
+        }
+        changed.then(|| serde_json::Value::Object(map).to_string())
+    }
+
     async fn handle_clipboard_change(
         content: ClipboardContent,
         repo: Arc<ClipboardRepository>,
@@ -239,6 +282,7 @@ impl ClipboardManager {
 
         // Extract source_app early, before metadata is moved into item constructors
         let source_app = metadata.source_app.clone();
+        let incoming_metadata = metadata.clone();
         let general_config = config_repo
             .load_general_config()
             .await
@@ -250,6 +294,14 @@ impl ClipboardManager {
         {
             println!(
                 "[Clipboard] Skip capture for internal source: source_app='{}'",
+                source_app
+            );
+            return Ok(());
+        }
+
+        if general_config.is_source_app_excluded(&source_app) {
+            println!(
+                "[Clipboard] Skip capture for user-excluded app: source_app='{}'",
                 source_app
             );
             return Ok(());
@@ -329,26 +381,42 @@ impl ClipboardManager {
                 .await
                 .map_err(|e| format!("Image decode task failed: {}", e))?;
 
+                // Always run 900ms rollback suppression BEFORE writing image files or checking dedupe,
+                // so disabling duplicate collapse never allows A->B->A rollback floods.
+                let transition = Self::analyze_clipboard_transition(&transition_state, &image_hash);
+                if transition.suppress_rollback_duplicate {
+                    println!(
+                        "[ImageDedupe] Suppressed short rollback duplicate for image hash={}",
+                        &image_hash
+                    );
+                    return Ok(());
+                }
+
                 // Early check: if duplicate collapse is enabled and an item with this hash exists,
-                // run rollback-suppression analysis first, then touch without writing duplicate files.
+                // heal missing disk files if needed, refresh metadata, and touch without creating a duplicate row.
                 if general_config.collapse_duplicate_items_enabled {
                     let repo_lock = &repo;
                     if let Ok(Some(existing)) = repo_lock.find_by_hash(&image_hash).await {
-                        let transition = Self::analyze_clipboard_transition(
-                            &transition_state,
-                            &image_hash,
-                        );
-                        if transition.suppress_rollback_duplicate {
-                            println!(
-                                "[ImageDedupe] Suppressed short rollback duplicate for image: {}",
-                                existing.id
-                            );
-                            return Ok(());
+                        if !Self::are_image_files_intact(&image_dir, existing.image_paths.as_deref()) {
+                            let data_for_heal = data.clone();
+                            let dir_for_heal = image_dir.clone();
+                            if let Ok(Ok((_, repaired_json))) = tokio::task::spawn_blocking(move || {
+                                Self::persist_image_and_thumbnail(
+                                    Some(&data_for_heal),
+                                    decoded_opt.as_ref(),
+                                    &dir_for_heal,
+                                )
+                            })
+                            .await
+                            {
+                                let _ = repo_lock.repair_image_paths(&existing.id, &repaired_json).await;
+                            }
                         }
-                        println!(
-                            "[ImageDedupe] Duplicate image detected (hash={}), moving to top: {}",
-                            &image_hash, existing.id
-                        );
+                        if let Some(merged_meta) =
+                            Self::merge_duplicate_metadata(existing.metadata.as_deref(), &incoming_metadata)
+                        {
+                            let _ = repo_lock.update_metadata_only(&existing.id, &merged_meta).await;
+                        }
                         let _ = repo_lock.touch(&existing.id).await;
                         app_handle.emit(CoreEvent::ClipboardChanged);
                         return Ok(());
@@ -358,47 +426,13 @@ impl ClipboardManager {
                 // Write original + thumbnail off the async worker with collision-free UUID suffix.
                 let data_for_write = data.clone();
                 let image_dir_for_write = image_dir.clone();
-                let (filename, image_paths_json) = tokio::task::spawn_blocking(
-                    move || -> Result<(String, String), String> {
-                        let timestamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_err(|e| format!("SystemTime error: {}", e))?
-                            .as_millis();
-                        let unique_suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
-                        let filename = format!("{}_{}.png", timestamp, unique_suffix);
-                        let thumb_filename = format!("{}_{}_thumb.png", timestamp, unique_suffix);
-
-                        let image_path = image_dir_for_write.join(&filename);
-                        let thumb_path = image_dir_for_write.join(&thumb_filename);
-
-                        std::fs::write(&image_path, &data_for_write)
-                            .map_err(|e| format!("Failed to save image: {}", e))?;
-                        println!("Image saved to: {:?}", image_path);
-
-                        if let Some(img) = decoded_opt {
-                            let thumbnail = crate::core::thumbnail::generate_thumbnail(
-                                &img,
-                                crate::core::thumbnail::DEFAULT_THUMBNAIL_MAX_DIM,
-                            );
-                            if let Err(e) = thumbnail.save(&thumb_path) {
-                                let _ = std::fs::copy(&image_path, &thumb_path).map_err(|ce| {
-                                    let _ = std::fs::remove_file(&image_path);
-                                    format!("Failed to save thumbnail ({}): {}", e, ce)
-                                })?;
-                            }
-                        } else if let Err(e) = std::fs::copy(&image_path, &thumb_path) {
-                            let _ = std::fs::remove_file(&image_path);
-                            return Err(format!("Failed to copy fallback thumbnail: {}", e));
-                        }
-
-                        let image_paths_json = serde_json::json!({
-                            "original": image_path.to_string_lossy().to_string(),
-                            "thumbnail": thumb_path.to_string_lossy().to_string()
-                        })
-                        .to_string();
-                        Ok((filename, image_paths_json))
-                    },
-                )
+                let (filename, image_paths_json) = tokio::task::spawn_blocking(move || {
+                    Self::persist_image_and_thumbnail(
+                        Some(&data_for_write),
+                        decoded_opt.as_ref(),
+                        &image_dir_for_write,
+                    )
+                })
                 .await
                 .map_err(|e| format!("Image write task failed: {}", e))??;
 
@@ -427,23 +461,91 @@ impl ClipboardManager {
             ClipboardContent::File(paths_str) => {
                 println!("File clipboard content detected");
 
-                let paths_for_promote = paths_str.clone();
-                let metadata_for_promote = metadata.clone();
-                let image_dir_for_promote = image_dir.clone();
-                let promoted_opt = tokio::task::spawn_blocking(move || {
-                    Self::promote_single_image_file_to_item(
-                        &paths_for_promote,
-                        &metadata_for_promote,
-                        &image_dir_for_promote,
-                    )
-                    .map_err(|e| e.to_string())
+                let paths_for_decode = paths_str.clone();
+                let decoded_file_opt = tokio::task::spawn_blocking(move || {
+                    Self::decode_single_image_file_for_dedupe(&paths_for_decode)
+                        .map_err(|e| e.to_string())
                 })
                 .await
-                .map_err(|e| format!("Image file promotion task failed: {}", e))??;
+                .map_err(|e| format!("Image file decode task failed: {}", e))??;
 
-                if let Some(image_item) = promoted_opt {
-                    println!("Promoted single image file payload to image item");
-                    image_item
+                if let Some(decoded_file) = decoded_file_opt {
+                    let image_hash = decoded_file.content_hash;
+                    let transition =
+                        Self::analyze_clipboard_transition(&transition_state, &image_hash);
+                    if transition.suppress_rollback_duplicate {
+                        println!(
+                            "[ImageFileDedupe] Suppressed short rollback duplicate hash={}",
+                            &image_hash
+                        );
+                        return Ok(());
+                    }
+                    if general_config.collapse_duplicate_items_enabled {
+                        if let Ok(Some(existing)) = repo.find_by_hash(&image_hash).await {
+                            if !Self::are_image_files_intact(
+                                &image_dir,
+                                existing.image_paths.as_deref(),
+                            ) {
+                                let dir_for_heal = image_dir.clone();
+                                let decoded_for_heal = decoded_file.decoded;
+                                if let Ok(Ok((_, repaired_json))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        Self::persist_image_and_thumbnail(
+                                            None,
+                                            Some(&decoded_for_heal),
+                                            &dir_for_heal,
+                                        )
+                                    })
+                                    .await
+                                {
+                                    let _ = repo.repair_image_paths(&existing.id, &repaired_json).await;
+                                }
+                            }
+                            if let Some(merged_meta) = Self::merge_duplicate_metadata(
+                                existing.metadata.as_deref(),
+                                &incoming_metadata,
+                            ) {
+                                let _ = repo.update_metadata_only(&existing.id, &merged_meta).await;
+                            }
+                            let _ = repo.touch(&existing.id).await;
+                            app_handle.emit(CoreEvent::ClipboardChanged);
+                            return Ok(());
+                        }
+                    }
+
+                    let dir_for_write = image_dir.clone();
+                    let decoded_for_write = decoded_file.decoded;
+                    let (filename, image_paths_json) = tokio::task::spawn_blocking(move || {
+                        Self::persist_image_and_thumbnail(
+                            None,
+                            Some(&decoded_for_write),
+                            &dir_for_write,
+                        )
+                    })
+                    .await
+                    .map_err(|e| format!("Promoted image write task failed: {}", e))??;
+
+                    let now = chrono::Utc::now().timestamp();
+                    ClipboardItem {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        type_: "image".to_string(),
+                        content: Some(format!("[Image: {}]", filename)),
+                        content_hash: image_hash,
+                        image_paths: Some(image_paths_json),
+                        ocr_text: None,
+                        code_language: None,
+                        tags: None,
+                        user_note: None,
+                        metadata: serde_json::to_string(&metadata).ok(),
+                        is_favorite: false,
+                        is_deleted: false,
+                        favorite_order: None,
+                        created_at: now,
+                        updated_at: now,
+                        content_truncated: false,
+                        ocr_truncated: false,
+                        content_updated: false,
+                    }
                 } else {
                     let paths: Vec<&str> = paths_str
                         .lines()
@@ -475,8 +577,8 @@ impl ClipboardManager {
                     let mut item = ClipboardItem::new_text(summary, metadata);
                     item.type_ = "file".to_string();
                     item.content = Some(paths_str.to_string());
-                    // Use full path payload hash to avoid false collisions on same filename.
-                    item.content_hash = blake3::hash(paths_str.as_bytes()).to_hex().to_string();
+                    // Order- & case-insensitive path-set hash avoids duplicate cards on different selection order.
+                    item.content_hash = ClipboardItem::calculate_file_paths_hash(paths_str);
                     item
                 }
             }
@@ -488,10 +590,18 @@ impl ClipboardManager {
         let mut item_id = item.id.clone();
         let mut inserted_new_item = false;
 
-        let transition = Self::analyze_clipboard_transition(
-            &transition_state,
-            &content_hash,
-        );
+        // Image paths already ran transition analysis before persisting to disk.
+        if item.type_ != "image" {
+            let transition =
+                Self::analyze_clipboard_transition(&transition_state, &content_hash);
+            if transition.suppress_rollback_duplicate {
+                println!(
+                    "[ClipboardRollback] Suppressed short rollback duplicate hash={}",
+                    &content_hash
+                );
+                return Ok(());
+            }
+        }
 
         let repo_lock = &repo;
         let existing_opt = if general_config.collapse_duplicate_items_enabled {
@@ -501,19 +611,18 @@ impl ClipboardManager {
         };
 
         if let Some(existing) = existing_opt {
-            // Clean up any newly written image files (e.g. promoted image file or race duplicate)
+            // Clean up any newly written image files (e.g. race duplicate)
             // so dedupe hits never leak orphan PNGs in images/.
             if item.type_ == "image" {
                 Self::cleanup_image_files(&image_dir, &item.type_, item.image_paths.as_deref());
             }
-            if transition.suppress_rollback_duplicate {
-                println!(
-                    "[ClipboardRollback] Suppressed short rollback duplicate for existing item: {}",
-                    existing.id
-                );
-                return Ok(());
-            }
             println!("Duplicate detected, moving to top: {}", existing.id);
+
+            if let Some(merged_meta) =
+                Self::merge_duplicate_metadata(existing.metadata.as_deref(), &incoming_metadata)
+            {
+                let _ = repo_lock.update_metadata_only(&existing.id, &merged_meta).await;
+            }
 
             let mut content_cleaned = false;
             if let ClipboardContent::Text(plain) = &content {
@@ -540,9 +649,10 @@ impl ClipboardManager {
             }
             item_id = existing.id;
         } else {
-            // Check if this new text supersedes an immediately preceding truncated fragment from remote desktop sync
+            // Only clean up preceding truncated fragments when coming from a remote desktop / VDI client,
+            // never deleting intentional local partial copies made within 120s.
             if let ClipboardContent::Text(plain) = &content {
-                if plain.len() >= 1000 {
+                if plain.len() >= 1000 && content_policy::is_remote_desktop_source(&source_app) {
                     if let Err(e) = repo_lock.cleanup_truncated_prefix(plain, 120).await {
                         eprintln!("[ChunkProtocol] Failed to clean up truncated prefix: {}", e);
                     }

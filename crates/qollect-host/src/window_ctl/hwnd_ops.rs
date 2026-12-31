@@ -1,9 +1,75 @@
 #[cfg(target_os = "windows")]
 use super::geometry::{
-    choose_window_position_near_cursor_scaled, compute_clamped_physical_popup_size, overlap_area,
+    choose_window_position_centered_upper, choose_window_position_clamped,
+    choose_window_position_near_cursor, compute_clamped_physical_popup_size, overlap_area,
+    HudPositionMode,
 };
 #[cfg(target_os = "windows")]
 use super::wndproc_guard::{cancel_and_detach_win32_ime, drain_pending_char_and_ime_messages};
+
+/// Convert desired physical client/viewport size to outer Win32 `WindowRect` size by adding
+/// the invisible `WS_THICKFRAME` border offset (`GetWindowRect - GetClientRect`, e.g. `16x8` at 96 DPI).
+/// Without this compensation, passing logical client sizes directly to `SetWindowPos` shrinks
+/// the viewport on every wake and ratchets persisted `normal_width`/`normal_height` down to minimum.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn client_to_outer_size(
+    client_w: i32,
+    client_h: i32,
+    border_w: i32,
+    border_h: i32,
+    work_w: i32,
+    work_h: i32,
+) -> (i32, i32) {
+    let bw = border_w.clamp(0, 64);
+    let bh = border_h.clamp(0, 64);
+    let outer_w = client_w.saturating_add(bw);
+    let outer_h = client_h.saturating_add(bh);
+    let max_w = if work_w > 0 { work_w.saturating_add(bw) } else { outer_w };
+    let max_h = if work_h > 0 { work_h.saturating_add(bh) } else { outer_h };
+    (outer_w.min(max_w).max(1), outer_h.min(max_h).max(1))
+}
+
+/// Compute a resize origin that preserves the window's visual center while clamping inside work area.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn centered_resize_origin(
+    old_left: i32,
+    old_top: i32,
+    old_w: i32,
+    old_h: i32,
+    new_w: i32,
+    new_h: i32,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+) -> (i32, i32) {
+    let target_left = old_left.saturating_add((old_w.saturating_sub(new_w)) / 2);
+    let target_top = old_top.saturating_add((old_h.saturating_sub(new_h)) / 2);
+    let max_x = work_right.saturating_sub(new_w).max(work_left);
+    let max_y = work_bottom.saturating_sub(new_h).max(work_top);
+    (
+        target_left.clamp(work_left, max_x),
+        target_top.clamp(work_top, max_y),
+    )
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn measure_window_border_offset(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    let (mut wr, mut cr) = (RECT::default(), RECT::default());
+    if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
+        return (0, 0);
+    }
+    if cr.right <= cr.left || cr.bottom <= cr.top {
+        return (0, 0);
+    }
+    (
+        ((wr.right - wr.left) - (cr.right - cr.left)).clamp(0, 64),
+        ((wr.bottom - wr.top) - (cr.bottom - cr.top)).clamp(0, 64),
+    )
+}
 
 #[cfg(target_os = "windows")]
 pub fn is_win32_hwnd_visible_or_unbound(raw_hwnd: usize) -> bool {
@@ -119,30 +185,85 @@ pub fn is_win32_hwnd_occluded_by_foreground(_raw_hwnd: usize) -> bool {
     false
 }
 
-/// Convert logical DIP dimensions to physical pixels for the monitor nearest `cursor`,
-/// position the HUD near the cursor within that monitor's work area, and bring it to foreground
-/// directly on the UI thread (zero synthetic `SendInput(VK_MENU)`).
 #[cfg(target_os = "windows")]
-pub fn show_win32_hwnd_near_cursor_with_topmost(
+unsafe fn resolve_target_monitor(
+    hud_hwnd: windows::Win32::Foundation::HWND,
+    prefer_foreground_window: bool,
+) -> windows::Win32::Graphics::Gdi::HMONITOR {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible,
+    };
+
+    if prefer_foreground_window {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid()
+            && fg != hud_hwnd
+            && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid != 0 && pid != GetCurrentProcessId() {
+                let mut class_buf = [0u16; 64];
+                let len = GetClassNameW(fg, &mut class_buf);
+                let is_ignored = if len > 0 {
+                    let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+                    crate::win32_paste::is_ignored_shell_class(&name)
+                } else {
+                    false
+                };
+                if !is_ignored {
+                    let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                    if !mon.is_invalid() {
+                        return mon;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cursor = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut cursor).is_ok() {
+        let mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        if !mon.is_invalid() {
+            return mon;
+        }
+    }
+
+    MonitorFromWindow(hud_hwnd, MONITOR_DEFAULTTONEAREST)
+}
+
+/// Convert logical DIP dimensions to physical pixels for the resolved target monitor,
+/// position the HUD horizontally centered and slightly above center (32% of free height)
+/// within that monitor's work area, and bring it to foreground directly on the UI thread
+/// (zero synthetic `SendInput(VK_MENU)`).
+#[cfg(target_os = "windows")]
+pub fn show_win32_hwnd_centered_with_topmost(
     raw_hwnd: usize,
     logical_w: i32,
     logical_h: i32,
     always_on_top: bool,
+    prefer_foreground_monitor: bool,
 ) {
     use std::mem::size_of;
-    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_RESTORE, SW_SHOW,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
+        HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_RESTORE,
     };
 
     if raw_hwnd == 0 {
@@ -150,14 +271,32 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
     }
     let hwnd = HWND(raw_hwnd as *mut _);
     unsafe {
+        let was_visible = IsWindowVisible(hwnd).as_bool();
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
 
-        let mut cursor = POINT { x: 400, y: 300 };
-        let _ = GetCursorPos(&mut cursor);
-
-        let target_monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let pos_mode = super::hud_position_mode();
+        let target_monitor = match pos_mode {
+            HudPositionMode::Cursor => resolve_target_monitor(hwnd, false),
+            HudPositionMode::Last => {
+                if let Some((lx, ly)) = super::last_hud_position() {
+                    let pt = windows::Win32::Foundation::POINT { x: lx + 16, y: ly + 16 };
+                    let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                        pt,
+                        MONITOR_DEFAULTTONEAREST,
+                    );
+                    if !mon.is_invalid() {
+                        mon
+                    } else {
+                        resolve_target_monitor(hwnd, prefer_foreground_monitor)
+                    }
+                } else {
+                    resolve_target_monitor(hwnd, prefer_foreground_monitor)
+                }
+            }
+            HudPositionMode::Center => resolve_target_monitor(hwnd, prefer_foreground_monitor),
+        };
         let current_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
 
         let resolve_monitor_dpi = |mon: HMONITOR| -> Option<u32> {
@@ -194,11 +333,12 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
         let current_dpi = GetDpiForWindow(hwnd).max(96);
         let target_dpi_initial = resolve_monitor_dpi(target_monitor).unwrap_or(current_dpi);
 
-        // Stage 1: When crossing monitors or DPI contexts, move onto the target monitor first
-        // without resizing/activating so Windows delivers WM_DPICHANGED and settles DPI.
+        // Stage 1: When crossing monitors or DPI contexts while hidden, move onto the target
+        // monitor first without resizing/activating so Windows delivers WM_DPICHANGED and settles
+        // DPI without flashing an already-visible window to the top-left corner.
         let needs_dpi_settle = (!target_monitor.is_invalid() && current_monitor != target_monitor)
             || current_dpi != target_dpi_initial;
-        if needs_dpi_settle {
+        if needs_dpi_settle && !was_visible {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -211,16 +351,39 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
         }
 
         // Stage 2: Re-read settled target DPI, compute clamped physical popup size within
-        // the monitor work area, scale gap/avoid_rect, and perform the final show.
+        // the monitor work area, center horizontally and slightly above center vertically,
+        // and perform the single final show.
         let final_dpi = resolve_monitor_dpi(target_monitor)
             .unwrap_or_else(|| GetDpiForWindow(hwnd).max(96));
         let scale = (final_dpi as f32 / 96.0).clamp(1.0, 4.0);
-        let (phys_w, phys_h) =
+        let (client_w, client_h) =
             compute_clamped_physical_popup_size(logical_w, logical_h, scale, scr_w, scr_h);
+        let (border_w, border_h) = measure_window_border_offset(hwnd);
+        let (phys_w, phys_h) =
+            client_to_outer_size(client_w, client_h, border_w, border_h, scr_w, scr_h);
 
-        let (x, y) = choose_window_position_near_cursor_scaled(
-            cursor.x, cursor.y, phys_w, phys_h, scr_x, scr_y, scr_w, scr_h, scale,
-        );
+        let (x, y) = match pos_mode {
+            HudPositionMode::Cursor => {
+                let mut cursor = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor).is_ok() {
+                    choose_window_position_near_cursor(
+                        cursor.x, cursor.y, phys_w, phys_h, scr_x, scr_y, scr_w, scr_h,
+                    )
+                } else {
+                    choose_window_position_centered_upper(phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                }
+            }
+            HudPositionMode::Last => {
+                if let Some((lx, ly)) = super::last_hud_position() {
+                    choose_window_position_clamped(lx, ly, phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                } else {
+                    choose_window_position_centered_upper(phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                }
+            }
+            HudPositionMode::Center => {
+                choose_window_position_centered_upper(phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+            }
+        };
 
         let z_order = if always_on_top {
             HWND_TOPMOST
@@ -236,7 +399,6 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
             phys_h,
             SWP_SHOWWINDOW,
         );
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetActiveWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
@@ -267,20 +429,22 @@ pub fn show_win32_hwnd_near_cursor_with_topmost(
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn show_win32_hwnd_near_cursor_with_topmost(
+pub fn show_win32_hwnd_centered_with_topmost(
     _raw_hwnd: usize,
     _logical_w: i32,
     _logical_h: i32,
     _always_on_top: bool,
+    _prefer_foreground_monitor: bool,
 ) {
 }
 
-pub fn show_win32_hwnd_near_cursor(raw_hwnd: usize, logical_w: i32, logical_h: i32) {
-    show_win32_hwnd_near_cursor_with_topmost(
+pub fn show_win32_hwnd_centered(raw_hwnd: usize, logical_w: i32, logical_h: i32) {
+    show_win32_hwnd_centered_with_topmost(
         raw_hwnd,
         logical_w,
         logical_h,
         super::is_hud_always_on_top(),
+        true,
     );
 }
 
@@ -318,14 +482,25 @@ pub fn clamp_win32_hwnd_to_work_area(raw_hwnd: usize, logical_w: i32, logical_h:
         let scale = (GetDpiForWindow(hwnd).max(96) as f32 / 96.0).clamp(1.0, 4.0);
         let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
         let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
-        let (phys_w, phys_h) =
+        let (client_w, client_h) =
             compute_clamped_physical_popup_size(logical_w, logical_h, scale, work_w, work_h);
-        let max_x = (mi.rcWork.right - phys_w).max(mi.rcWork.left);
-        let max_y = (mi.rcWork.bottom - phys_h).max(mi.rcWork.top);
-        let clamped_x = wr.left.clamp(mi.rcWork.left, max_x);
-        let clamped_y = wr.top.clamp(mi.rcWork.top, max_y);
+        let (border_w, border_h) = measure_window_border_offset(hwnd);
+        let (phys_w, phys_h) =
+            client_to_outer_size(client_w, client_h, border_w, border_h, work_w, work_h);
         let cur_w = wr.right - wr.left;
         let cur_h = wr.bottom - wr.top;
+        let (clamped_x, clamped_y) = centered_resize_origin(
+            wr.left,
+            wr.top,
+            cur_w,
+            cur_h,
+            phys_w,
+            phys_h,
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        );
         if clamped_x != wr.left || clamped_y != wr.top || cur_w != phys_w || cur_h != phys_h {
             let _ = SetWindowPos(
                 hwnd,
@@ -374,8 +549,7 @@ pub fn set_win32_hwnd_always_on_top(raw_hwnd: usize, always_on_top: bool) {
     };
 
     if raw_hwnd != 0 && raw_hwnd == super::registered_hud_hwnd() {
-        super::HUD_ALWAYS_ON_TOP.store(always_on_top, std::sync::atomic::Ordering::SeqCst);
-        super::HUD_LIFECYCLE.lock().set_always_on_top(always_on_top);
+        super::set_hud_always_on_top_state(always_on_top);
     }
     if raw_hwnd == 0 {
         return;
@@ -437,4 +611,31 @@ pub fn trim_win32_working_set() {
 #[cfg(not(target_os = "windows"))]
 pub fn trim_win32_working_set() {
     trim_process_heap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{centered_resize_origin, client_to_outer_size};
+
+    #[test]
+    fn client_to_outer_size_compensates_thickframe_borders_and_clamps_bounds() {
+        assert_eq!(client_to_outer_size(420, 540, 16, 8, 1920, 1080), (436, 548));
+        assert_eq!(client_to_outer_size(300, 390, 16, 8, 1920, 1080), (316, 398));
+        assert_eq!(client_to_outer_size(420, 540, -10, 999, 1920, 1080), (420, 604));
+        assert_eq!(client_to_outer_size(420, 540, 16, 8, 400, 500), (416, 508));
+    }
+
+    #[test]
+    fn centered_resize_origin_keeps_visual_center_and_clamps_to_work_area() {
+        // Normal (420x540) -> Mini (300x390) shrinks symmetrically around center.
+        assert_eq!(
+            centered_resize_origin(750, 200, 420, 540, 300, 390, 0, 0, 1920, 1040),
+            (810, 275)
+        );
+        // Expanding near right/bottom edge clamps cleanly inside work area.
+        assert_eq!(
+            centered_resize_origin(1600, 640, 300, 390, 420, 540, 0, 0, 1920, 1040),
+            (1500, 500)
+        );
+    }
 }

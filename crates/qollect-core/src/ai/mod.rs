@@ -25,6 +25,85 @@ struct ChatRequest {
     messages: Vec<ChatMessage>,
     max_tokens: u32,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChatChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+    #[serde(default)]
+    message: Option<Message>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+fn drain_sse_lines_from_bytes<F>(
+    byte_buf: &mut Vec<u8>,
+    saw_sse_data: &mut bool,
+    accumulated: &mut String,
+    on_delta: &mut F,
+) -> Result<(), AIError>
+where
+    F: FnMut(&str),
+{
+    while let Some(nl_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+        let mut line_bytes: Vec<u8> = byte_buf.drain(..=nl_pos).collect();
+        if line_bytes.last() == Some(&b'\n') {
+            line_bytes.pop();
+        }
+        if line_bytes.last() == Some(&b'\r') {
+            line_bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&line_bytes);
+        let trimmed = line.trim();
+        if let Some(payload) = trimmed.strip_prefix("data:") {
+            *saw_sse_data = true;
+            if let Some(delta) = extract_sse_delta_content(payload)? {
+                accumulated.push_str(&delta);
+                on_delta(&delta);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn wait_cancelled(cancel: &std::sync::atomic::AtomicBool) {
+    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn extract_sse_delta_content(data_payload: &str) -> Result<Option<String>, AIError> {
+    let trimmed = data_payload.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return Ok(None);
+    }
+    if let Some(err_msg) = extract_api_error_from_body(trimmed, false) {
+        return Err(AIError::ApiError(err_msg));
+    }
+    let chunk: StreamChatChunk = serde_json::from_str(trimmed)
+        .map_err(|e| AIError::ApiError(format!("Failed to parse stream chunk: {e}")))?;
+    let piece = chunk.choices.first().and_then(|c| {
+        c.delta
+            .content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.message.as_ref().and_then(|m| m.content.as_deref()).filter(|s| !s.is_empty()))
+            .map(ToString::to_string)
+    });
+    Ok(piece)
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +299,7 @@ impl AIService {
             }],
             max_tokens: MAX_AI_TAG_RESPONSE_TOKENS,
             temperature: 0.7,
+            stream: None,
         };
 
         let validated_base = validate_ai_base_url(self.config.current_provider.base_url())?;
@@ -329,6 +409,7 @@ impl AIService {
             }],
             max_tokens: 8,
             temperature: 0.0,
+            stream: None,
         };
         let response = crate::http_client::shared_client()
             .post(&url)
@@ -383,6 +464,7 @@ impl AIService {
             ],
             max_tokens: max_tokens.clamp(128, 2200),
             temperature: temperature.clamp(0.0, 1.2),
+            stream: None,
         };
 
         let validated_base = validate_ai_base_url(self.config.current_provider.base_url())?;
@@ -419,6 +501,154 @@ impl AIService {
         }
 
         Ok(output)
+    }
+
+    /// Stream chat completions via SSE (`stream: true`), invoking `on_delta` for each chunk.
+    /// Gracefully falls back to standard JSON parsing if a provider ignores `stream: true`.
+    pub async fn generate_structured_text_stream<F>(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: u32,
+        temperature: f32,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        mut on_delta: F,
+    ) -> Result<String, AIError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        use std::sync::atomic::Ordering;
+
+        if !self.config.enabled {
+            return Err(AIError::ConfigError("AI feature is disabled".to_string()));
+        }
+        let api_key = self.config.get_current_api_key();
+        if api_key.is_empty() {
+            return Err(AIError::ConfigError("API key is empty".to_string()));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AIError::ApiError("Cancelled".to_string()));
+        }
+
+        let request = ChatRequest {
+            model: self.config.get_current_model(),
+            messages: vec![
+                ChatMessage { role: "system".to_string(), content: system_prompt.to_string() },
+                ChatMessage { role: "user".to_string(), content: user_prompt.to_string() },
+            ],
+            max_tokens: max_tokens.clamp(128, 2200),
+            temperature: temperature.clamp(0.0, 1.2),
+            stream: Some(true),
+        };
+
+        let validated_base = validate_ai_base_url(self.config.current_provider.base_url())?;
+        let url = format!("{}/chat/completions", validated_base);
+        let mut response = crate::http_client::shared_client()
+            .post(&url)
+            .timeout(Duration::from_secs(120))
+            .header("Authorization", format!("Bearer {}", api_key))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
+            .json(&request)
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            let error_text =
+                crate::http_client::read_response_text_bounded(response, 64 * 1024).await?;
+            let formatted = extract_api_error_from_body(&error_text, true).unwrap_or(error_text);
+            return Err(AIError::ApiError(formatted));
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("application/json") {
+            let body = crate::http_client::read_response_text_bounded(response, MAX_AI_RESPONSE_BYTES).await?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AIError::ApiError("Cancelled".to_string()));
+            }
+            let chat_response = parse_chat_response(&body)?;
+            let output = chat_response
+                .choices
+                .first()
+                .and_then(|c| c.message.content.as_deref())
+                .map(|c| c.trim().to_string())
+                .unwrap_or_default();
+            if output.is_empty() {
+                return Err(AIError::ApiError("Empty response from model".to_string()));
+            }
+            on_delta(&output);
+            return Ok(output);
+        }
+
+        let mut raw_buf = Vec::new();
+        let mut byte_line_buf = Vec::new();
+        let mut accumulated = String::new();
+        let mut saw_sse_data = false;
+        let mut total_bytes = 0usize;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AIError::ApiError("Cancelled".to_string()));
+            }
+            let next_chunk = tokio::select! {
+                biased;
+                _ = wait_cancelled(&cancel) => {
+                    return Err(AIError::ApiError("Cancelled".to_string()));
+                }
+                res = response.chunk() => res?,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            total_bytes += chunk.len();
+            if total_bytes > MAX_AI_RESPONSE_BYTES {
+                break;
+            }
+            if !saw_sse_data {
+                raw_buf.extend_from_slice(&chunk);
+            }
+            byte_line_buf.extend_from_slice(&chunk);
+            drain_sse_lines_from_bytes(
+                &mut byte_line_buf,
+                &mut saw_sse_data,
+                &mut accumulated,
+                &mut on_delta,
+            )?;
+        }
+        if !byte_line_buf.is_empty() {
+            byte_line_buf.push(b'\n');
+            drain_sse_lines_from_bytes(
+                &mut byte_line_buf,
+                &mut saw_sse_data,
+                &mut accumulated,
+                &mut on_delta,
+            )?;
+        }
+        if !saw_sse_data && !raw_buf.is_empty() {
+            let body = String::from_utf8_lossy(&raw_buf);
+            let chat_response = parse_chat_response(&body)?;
+            let output = chat_response
+                .choices
+                .first()
+                .and_then(|c| c.message.content.as_deref())
+                .map(|c| c.trim().to_string())
+                .unwrap_or_default();
+            if !output.is_empty() {
+                on_delta(&output);
+                return Ok(output);
+            }
+        }
+
+        let final_text = accumulated.trim().to_string();
+        if final_text.is_empty() {
+            return Err(AIError::ApiError("Empty response from model".to_string()));
+        }
+        Ok(final_text)
     }
 
     pub async fn translate_text(
@@ -525,5 +755,45 @@ mod tests {
 
         let (empty_tags, _, _, _) = parse_ai_tag_output("TAGS: none\n");
         assert!(empty_tags.is_empty());
+
+        for non_code in ["plaintext", "PLAINTEXT", "plain", "text", "txt"] {
+            let (_, parsed_lang, _, _) =
+                parse_ai_tag_output(&format!("LANG: {non_code}\nTITLE: Memo\nTAGS: note"));
+            assert_eq!(parsed_lang, None, "non-code LANG '{non_code}' must be stripped");
+        }
+    }
+
+    #[test]
+    fn extract_sse_delta_content_handles_chunks_done_and_errors() {
+        assert_eq!(extract_sse_delta_content("[DONE]").unwrap(), None);
+        assert_eq!(
+            extract_sse_delta_content(r#"{"choices":[{"delta":{"content":"hello"}}]}"#).unwrap(),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            extract_sse_delta_content(r#"{"choices":[{"delta":{}}]}"#).unwrap(),
+            None
+        );
+        assert!(extract_sse_delta_content(r#"{"error":{"message":"quota exceeded"}}"#).is_err());
+    }
+
+    #[test]
+    fn drain_sse_lines_preserves_multibyte_cjk_split_across_byte_chunks() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界🚀\"}}]}\n\ndata: [DONE]\n";
+        let mut buf = Vec::new();
+        let mut saw = false;
+        let mut acc = String::new();
+        let mut deltas = Vec::new();
+        for &b in sse.as_bytes() {
+            buf.push(b);
+            drain_sse_lines_from_bytes(&mut buf, &mut saw, &mut acc, &mut |d| {
+                deltas.push(d.to_string());
+            })
+            .unwrap();
+        }
+        assert!(saw);
+        assert_eq!(acc, "你好世界🚀");
+        assert!(!acc.contains('\u{FFFD}'));
+        assert_eq!(deltas, vec!["你好世界🚀"]);
     }
 }

@@ -114,6 +114,27 @@ impl QollectPresenter {
         .map_err(PresenterError::internal)?
     }
 
+    pub async fn run_ai_assistant_stream_async<F>(
+        self: &Arc<Self>,
+        source: String,
+        preset: &'static str,
+        custom_prompt: Option<String>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        on_delta: F,
+    ) -> PresenterResult<String>
+    where
+        F: FnMut(&str) + Send + 'static,
+    {
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            mgr.run_ai_assistant_action_stream(&source, preset, custom_prompt.as_deref(), cancel, on_delta)
+                .await
+                .map_err(PresenterError::network)
+        })
+        .await
+        .map_err(PresenterError::internal)?
+    }
+
     pub async fn generate_ai_tags_async(
         self: &Arc<Self>,
         item_id: String,
@@ -215,7 +236,9 @@ impl QollectPresenter {
                 if !is_still_idle() {
                     return;
                 }
-                mgr.shrink_database_memory().await;
+                if stage_idx >= 1 {
+                    mgr.shrink_database_memory().await;
+                }
                 on_after_shrink(stage_idx);
             }
         });

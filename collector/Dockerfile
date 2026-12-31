@@ -14,7 +14,7 @@ FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 1000 -S qollect && adduser -u 1000 -S -G qollect qollect \
-    && mkdir -p /data/events /data/context \
+    && mkdir -p /data/events \
     && chown -R qollect:qollect /data
 
 COPY --from=build /out/qollect-collector /usr/local/bin/qollect-collector

@@ -32,6 +32,10 @@ pub struct UiLayoutPrefs {
     #[serde(default)]
     pub glass_opacity: Option<f32>,
     #[serde(default)]
+    pub last_hud_x: Option<i32>,
+    #[serde(default)]
+    pub last_hud_y: Option<i32>,
+    #[serde(default)]
     pub tray_pin_hint_dismissed: bool,
 }
 
@@ -46,6 +50,8 @@ impl Default for UiLayoutPrefs {
             quick_note_draft: String::new(),
             quick_note_bg: None,
             glass_opacity: None,
+            last_hud_x: None,
+            last_hud_y: None,
             tray_pin_hint_dismissed: false,
         }
     }
@@ -68,7 +74,7 @@ pub enum SurfaceMode {
     Collection,
 }
 
-/// Window layout density (`420x540` Normal HUD vs `340x460` Mini compact HUD).
+/// Window layout density (`420x540` Normal HUD vs `300x390` Mini compact HUD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WindowDensity {
     #[default]
@@ -182,6 +188,8 @@ pub struct StreamFilterState {
     /// Committed query actively applied against `qollect-core` SQLite search.
     pub committed_query: String,
     pub type_filter: ContentTypeFilter,
+    #[serde(default)]
+    pub source_app: Option<String>,
     pub selected_tags: Vec<String>,
     #[serde(default = "default_tag_match_all")]
     pub tag_match_all: bool,
@@ -196,6 +204,7 @@ impl Default for StreamFilterState {
             input_query: String::new(),
             committed_query: String::new(),
             type_filter: ContentTypeFilter::All,
+            source_app: None,
             selected_tags: Vec::new(),
             tag_match_all: true,
             date_range: None,
@@ -209,6 +218,7 @@ impl StreamFilterState {
     pub fn has_committed_user_filters(&self) -> bool {
         !self.committed_query.trim().is_empty()
             || self.type_filter != ContentTypeFilter::All
+            || self.source_app.as_deref().is_some_and(|s| !s.trim().is_empty())
             || !self.selected_tags.is_empty()
             || self.date_range.is_some()
     }
@@ -220,6 +230,7 @@ impl StreamFilterState {
     pub fn has_structured_filters(&self, surface: SurfaceMode) -> bool {
         surface == SurfaceMode::Collection
             || self.type_filter != ContentTypeFilter::All
+            || self.source_app.as_deref().is_some_and(|s| !s.trim().is_empty())
             || !self.selected_tags.is_empty()
             || self.date_range.is_some()
     }
@@ -248,6 +259,9 @@ impl StreamFilterState {
         let mut tag_filter = Vec::new();
         let mut source_filter = Vec::new();
         let mut type_tag_filter = Vec::new();
+        if let Some(src) = self.source_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            source_filter.push(src.to_string());
+        }
 
         let (inline_tags, _) =
             parse_inline_tag_query_with_known_tags(self.committed_query.trim(), known_tags);
@@ -318,6 +332,7 @@ impl StreamFilterState {
         self.input_query.clear();
         self.committed_query.clear();
         self.type_filter = ContentTypeFilter::All;
+        self.source_app = None;
         self.selected_tags.clear();
         self.date_range = None;
         self.page_limit = DEFAULT_PAGE_SIZE;
@@ -429,6 +444,12 @@ pub struct ViewSnapshot {
     pub scroll_to_top_seq: u64,
     pub today_count: usize,
     pub latest_capture_seq: u64,
+    #[serde(default)]
+    pub data_cleared_seq: u64,
+    #[serde(default)]
+    pub single_click_paste: bool,
+    #[serde(default)]
+    pub glass_opacity_pct: Option<u8>,
     pub last_error: Option<String>,
 }
 
@@ -453,6 +474,9 @@ impl Default for ViewSnapshot {
             scroll_to_top_seq: 0,
             today_count: 0,
             latest_capture_seq: 0,
+            data_cleared_seq: 0,
+            single_click_paste: false,
+            glass_opacity_pct: None,
             last_error: None,
         }
     }

@@ -17,8 +17,9 @@ pub use error::{PresenterError, PresenterResult};
 pub use facade::{wait_either, wait_event_or_watch};
 pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
 pub use format::{
-    ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind, TimelineBucket,
-    TimelineTone, file_icon_for_ext, split_search_highlight_spans,
+    CardPeekContent, ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind,
+    TimelineBucket, TimelineTone, build_card_peek_content, file_icon_for_ext,
+    split_search_highlight_spans,
 };
 pub use i18n::email::{
     EmailText, email_text, load_failed as email_load_failed, save_failed as email_save_failed,
@@ -47,7 +48,8 @@ pub use presenter::{
 pub use settings::{
     AiProviderKind, AiProviderProfileDto, AiSaveRequest, AiSettingsDto, BackupExportSummary,
     BackupImportSummary, CollectorSaveRequest, CollectorSettingsDto, CollectorSyncSummary,
-    GeneralSettingsDto, OcrEngineKind, OcrSaveRequest, OcrSettingsDto, SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot,
+    GeneralSettingsDto, OcrEngineKind, OcrSaveRequest, OcrSettingsDto, PlatformCapabilitiesDto,
+    SECRET_MASK_SENTINEL, SettingsPresenter, SettingsSnapshot,
     StorageSummaryDto, UpdateCheckResult, UpdateDownloadProgress, UpdateManifestDto,
 };
 pub use share_settings::{ShareRelaySaveRequest, ShareRelaySettingsDto};

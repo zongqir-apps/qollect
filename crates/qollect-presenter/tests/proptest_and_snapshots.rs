@@ -307,14 +307,14 @@ async fn snapshot_projected_card_view_models() {
         "queue_badge": null,
         "quick_entities": [
           {
-            "kind": "Email",
-            "label": "alice@example.com",
-            "value": "alice@example.com"
-          },
-          {
             "kind": "VerificationCode",
             "label": "482913",
             "value": "482913"
+          },
+          {
+            "kind": "Email",
+            "label": "alice@example.com",
+            "value": "alice@example.com"
           }
         ],
         "raw_image_path": null,

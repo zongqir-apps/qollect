@@ -85,10 +85,7 @@ pub fn push_common_search_filters(
 
     if filters.require_code_language == Some(true) {
         qb.push(" AND ");
-        qb.push(cols.code_language_col);
-        qb.push(" IS NOT NULL AND TRIM(");
-        qb.push(cols.code_language_col);
-        qb.push(") != ''");
+        push_meaningful_code_language_sql(qb, cols.code_language_col);
     }
 
     if let Some(is_favorite) = filters.is_favorite {
@@ -170,11 +167,7 @@ pub fn push_common_search_filters(
                     qb.push(" OR ");
                 }
                 if item_type == "code" {
-                    qb.push("(");
-                    qb.push(cols.code_language_col);
-                    qb.push(" IS NOT NULL AND TRIM(");
-                    qb.push(cols.code_language_col);
-                    qb.push(") != '')");
+                    push_meaningful_code_language_sql(qb, cols.code_language_col);
                 } else {
                     qb.push("LOWER(");
                     qb.push(cols.type_col);
@@ -198,6 +191,16 @@ pub fn push_common_search_filters(
         qb.push(" <= ");
         qb.push_bind(date_range.end);
     }
+}
+
+fn push_meaningful_code_language_sql(qb: &mut QueryBuilder<'_, Sqlite>, col: &str) {
+    qb.push("(");
+    qb.push(col);
+    qb.push(" IS NOT NULL AND TRIM(");
+    qb.push(col);
+    qb.push(") != '' AND LOWER(TRIM(");
+    qb.push(col);
+    qb.push(")) NOT IN ('plaintext', 'plain', 'text', 'txt'))");
 }
 
 #[cfg(test)]
@@ -235,6 +238,7 @@ mod tests {
         assert!(!sql.contains("Chrome"));
         assert!(sql.contains("json_each(tags)"));
         assert!(sql.contains("is_favorite = ?"));
+        assert!(sql.contains("NOT IN ('plaintext', 'plain', 'text', 'txt')"));
         assert!(sql.contains("created_at >= ? AND created_at <= ?"));
     }
 

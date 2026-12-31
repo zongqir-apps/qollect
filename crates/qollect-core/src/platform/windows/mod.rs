@@ -24,6 +24,7 @@ static LISTENER_STOPPED: AtomicBool = AtomicBool::new(false);
 /// Low-frequency fallback check solely for rare remote-desktop clipboard-chain edge cases.
 const CLIPBOARD_FALLBACK_POLL_MS: u64 = 3000;
 const CLIPBOARD_READ_RETRIES: usize = 8;
+pub(super) const CLIPBOARD_WRITE_RETRIES: usize = 8;
 const CLIPBOARD_READ_RETRY_DELAY_MS: u64 = 25;
 const INTERNAL_SEQUENCE_CAPTURE_RETRIES: usize = 20;
 const INTERNAL_SEQUENCE_CAPTURE_DELAY_MS: u64 = 5;
@@ -113,7 +114,7 @@ impl ClipboardGuard {
                     last_err = err;
                     if attempt + 1 < attempts {
                         std::thread::sleep(std::time::Duration::from_millis(
-                            10 * (attempt as u64 + 1),
+                            (10 * (attempt as u64 + 1)).min(40),
                         ));
                     }
                 }
@@ -452,6 +453,7 @@ impl PlatformClipboard for WindowsClipboard {
         let _write_guard = self.write_mutex.lock().await;
         let last_sequence = self.last_sequence.clone();
         let skip_sequence = self.skip_sequence.clone();
+        let owner_hwnd = self.hwnd;
 
         tokio::task::spawn_blocking(move || -> Result<(), ClipboardError> {
             struct SkipSequenceResetGuard {
@@ -517,7 +519,7 @@ impl PlatformClipboard for WindowsClipboard {
 
             match prepared {
                 PreparedWrite::PlainText(plain) => {
-                    Self::set_unicode_text(&plain)?;
+                    Self::set_unicode_text(Some(owner_hwnd.as_hwnd()), &plain)?;
                 }
                 PreparedWrite::Image {
                     png_bytes,
@@ -525,10 +527,16 @@ impl PlatformClipboard for WindowsClipboard {
                     height,
                     rgba,
                 } => {
-                    Self::set_clipboard_image(&png_bytes, width, height, &rgba)?;
+                    Self::set_clipboard_image(
+                        Some(owner_hwnd.as_hwnd()),
+                        &png_bytes,
+                        width,
+                        height,
+                        &rgba,
+                    )?;
                 }
                 PreparedWrite::Files(paths) => {
-                    Self::set_file_paths(&paths)?;
+                    Self::set_file_paths(Some(owner_hwnd.as_hwnd()), &paths)?;
                 }
             }
 
@@ -575,7 +583,8 @@ impl PlatformClipboard for WindowsClipboard {
             };
 
             unsafe {
-                let _clip_guard = ClipboardGuard::open_with_retry(Some(hwnd.as_hwnd()), 5)?;
+                let _clip_guard =
+                    ClipboardGuard::open_with_retry(Some(hwnd.as_hwnd()), CLIPBOARD_WRITE_RETRIES)?;
                 EmptyClipboard().map_err(|e| {
                     ClipboardError::AccessError(format!("Failed to empty clipboard: {}", e))
                 })?;

@@ -11,7 +11,8 @@ use qollect_host::{
     hud_lifecycle_explicit_show, hud_lifecycle_is_visible, hud_lifecycle_try_blur_hide,
     hud_window_corner_radius_px, init_hud_lifecycle, is_win32_autostart_enabled,
     is_win32_hwnd_visible_or_unbound, launch_silent_windows_installer, parse_global_hotkey,
-    record_external_active_window, register_hud_hwnd_and_install_guard, resolve_startup_hotkey,
+    record_external_active_window, register_hud_hwnd_and_install_guard_themed,
+    resolve_startup_hotkey,
     set_hud_target_logical_size, set_win32_autostart, set_win32_hwnd_always_on_top,
     trim_process_heap, trim_win32_working_set,
 };
@@ -70,22 +71,32 @@ impl SystemIntegrationPort for NativeSystemIntegrationPort {
         Ok(())
     }
     fn window_corner_radius_px(&self) -> f32 { hud_window_corner_radius_px() }
+    fn prefers_reduced_motion(&self) -> bool { qollect_host::prefers_reduced_motion() }
+    fn set_hud_position_mode(&self, mode: &str) {
+        qollect_host::set_hud_position_mode(qollect_host::HudPositionMode::from_str_lossy(mode));
+    }
+    fn record_last_hud_position(&self, x: i32, y: i32) {
+        qollect_host::record_last_hud_position(x, y);
+    }
+    fn last_hud_position(&self) -> Option<(i32, i32)> {
+        qollect_host::last_hud_position()
+    }
     fn trim_process_heap(&self) { trim_process_heap(); }
     fn trim_working_set(&self) { trim_win32_working_set(); }
 }
 
 pub const MIN_NORMAL_WIDTH_PX: f32 = 380.0;
-pub const MAX_NORMAL_WIDTH_PX: f32 = 760.0;
+pub const MAX_NORMAL_WIDTH_PX: f32 = 540.0;
 pub const MIN_NORMAL_HEIGHT_PX: f32 = 400.0;
-pub const MAX_NORMAL_HEIGHT_PX: f32 = 900.0;
+pub const MAX_NORMAL_HEIGHT_PX: f32 = 680.0;
 
 /// Window pixel dimensions `(width, height)` for each HUD density mode:
-/// - `Mini`: sleek compact portrait (`340x460`, W/H `0.74`)
+/// - `Mini`: truly compact portrait (`300x390`, W/H `0.77`)
 /// - `Normal`: balanced drawer-capable HUD (`420x540`, W/H `0.78`, resizable via native edges)
 pub fn window_size_for_density(density: WindowDensity) -> (f32, f32) {
     match density {
         WindowDensity::Normal => (420.0, 540.0),
-        WindowDensity::Mini => (340.0, 460.0),
+        WindowDensity::Mini => (300.0, 390.0),
     }
 }
 
@@ -106,23 +117,61 @@ pub fn resolve_hud_window_size(
     }
 }
 
+/// Resolve the logical window dimensions for `NativeShellHost::show_window`, ensuring a
+/// Mini-sized or stale viewport (`< MIN_NORMAL_*`) never ratchets `WindowDensity::Normal`
+/// down to `380×400` instead of restoring persisted/default Normal dimensions.
+pub fn resolve_show_hud_window_size(
+    density: WindowDensity,
+    cur_w: f32,
+    cur_h: f32,
+    saved_normal_w: Option<f32>,
+    saved_normal_h: Option<f32>,
+) -> (f32, f32) {
+    match density {
+        WindowDensity::Mini => resolve_hud_window_size(WindowDensity::Mini, None, None),
+        WindowDensity::Normal => {
+            let valid_normal = cur_w >= MIN_NORMAL_WIDTH_PX && cur_h >= MIN_NORMAL_HEIGHT_PX;
+            resolve_hud_window_size(
+                WindowDensity::Normal,
+                valid_normal.then_some(cur_w).or(saved_normal_w),
+                valid_normal.then_some(cur_h).or(saved_normal_h),
+            )
+        }
+    }
+}
+
 /// Platform window/focus side-effect adapter invoked when `QollectPresenter` emits `ShellEffect`s.
 pub trait HudShellHost: Send + Sync + 'static {
     fn on_before_show_hud(&self) {}
     fn on_show_window(&self) {}
     fn on_hide_window(&self);
+    fn on_prepare_foreground_auto_paste(&self) {}
     fn on_trigger_foreground_auto_paste(&self);
     fn set_always_on_top(&self, _always_on_top: bool) {}
     fn is_always_on_top(&self) -> bool {
         false
     }
     fn clamp_to_work_area(&self, _logical_w: f32, _logical_h: f32) {}
+    /// Returns `true` when backed by a bound native Win32 HWND that performs atomic
+    /// move+resize via `resize_and_clamp_native` (which MUST run outside GPUI's `App` borrow).
+    fn supports_native_resize(&self) -> bool {
+        false
+    }
+    /// Atomically resize and clamp the native OS window when backed by a bound Win32 HWND.
+    /// Must only be invoked on the UI thread outside GPUI's `App::borrow_mut()` scope so
+    /// Win32's synchronous `WM_SIZE`/`WM_MOVE` callbacks cleanly update `Window.viewport_size`.
+    fn resize_and_clamp_native(&self, _logical_w: f32, _logical_h: f32) -> bool {
+        false
+    }
     fn update_target_logical_size(&self, _logical_w: f32, _logical_h: f32) {}
     fn try_blur_auto_hide(&self, _blocked_by_ui: bool) -> bool {
         false
     }
     fn is_window_visible(&self) -> bool {
         true
+    }
+    fn is_native_hud_visible(&self) -> bool {
+        false
     }
     fn is_exit_requested(&self) -> bool {
         false
@@ -182,6 +231,7 @@ impl NativeShellHost {
         window: &Window,
         initial_w: f32,
         initial_h: f32,
+        is_dark: bool,
         tray_daemon: &TrayDaemonHandle,
     ) {
         let initial_visible = self.visible.load(Ordering::SeqCst);
@@ -190,7 +240,7 @@ impl NativeShellHost {
             if let RawWindowHandle::Win32(win32) = wh.as_raw() {
                 let raw = win32.hwnd.get() as usize;
                 self.native_hwnd.store(raw, Ordering::SeqCst);
-                register_hud_hwnd_and_install_guard(raw);
+                register_hud_hwnd_and_install_guard_themed(raw, is_dark);
                 if !initial_visible {
                     hide_win32_hwnd(raw, true);
                 }
@@ -213,18 +263,42 @@ impl NativeShellHost {
         self.presenter.arm_idle_memory_trim();
     }
 
-    /// Instantly surface the warm HUD near cursor via UI-thread Win32 APIs (zero synthetic Alt keys,
-    /// zero async `window.resize()` race on Windows).
-    pub fn show_window_near_cursor(&self, window: &mut Window, density: WindowDensity) {
+    /// Instantly surface the warm HUD centered slightly above vertical center via UI-thread
+    /// Win32 APIs (zero synthetic Alt keys, zero async `window.resize()` race on Windows).
+    pub fn show_window(self: &Arc<Self>, window: &mut Window, density: WindowDensity, cx: &mut App) {
         self.on_show_window();
         let vp = window.viewport_size();
         let (cur_w, cur_h) = (f32::from(vp.width), f32::from(vp.height));
-        let valid = cur_w >= 290.0 && cur_h >= 340.0;
-        let (win_w, win_h) = resolve_hud_window_size(density, valid.then_some(cur_w), valid.then_some(cur_h));
+        let (saved_w, saved_h) = if density == WindowDensity::Normal {
+            let prefs = self.presenter.load_ui_prefs();
+            (prefs.normal_width, prefs.normal_height)
+        } else {
+            (None, None)
+        };
+        let (win_w, win_h) = resolve_show_hud_window_size(density, cur_w, cur_h, saved_w, saved_h);
         set_hud_target_logical_size(win_w.round() as i32, win_h.round() as i32);
-        let _ = hud_lifecycle_explicit_show();
+        #[cfg(target_os = "windows")]
+        {
+            let host = Arc::clone(self);
+            let win_handle = Window::window_handle(window);
+            cx.spawn(async move |cx| {
+                if !host.visible.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Run Win32 SetWindowPos outside GPUI's active App::borrow_mut() scope so
+                // synchronous WM_SIZE / WM_MOVE / WM_DPICHANGED callbacks cleanly update
+                // Window.viewport_size and Window.scale_factor.
+                let _ = hud_lifecycle_explicit_show();
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    window.bounds_changed(cx);
+                });
+            })
+            .detach();
+        }
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = cx;
+            let _ = hud_lifecycle_explicit_show();
             if (cur_w - win_w).abs() > 1.0 || (cur_h - win_h).abs() > 1.0 {
                 window.resize(size(px(win_w), px(win_h)));
             }
@@ -263,6 +337,10 @@ impl HudShellHost for NativeShellHost {
         set_hud_target_logical_size(logical_w.round() as i32, logical_h.round() as i32);
     }
 
+    fn on_prepare_foreground_auto_paste(&self) {
+        qollect_host::prepare_foreground_auto_paste();
+    }
+
     fn on_trigger_foreground_auto_paste(&self) {
         qollect_host::spawn_foreground_auto_paste();
     }
@@ -280,12 +358,34 @@ impl HudShellHost for NativeShellHost {
         );
     }
 
+    fn supports_native_resize(&self) -> bool {
+        cfg!(target_os = "windows") && self.native_hwnd.load(Ordering::SeqCst) != 0
+    }
+
+    fn resize_and_clamp_native(&self, logical_w: f32, logical_h: f32) -> bool {
+        let hwnd = self.native_hwnd.load(Ordering::SeqCst);
+        if cfg!(target_os = "windows") && hwnd != 0 {
+            qollect_host::clamp_win32_hwnd_to_work_area(
+                hwnd,
+                logical_w.round() as i32,
+                logical_h.round() as i32,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     fn is_always_on_top(&self) -> bool {
         self.always_on_top.load(Ordering::SeqCst)
     }
 
     fn is_window_visible(&self) -> bool {
         self.is_effectively_visible()
+    }
+
+    fn is_native_hud_visible(&self) -> bool {
+        hud_lifecycle_is_visible()
     }
 
     fn is_exit_requested(&self) -> bool {
@@ -321,6 +421,7 @@ pub fn attach_resident_daemon_coordinator(
             window,
             if w >= 200.0 { w } else { def_w },
             if h >= 200.0 { h } else { def_h },
+            cx.theme().is_dark(),
             &tray_daemon,
         );
         apply_window_rounding_for_gpui_window(window, cx.theme().is_dark());
@@ -379,7 +480,7 @@ pub fn attach_resident_daemon_coordinator(
                             update_hud(cx, &mut |e, w, cx| {
                                 shell_host.on_show_window();
                                 if let Some(h) = settings_handles.as_ref() { h.trigger_deferred_update_check_once(cx); }
-                                e.update(cx, |v, cx| { v.mark_shown_now(); v.focus_root(w, cx); v.dispatch_intent(PresenterAction::SetPanelVisible(true), w, cx); });
+                                e.update(cx, |v, cx| { v.mark_shown_now(); v.focus_search_box_for_wake(w, cx); v.dispatch_intent(PresenterAction::SetPanelVisible(true), w, cx); });
                             })
                         }
                         TrayDaemonEvent::HudHiddenSync { epoch } if epoch == hud_lifecycle_epoch() => {
@@ -454,8 +555,8 @@ fn show_hud_on_ui_thread(
 ) {
     if let Some(handles) = settings_handles { handles.trigger_deferred_update_check_once(cx); }
     let density = hud.read(cx).snapshot().density;
-    hud.update(cx, |v, cx| { v.mark_shown_now(); v.focus_root(window, cx); });
-    if let Some(nh) = native_host_opt { nh.show_window_near_cursor(window, density); } else {
+    hud.update(cx, |v, cx| { v.mark_shown_now(); v.focus_search_box_for_wake(window, cx); });
+    if let Some(nh) = native_host_opt { nh.show_window(window, density, cx); } else {
         shell_host.on_show_window();
         let (w, h) = window_size_for_density(density);
         window.resize(size(px(w), px(h)));

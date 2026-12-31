@@ -11,7 +11,7 @@ use gpui_kit::{Context, ObjectFit, Role, SharedString, div, img, px};
 use qollect_presenter::{PreviewViewModel, hud_text};
 
 use crate::hud_view::{QollectHudView, resolve_preview_display_text};
-use crate::modals::{FilePreviewAction, LightboxState, render_file_preview_stage};
+use crate::modals::{FilePreviewAction, render_file_preview_stage};
 use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, TEXT_BODY, TEXT_MICRO, lucide_icon};
 
 pub(crate) fn preview_body_typography(is_code: bool) -> (f32, f32) {
@@ -38,18 +38,21 @@ impl QollectHudView {
             let lightbox_img_path = preview.raw_image_path.as_deref()
                 .filter(|p| !p.trim().is_empty())
                 .unwrap_or(img_path);
-            let (fg_muted, is_visible) = (palette.text_tertiary, self.snapshot.is_panel_visible);
+            let (fg_muted, is_visible) = (palette.text_tertiary, self.should_render_thumbnails());
             let ocr_clean = preview.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-            let (lb_id, lb_path) = (preview.id.clone(), lightbox_img_path.to_string());
-            let (ocr_item_id, ocr_busy) = (preview.id.clone(), self.in_flight_ocr_ids.contains(&preview.id));
+            let (lb_id, lb_path, lb_thumb) = (
+                preview.id.clone(),
+                lightbox_img_path.to_string(),
+                img_path.to_string(),
+            );
+            let (ocr_item_id, ocr_busy) = (preview.id.clone(), self.ephemeral.in_flight_ocr_ids.contains(&preview.id));
             return v_flex()
                 .id("hud-preview-image-stage").test_support().flex_1().w_full().px(px(14.)).py(px(4.)).gap_2().overflow_hidden()
                 .child(
                     div().id("hud-preview-image-box").test_support().relative().flex_1().w_full().min_h(px(150.))
                         .rounded(px(RADIUS_MD)).bg(palette.input_bg).border_1().border_color(palette.thumb_inner_border()).overflow_hidden().cursor_pointer()
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            t.lightbox = Some(LightboxState::new(lb_id.clone(), lb_path.clone()));
-                            cx.notify();
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            t.open_lightbox_for_item(lb_id.clone(), lb_path.clone(), Some(lb_thumb.clone()), w, cx);
                         }))
                         .when(is_visible, |box_el| {
                             box_el.child(
@@ -100,10 +103,21 @@ impl QollectHudView {
                 .when_some(ocr_clean, |col, ocr| {
                     col.child(
                         v_flex().id("hud-preview-ocr-drawer").role(Role::Region).test_support()
-                            .aria_label(SharedString::from(ocr.clone()))
-                            .w_full().max_h(px(140.)).p(px(8.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).overflow_y_scroll()
-                            .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child("OCR"))
-                            .child(div().text_size(px(12.)).text_color(palette.text_primary).child(ocr)),
+                            .aria_label(SharedString::from(ocr))
+                            .w_full().h(px(124.)).p(px(8.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).overflow_hidden()
+                            .child(div().flex_shrink_0().text_size(px(TEXT_MICRO)).text_color(palette.accent).child("OCR"))
+                            .child(
+                                div().key_context(crate::keymap::HUD_PREVIEW_CONTEXT).flex_1().w_full().min_h_0().overflow_hidden().child(
+                                    Editor::new(&self.preview.textarea)
+                                        .readonly(true)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .h_full()
+                                        .font_family(cx.theme().font_family.clone())
+                                        .text_size(px(12.))
+                                        .line_height(px(18.)),
+                                ),
+                            ),
                     )
                 })
                 .into_any_element();
@@ -137,15 +151,15 @@ impl QollectHudView {
             });
         }
         let display_text = resolve_preview_display_text(preview, loc);
-        let is_truncated = preview.is_render_truncated && self.expanded_preview_id.as_deref() != Some(preview.id.as_str());
+        let is_truncated = preview.is_render_truncated && self.preview.expanded_id.as_deref() != Some(preview.id.as_str());
         let (is_code, expand_id) = (preview.code_language.is_some(), preview.id.clone());
         let (body_font_px, body_line_h) = preview_body_typography(is_code);
         v_flex().id("hud-preview-body").test_support().aria_label(SharedString::from(display_text))
             .flex_1().w_full().px(px(14.)).pt(px(10.)).pb(px(8.)).gap(px(4.)).overflow_hidden()
             .child(
-                div().flex_1().w_full().overflow_hidden()
+                div().key_context(crate::keymap::HUD_PREVIEW_CONTEXT).flex_1().w_full().overflow_hidden()
                     .child(
-                        Editor::new(&self.preview_textarea)
+                        Editor::new(&self.preview.textarea)
                             .readonly(true)
                             .appearance(false)
                             .bordered(false)

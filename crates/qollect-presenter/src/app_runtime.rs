@@ -13,7 +13,6 @@ use qollect_core::ocr::OcrService;
 use qollect_core::repository::clipboard_repo::ClipboardRepository;
 use qollect_core::repository::config_repo::ConfigRepository;
 
-use crate::actions::PresenterAction;
 use crate::error::{PresenterError, PresenterResult};
 use crate::i18n::errors::ErrorMessageKey;
 use crate::presenter::{PresenterEventBridge, QollectPresenter};
@@ -25,6 +24,7 @@ pub struct StartupConfigSnapshot {
     pub language: String,
     pub toggle_window_shortcut_enabled: bool,
     pub toggle_window_shortcut: String,
+    pub hud_position_mode: String,
     pub is_paused: bool,
 }
 
@@ -140,22 +140,21 @@ async fn init_core_and_presenter(
     let platform = qollect_core::platform::create_platform()
         .map_err(|e| PresenterError::clipboard(format!("init OS clipboard backend: {e}")))?;
 
-    let ai_cfg = config_repo
-        .load_ai_config()
-        .await
+    let (ai_res, ocr_res, general_res) = tokio::join!(
+        config_repo.load_ai_config(),
+        config_repo.load_ocr_config(),
+        config_repo.load_general_config(),
+    );
+    let ai_cfg = ai_res
         .ok()
         .flatten()
         .unwrap_or_else(AIConfig::default);
-    let ocr_service = config_repo
-        .load_ocr_config()
-        .await
+    let ocr_service = ocr_res
         .ok()
         .flatten()
         .filter(|cfg| cfg.enabled)
         .and_then(|cfg| OcrService::new_with_ai(cfg, Some(&ai_cfg)).ok());
-    let general_cfg = config_repo
-        .load_general_config()
-        .await
+    let general_cfg = general_res
         .ok()
         .flatten()
         .unwrap_or_default();
@@ -183,16 +182,16 @@ async fn init_core_and_presenter(
         eprintln!("[qollect-presenter] Warning: clipboard listener registration failed: {err}");
     }
 
-    presenter.dispatch(PresenterAction::Initialize).await?;
-    let _ = presenter
-        .dispatch(PresenterAction::SetPanelVisible(initial_visible))
-        .await;
+    presenter
+        .initialize_for_startup(initial_visible, &general_cfg)
+        .await?;
 
     let startup_config = StartupConfigSnapshot {
         theme_mode: general_cfg.theme_mode,
         language: general_cfg.language,
         toggle_window_shortcut_enabled: general_cfg.toggle_window_shortcut_enabled,
         toggle_window_shortcut: general_cfg.toggle_window_shortcut,
+        hud_position_mode: general_cfg.hud_position_mode,
         is_paused: manager.is_paused(),
     };
 

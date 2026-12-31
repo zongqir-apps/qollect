@@ -1,6 +1,6 @@
 {$QOLLECT_DOMAIN} {
 	request_body {
-		max_size 5MB
+		max_size 512KB
 	}
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"

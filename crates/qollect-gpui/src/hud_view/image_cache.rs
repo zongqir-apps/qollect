@@ -24,6 +24,11 @@ impl BoundedImageCache {
         })
     }
 
+    pub(crate) fn remove(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) {
+        self.order.retain(|r| r != resource);
+        self.inner.update(cx, |cache, cx| cache.remove(resource, window, cx));
+    }
+
     pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut App) {
         self.order.clear();
         self.inner.update(cx, |cache, cx| cache.clear(window, cx));
@@ -35,6 +40,10 @@ impl BoundedImageCache {
 
     pub(crate) fn is_empty(&self, cx: &App) -> bool {
         self.inner.read(cx).is_empty()
+    }
+
+    pub(crate) fn has_cached(&self, resource: &Resource) -> bool {
+        self.order.contains(resource)
     }
 }
 

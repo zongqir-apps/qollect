@@ -9,9 +9,10 @@ pub fn brand_icon_image() -> Arc<Image> {
     }))
 }
 icon_assets!(QollectCustomIcons, [
-    Binary, Braces, ChevronsDown, CircleAlert, ClipboardPaste, Clock, Code, Database, Download,
-    Expand, FileArchive, FileCode, FilePenLine, FileSpreadsheet, Image, KeyRound, Keyboard, Layers,
-    LayoutGrid, Link, ListOrdered, Mail, Maximize2, Minimize2, Music, Pencil, Pin, Plug, QrCode,
+    AppWindow, ArrowUpToLine, Binary, Braces, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+    ChevronsDown, CircleAlert, ClipboardPaste, Clock, Code, Database, Download,
+    Expand, Eye, FileArchive, FileCode, FilePenLine, FileSpreadsheet, Image, KeyRound, Keyboard, Layers,
+    LayoutGrid, Link, ListOrdered, Mail, Maximize, Maximize2, Minimize2, Music, Pencil, Pin, Plug, QrCode,
     Radar, Reply, ScanText, SearchX, SlidersHorizontal, Sparkles, SquareCheck, SquarePen,
     StickyNote, Tag, Trash, Type, Video, WandSparkles, X, ZoomIn, ZoomOut,
 ]);

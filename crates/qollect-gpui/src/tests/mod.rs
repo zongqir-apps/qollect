@@ -87,17 +87,23 @@ pub(super) struct RecordingShellHost {
     visible: AtomicBool,
     always_on_top: AtomicBool,
     exit_requested: AtomicBool,
+    native_resize_enabled: AtomicBool,
     show_count: AtomicUsize,
     hide_count: AtomicUsize,
     auto_paste_count: AtomicUsize,
+    events: Mutex<Vec<&'static str>>,
+    native_resizes: Mutex<Vec<(f32, f32)>>,
+    native_resize_hook: Mutex<Option<Box<dyn Fn(f32, f32) + Send + Sync>>>,
 }
 
 impl Default for RecordingShellHost {
     fn default() -> Self {
         Self {
             visible: AtomicBool::new(true), always_on_top: AtomicBool::new(false),
-            exit_requested: AtomicBool::new(false), show_count: AtomicUsize::new(0),
-            hide_count: AtomicUsize::new(0), auto_paste_count: AtomicUsize::new(0),
+            exit_requested: AtomicBool::new(false), native_resize_enabled: AtomicBool::new(false),
+            show_count: AtomicUsize::new(0), hide_count: AtomicUsize::new(0),
+            auto_paste_count: AtomicUsize::new(0), events: Mutex::new(Vec::new()),
+            native_resizes: Mutex::new(Vec::new()), native_resize_hook: Mutex::new(None),
         }
     }
 }
@@ -108,17 +114,48 @@ impl RecordingShellHost {
         host.visible.store(visible, Ordering::SeqCst);
         Arc::new(host)
     }
+    pub(super) fn enable_native_resize_with_hook(&self, hook: impl Fn(f32, f32) + Send + Sync + 'static) {
+        *self.native_resize_hook.lock() = Some(Box::new(hook));
+        self.native_resize_enabled.store(true, Ordering::SeqCst);
+    }
+    pub(super) fn native_resizes(&self) -> Vec<(f32, f32)> {
+        self.native_resizes.lock().clone()
+    }
     pub(super) fn show_count(&self) -> usize { self.show_count.load(Ordering::SeqCst) }
     pub(super) fn hide_count(&self) -> usize { self.hide_count.load(Ordering::SeqCst) }
     pub(super) fn auto_paste_count(&self) -> usize { self.auto_paste_count.load(Ordering::SeqCst) }
+    pub(super) fn take_events(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.events.lock())
+    }
 }
 
 impl HudShellHost for RecordingShellHost {
     fn on_show_window(&self) { self.visible.store(true, Ordering::SeqCst); self.show_count.fetch_add(1, Ordering::SeqCst); }
-    fn on_hide_window(&self) { self.visible.store(false, Ordering::SeqCst); self.hide_count.fetch_add(1, Ordering::SeqCst); }
-    fn on_trigger_foreground_auto_paste(&self) { self.auto_paste_count.fetch_add(1, Ordering::SeqCst); }
+    fn on_hide_window(&self) {
+        self.visible.store(false, Ordering::SeqCst);
+        self.hide_count.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().push("hide");
+    }
+    fn on_prepare_foreground_auto_paste(&self) {
+        self.events.lock().push("prepare_auto_paste");
+    }
+    fn on_trigger_foreground_auto_paste(&self) {
+        self.auto_paste_count.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().push("trigger_auto_paste");
+    }
     fn set_always_on_top(&self, on: bool) { self.always_on_top.store(on, Ordering::SeqCst); }
     fn is_always_on_top(&self) -> bool { self.always_on_top.load(Ordering::SeqCst) }
+    fn supports_native_resize(&self) -> bool { self.native_resize_enabled.load(Ordering::SeqCst) }
+    fn resize_and_clamp_native(&self, logical_w: f32, logical_h: f32) -> bool {
+        if !self.native_resize_enabled.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.native_resizes.lock().push((logical_w, logical_h));
+        if let Some(ref hook) = *self.native_resize_hook.lock() {
+            hook(logical_w, logical_h);
+        }
+        true
+    }
     fn is_window_visible(&self) -> bool { self.visible.load(Ordering::SeqCst) }
     fn is_exit_requested(&self) -> bool { self.exit_requested.load(Ordering::SeqCst) }
     fn request_exit(&self) { self.exit_requested.store(true, Ordering::SeqCst); }

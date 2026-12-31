@@ -10,6 +10,11 @@ on:
         description: 'Installer version (optional; defaults to Cargo.toml [workspace.package].version)'
         required: false
         default: ''
+      publish:
+        description: 'Publish GitHub Release & R2 latest manifest (keep false for artifact-only Windows test builds)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-gpui-${{ github.ref }}
@@ -25,6 +30,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       installer_name: ${{ steps.meta.outputs.installer_name }}
       portable_name: ${{ steps.meta.outputs.portable_name }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
 
     steps:
       - name: Checkout repository
@@ -45,6 +51,7 @@ jobs:
           if ("${{ github.ref }}" -like "refs/tags/gpui-v*") {
             $ver = $refName -replace '^gpui-v', ''
             $tag = $refName
+            $shouldPublish = "true"
           } else {
             $ver = "${{ inputs.version }}"
             if ([string]::IsNullOrWhiteSpace($ver)) {
@@ -53,6 +60,7 @@ jobs:
               $ver = $match.Matches[0].Groups[1].Value
             }
             $tag = "gpui-v$ver"
+            $shouldPublish = if ("${{ inputs.publish }}" -eq "true") { "true" } else { "false" }
           }
           $installer = "Qollect-Setup-$ver-x64.exe"
           $portable = "Qollect-Portable-$ver-x64.zip"
@@ -60,7 +68,8 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "installer_name=$installer"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "portable_name=$portable"
-          Write-Host "Building Qollect GPUI $ver (tag=$tag, installer=$installer, portable=$portable)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "should_publish=$shouldPublish"
+          Write-Host "Building Qollect GPUI $ver (tag=$tag, publish=$shouldPublish, installer=$installer, portable=$portable)"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -141,9 +150,10 @@ jobs:
         with:
           name: qollect-gpui-installer-${{ steps.meta.outputs.version }}
           path: dist-installer/*
-          retention-days: 30
+          retention-days: ${{ steps.meta.outputs.should_publish == 'true' && 30 || 7 }}
 
       - name: Publish GitHub Release
+        if: ${{ steps.meta.outputs.should_publish == 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -174,7 +184,7 @@ jobs:
 
   upload-r2-gpui:
     needs: [build-gpui-installer]
-    if: ${{ !cancelled() && needs.build-gpui-installer.result == 'success' }}
+    if: ${{ !cancelled() && needs.build-gpui-installer.result == 'success' && needs.build-gpui-installer.outputs.should_publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

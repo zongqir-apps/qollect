@@ -84,43 +84,41 @@ impl WindowsClipboard {
             Ok(_) | Err(_) => {}
         }
 
-        // Image-First: prefer native PNG / CF_DIB over accompanying text/URL
-        if Self::has_image_format_available() {
+        let has_explicit_png = Self::has_explicit_png_format_available();
+        let has_dib_or_bitmap = Self::has_dib_or_bitmap_format_available();
+        let has_rich_doc = Self::has_rich_document_format_available();
+        let unicode_text = Self::get_unicode_text();
+
+        if crate::platform::should_prefer_image_over_text(
+            has_explicit_png,
+            has_dib_or_bitmap,
+            has_rich_doc,
+            unicode_text.as_deref(),
+        ) {
             if let Some(buffer) = Self::read_clipboard_image_native_fallback() {
                 return Ok(ClipboardContent::Image(buffer));
             }
         }
 
-        if let Some(text) = Self::get_unicode_text() {
+        if let Some(text) = unicode_text {
             return Ok(ClipboardContent::Text(text));
         }
 
-        if let Some(buffer) = Self::read_clipboard_image_native_fallback() {
-            return Ok(ClipboardContent::Image(buffer));
+        if has_explicit_png || has_dib_or_bitmap {
+            if let Some(buffer) = Self::read_clipboard_image_native_fallback() {
+                return Ok(ClipboardContent::Image(buffer));
+            }
         }
 
         Err(ClipboardError::UnsupportedType)
     }
 
-    /// Sniff if standard or custom image formats are currently available on the clipboard
-    /// without acquiring exclusive lock.
-    fn has_image_format_available() -> bool {
+    fn has_registered_format_available(names: &[&str]) -> bool {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
 
-        const CF_BITMAP: u32 = 2;
-        const CF_DIB: u32 = 8;
-        const CF_DIBV5: u32 = 17;
-
         unsafe {
-            if IsClipboardFormatAvailable(CF_DIBV5).is_ok()
-                || IsClipboardFormatAvailable(CF_DIB).is_ok()
-                || IsClipboardFormatAvailable(CF_BITMAP).is_ok()
-            {
-                return true;
-            }
-
-            for fmt_name in ["PNG", "image/png"] {
+            for fmt_name in names {
                 let wide: Vec<u16> = OsStr::new(fmt_name).encode_wide().chain(Some(0)).collect();
                 let fmt = RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr()));
                 if fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok() {
@@ -128,8 +126,34 @@ impl WindowsClipboard {
                 }
             }
         }
-
         false
+    }
+
+    fn has_explicit_png_format_available() -> bool {
+        Self::has_registered_format_available(&["PNG", "image/png"])
+    }
+
+    fn has_dib_or_bitmap_format_available() -> bool {
+        const CF_BITMAP: u32 = 2;
+        const CF_DIB: u32 = 8;
+        const CF_DIBV5: u32 = 17;
+
+        unsafe {
+            IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+                || IsClipboardFormatAvailable(CF_DIB).is_ok()
+                || IsClipboardFormatAvailable(CF_BITMAP).is_ok()
+        }
+    }
+
+    fn has_rich_document_format_available() -> bool {
+        Self::has_registered_format_available(&[
+            "HTML Format",
+            "Rich Text Format",
+            "XML Spreadsheet",
+            "Biff12",
+            "Biff8",
+            "Csv",
+        ])
     }
 
     /// Native fallback to read CF_DIB (8) or registered PNG formats when arboard fails.
@@ -194,9 +218,11 @@ impl WindowsClipboard {
             // Release clipboard lock before running CPU-intensive image decoding.
             drop(clip_guard);
 
-            // If PNG data was retrieved, validate and return
+            // If PNG data was retrieved, verify PNG signature without redundant full decode
+            // (downstream capture decodes once for RGBA hashing & thumbnail generation).
             if let Some(png_data) = png_bytes {
-                if image::load_from_memory(&png_data).is_ok() {
+                const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+                if png_data.len() > PNG_MAGIC.len() && png_data.starts_with(PNG_MAGIC) {
                     return Some(png_data);
                 }
             }
@@ -295,7 +321,10 @@ impl WindowsClipboard {
         }
     }
 
-    pub(super) fn set_unicode_text(plain: &str) -> Result<(), ClipboardError> {
+    pub(super) fn set_unicode_text(
+        owner: Option<HWND>,
+        plain: &str,
+    ) -> Result<(), ClipboardError> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::System::Memory::*;
@@ -305,7 +334,8 @@ impl WindowsClipboard {
         let byte_len = wide.len() * std::mem::size_of::<u16>();
 
         unsafe {
-            let _clip_guard = ClipboardGuard::open_with_retry(None, 5)?;
+            let _clip_guard =
+                ClipboardGuard::open_with_retry(owner, super::CLIPBOARD_WRITE_RETRIES)?;
             EmptyClipboard().map_err(|e| {
                 ClipboardError::AccessError(format!("Failed to empty clipboard: {}", e))
             })?;
@@ -363,6 +393,7 @@ impl WindowsClipboard {
     }
 
     pub(super) fn set_clipboard_image(
+        owner: Option<HWND>,
         png_bytes: &[u8],
         width: u32,
         height: u32,
@@ -401,7 +432,8 @@ impl WindowsClipboard {
         };
 
         unsafe {
-            let _clip_guard = ClipboardGuard::open_with_retry(None, 5)?;
+            let _clip_guard =
+                ClipboardGuard::open_with_retry(owner, super::CLIPBOARD_WRITE_RETRIES)?;
             EmptyClipboard().map_err(|e| {
                 ClipboardError::AccessError(format!("Failed to empty clipboard: {}", e))
             })?;
@@ -462,13 +494,17 @@ impl WindowsClipboard {
         }
     }
 
-    pub(super) fn set_file_paths(paths: &[String]) -> Result<(), ClipboardError> {
+    pub(super) fn set_file_paths(
+        owner: Option<HWND>,
+        paths: &[String],
+    ) -> Result<(), ClipboardError> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::System::Memory::*;
 
         unsafe {
-            let _clip_guard = ClipboardGuard::open_with_retry(None, 5)?;
+            let _clip_guard =
+                ClipboardGuard::open_with_retry(owner, super::CLIPBOARD_WRITE_RETRIES)?;
 
             EmptyClipboard().map_err(|e| {
                 ClipboardError::AccessError(format!("Failed to empty clipboard: {}", e))

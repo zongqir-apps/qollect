@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -31,10 +32,11 @@ const (
 	defaultMaxTextChars      = 2000
 	defaultPreviewChars      = 200
 	defaultMaxRequestBytes   = 256 * 1024
-	maxRatePerMinute         = 120
-	maxTrackedRateIPs        = 10000
-	ratePruneInterval        = 5 * time.Minute
-	cleanupInterval          = time.Hour
+	maxRatePerMinute          = 120
+	maxTrackedRateIPs         = 10000
+	ratePruneInterval         = 5 * time.Minute
+	rateOverflowPruneCooldown = 5 * time.Second
+	cleanupInterval           = time.Hour
 	maxEventIDLength         = 200
 	maxSourceAppRunes        = 160
 	maxAITagsCount           = 32
@@ -98,6 +100,9 @@ type collector struct {
 func newCollector(cfg config) *collector {
 	if cfg.Location == nil {
 		cfg.Location = time.UTC
+	}
+	if cfg.MaxRequestSize <= 0 {
+		cfg.MaxRequestSize = defaultMaxRequestBytes
 	}
 	return &collector{
 		cfg:          cfg,
@@ -191,6 +196,9 @@ func loadConfig() (config, error) {
 	previewChars, err := envInt("QOLLECT_PREVIEW_CHARS", defaultPreviewChars, 1, 10000)
 	if err != nil {
 		return config{}, err
+	}
+	if previewChars > maxTextChars {
+		return config{}, fmt.Errorf("QOLLECT_PREVIEW_CHARS (%d) must not exceed QOLLECT_MAX_TEXT_CHARS (%d)", previewChars, maxTextChars)
 	}
 
 	locationName := strings.TrimSpace(os.Getenv("QOLLECT_TIMEZONE"))
@@ -381,6 +389,15 @@ func (c *collector) handleEvent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
 
 	stored, err := c.normalize(event)
 	if err != nil {
@@ -487,27 +504,6 @@ func (c *collector) pruneRateMapLocked(cutoff time.Time) {
 	}
 }
 
-func (c *collector) evictOldestRateBucketLocked() {
-	var oldestKey string
-	var oldestTime time.Time
-	first := true
-	for key, entries := range c.rate {
-		if len(entries) == 0 {
-			delete(c.rate, key)
-			return
-		}
-		lastSeen := entries[len(entries)-1]
-		if first || lastSeen.Before(oldestTime) {
-			oldestKey = key
-			oldestTime = lastSeen
-			first = false
-		}
-	}
-	if !first {
-		delete(c.rate, oldestKey)
-	}
-}
-
 func (c *collector) pruneRateTable(now time.Time) {
 	cutoff := now.Add(-time.Minute)
 	c.rateMu.Lock()
@@ -517,7 +513,10 @@ func (c *collector) pruneRateTable(now time.Time) {
 }
 
 func (c *collector) allowRequest(ip string) bool {
-	now := time.Now()
+	return c.allowRequestAt(ip, time.Now())
+}
+
+func (c *collector) allowRequestAt(ip string, now time.Time) bool {
 	cutoff := now.Add(-time.Minute)
 	c.rateMu.Lock()
 	defer c.rateMu.Unlock()
@@ -532,10 +531,12 @@ func (c *collector) allowRequest(ip string) bool {
 
 	entries, exists := c.rate[ip]
 	if !exists && len(c.rate) >= maxTrackedRateIPs {
-		c.pruneRateMapLocked(cutoff)
-		c.lastRatePrune = now
+		if now.Sub(c.lastRatePrune) >= rateOverflowPruneCooldown {
+			c.pruneRateMapLocked(cutoff)
+			c.lastRatePrune = now
+		}
 		if len(c.rate) >= maxTrackedRateIPs {
-			c.evictOldestRateBucketLocked()
+			return false
 		}
 	}
 
@@ -748,13 +749,6 @@ func (c *collector) pruneOldDays(now time.Time) {
 		_ = os.Remove(dir)
 		c.mu.Unlock()
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func writeJSON(w http.ResponseWriter, status int, value interface{}) {

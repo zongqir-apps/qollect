@@ -24,6 +24,9 @@ pub struct GeneralSettingsDto {
     pub filter_noise_digits_enabled: bool,
     pub ignore_sensitive_clipboard_enabled: bool,
     pub collapse_duplicate_items_enabled: bool,
+    pub excluded_apps: Vec<String>,
+    pub hud_position_mode: String,
+    pub single_click_action: String,
 }
 
 impl From<GeneralConfig> for GeneralSettingsDto {
@@ -43,6 +46,9 @@ impl From<GeneralConfig> for GeneralSettingsDto {
             filter_noise_digits_enabled: c.filter_noise_digits_enabled,
             ignore_sensitive_clipboard_enabled: c.ignore_sensitive_clipboard_enabled,
             collapse_duplicate_items_enabled: c.collapse_duplicate_items_enabled,
+            excluded_apps: c.excluded_apps,
+            hud_position_mode: c.hud_position_mode,
+            single_click_action: c.single_click_action,
         }
     }
 }
@@ -64,6 +70,9 @@ impl From<&GeneralSettingsDto> for GeneralConfig {
             filter_noise_digits_enabled: d.filter_noise_digits_enabled,
             ignore_sensitive_clipboard_enabled: d.ignore_sensitive_clipboard_enabled,
             collapse_duplicate_items_enabled: d.collapse_duplicate_items_enabled,
+            excluded_apps: d.excluded_apps.clone(),
+            hud_position_mode: d.hud_position_mode.clone(),
+            single_click_action: d.single_click_action.clone(),
         }
     }
 }
@@ -382,15 +391,34 @@ pub struct UpdateDownloadProgress {
     pub total_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformCapabilitiesDto {
+    pub supports_auto_paste: bool,
+    pub supports_native_ocr: bool,
+    pub supports_sensitive_filter: bool,
+}
+
+impl PlatformCapabilitiesDto {
+    pub fn current() -> Self {
+        Self {
+            supports_auto_paste: cfg!(target_os = "windows"),
+            supports_native_ocr: cfg!(any(target_os = "windows", target_os = "macos")),
+            supports_sensitive_filter: cfg!(any(target_os = "windows", target_os = "macos")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     pub general: GeneralSettingsDto,
     pub autostart_actual: bool,
+    pub glass_opacity_pct: u8,
     pub email: EmailRelayConfig,
     pub ai: AiSettingsDto,
     pub ocr: OcrSettingsDto,
     pub collector: CollectorSettingsDto,
     pub share_relay: crate::share_settings::ShareRelaySettingsDto,
     pub storage: StorageSummaryDto,
+    pub capabilities: PlatformCapabilitiesDto,
 }
 

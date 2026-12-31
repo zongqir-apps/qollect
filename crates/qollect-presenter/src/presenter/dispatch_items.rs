@@ -76,9 +76,30 @@ impl QollectPresenter {
                         });
                     }
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, true).await?;
                     self.publish_snapshot(state).await;
                 }
+            }
+
+            PresenterAction::PinFavoriteToTop { item_id } => {
+                self.manager
+                    .set_favorite(&item_id, true)
+                    .await
+                    .map_err(PresenterError::storage)?;
+                state.session_unfavorited_ids.retain(|(id, _)| id != &item_id);
+                state.cached_full_focused = None;
+                state.mark_tag_facets_dirty();
+                self.reload_stream_into_state(state, true).await?;
+                if state.surface_mode == SurfaceMode::Collection {
+                    state.focused_index = (!state.raw_items.is_empty()).then_some(0);
+                    state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
+                    effects.push(ShellEffect::ScrollToCardIndex(0));
+                }
+                effects.push(ShellEffect::ToastFeedback {
+                    message: i18n::toasts::pinned_favorite_top(Locale::from_tag(&state.language)),
+                });
+                self.publish_snapshot(state).await;
             }
 
             PresenterAction::DeleteItem { item_id } => {
@@ -93,6 +114,7 @@ impl QollectPresenter {
                 state.selected_ids.retain(|id| id != &item_id);
                 state.session_unfavorited_ids.retain(|(id, _)| id != &item_id);
                 state.cached_full_focused = None;
+                state.mark_tag_facets_dirty();
                 self.reload_stream_into_state(state, deleting_focused_idx.is_none())
                     .await?;
                 if let Some(prev_idx) = deleting_focused_idx {
@@ -125,6 +147,7 @@ impl QollectPresenter {
                 }
                 if !restored_ids.is_empty() {
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, false).await?;
                     if let Some(first_id) = restored_ids.first() {
                         if let Some(pos) = state.raw_items.iter().position(|it| &it.id == first_id)
@@ -164,6 +187,8 @@ impl QollectPresenter {
             PresenterAction::DeleteFocusedOrSelected => {
                 if !state.selected_ids.is_empty() {
                     let ids = std::mem::take(&mut state.selected_ids);
+                    state.selection_anchor_id = None;
+                    state.queue_mode = crate::model::PasteQueueMode::Off;
                     let mut deleted_ids = Vec::new();
                     for id in ids {
                         if self
@@ -177,6 +202,7 @@ impl QollectPresenter {
                         state.session_unfavorited_ids.retain(|(uid, _)| uid != &id);
                     }
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, true).await?;
                     if !deleted_ids.is_empty() {
                         effects.push(ShellEffect::UndoToast {
@@ -199,6 +225,7 @@ impl QollectPresenter {
                         .session_unfavorited_ids
                         .retain(|(uid, _)| uid != &target_id);
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, false).await?;
                     if state.raw_items.is_empty() {
                         state.focused_index = None;
@@ -247,6 +274,7 @@ impl QollectPresenter {
                         let _ = self.manager.set_favorite(&item.id, true).await;
                     }
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, false).await?;
                     state.focused_index = (!state.raw_items.is_empty()).then_some(0);
                     state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
@@ -321,6 +349,7 @@ impl QollectPresenter {
                     .await
                     .map_err(PresenterError::storage)?;
                 state.cached_full_focused = None;
+                state.mark_tag_facets_dirty();
                 self.reload_stream_into_state(state, true).await?;
                 self.publish_snapshot(state).await;
             }
@@ -383,6 +412,7 @@ impl QollectPresenter {
                         }
                     }
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, true).await?;
                     effects.push(ShellEffect::ToastFeedback {
                         message: i18n::toasts::tags_appended(
@@ -416,6 +446,7 @@ impl QollectPresenter {
                     }
                     let count = changed_ids.len();
                     state.cached_full_focused = None;
+                    state.mark_tag_facets_dirty();
                     self.reload_stream_into_state(state, true).await?;
                     let locale = Locale::from_tag(&state.language);
                     if !favorite && count > 0 {
@@ -472,6 +503,7 @@ impl QollectPresenter {
                         let _ = self.manager.set_favorite(&item.id, true).await;
                         state.selected_ids.clear();
                         state.cached_full_focused = None;
+                        state.mark_tag_facets_dirty();
                         self.reload_stream_into_state(state, false).await?;
                         state.focused_index = (!state.raw_items.is_empty()).then_some(0);
                         state.scroll_to_top_seq = state.scroll_to_top_seq.wrapping_add(1);
