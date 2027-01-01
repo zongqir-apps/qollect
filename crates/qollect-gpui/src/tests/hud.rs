@@ -10,7 +10,7 @@ use qollect_core::core::models::{ClipboardItem, WindowMetadata};
 use qollect_host::{
     TrayDaemonEvent, TrayDaemonHandle, TrayMenuSnapshot, parse_global_hotkey,
 };
-use qollect_presenter::{PresenterAction, SurfaceMode, WindowDensity};
+use qollect_presenter::{PresenterAction, SurfaceMode};
 
 use crate::host::{HudShellHost, attach_resident_daemon_coordinator};
 use crate::hud_view::QollectHudView;
@@ -35,7 +35,7 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
         assert_eq!(status.role(), Some(Role::Status));
         assert_eq!(
             status.label(),
-            Some("History|cards=2|selected=0|density=Normal")
+            Some("History|cards=2|selected=0")
         );
         assert!(
             window.try_find("hud-preview-pane").is_none(),
@@ -54,7 +54,7 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
     assert_eq!(rig.shell_host.hide_count(), 1);
     assert_eq!(rig.shell_host.auto_paste_count(), 1);
 
-    // Re-show HUD before switching to Collection tab and toggling Mini density
+    // Re-show HUD before switching to Collection tab and resizing to compact width (300x390)
     cx.update_window(window.into(), |_, window, cx| {
         hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx));
     })
@@ -64,7 +64,7 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
     })
     .await;
 
-    // Switch to Collection tab and toggle Mini density via real GPUI button clicks
+    // Switch to Collection tab and resize to narrow compact width (300x390)
     cx.update_window(window.into(), |_, window, cx| {
         window.click("tab-collection", cx);
     })
@@ -79,36 +79,36 @@ async fn renders_hud_switches_surfaces_and_pastes_quick_otp_entity(cx: &mut Test
     .await;
 
     cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-density-toggle", cx);
+        window.resize(size(px(300.), px(390.)));
+        window.bounds_changed(cx);
+        window.render_frame(cx);
     })
     .unwrap();
 
-    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("hud-preview-pane").is_none()
-            && hud.read(cx).snapshot().density == WindowDensity::Mini
+            && (f32::from(window.viewport_size().width) - 300.0).abs() < 1.0
     })
     .await;
 
-    // Unified single-window layout: clicking a card focuses immediately without 160ms auto-drawer lag,
-    // and Space/Right opens the preview drawer cleanly in Mini density.
+    // Unified single-window responsive layout: clicking a card focuses immediately without auto-drawer lag,
+    // and Space/Right opens the full-width preview drawer cleanly at 300px compact width.
     cx.update_window(window.into(), |_, window, cx| {
         window.click(("hud-card", 0usize), cx);
         window.press("space", cx);
     })
     .unwrap();
-    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("hud-preview-pane").is_some()
             && window.try_find("hud-preview-backdrop-strip").is_none()
             && window.try_find("btn-quick-note-create").is_some()
             && window.try_find("btn-open-settings").is_none()
-            && hud.read(cx).snapshot().density == WindowDensity::Mini
     })
     .await;
 
     cx.update(|cx| {
         let snap = hud.read(cx).snapshot();
         assert_eq!(snap.surface_mode, SurfaceMode::Collection);
-        assert_eq!(snap.density, WindowDensity::Mini);
         assert_eq!(snap.cards.len(), 1);
         assert_eq!(snap.cards[0].snippet, "#34C759");
     });
@@ -502,9 +502,9 @@ async fn renders_local_png_thumbnail_and_full_preview_and_evicts_gpu_cache_on_tr
     })
     .await;
 
-    // 1-click OCR OTP extracted directly from the screenshot (`718293`) -> hides HUD & auto-pastes!
+    // 1-click OCR OTP Hero Paste extracted directly from the screenshot (`718293`) -> hides HUD & auto-pastes!
     cx.update_window(window.into(), |_, window, cx| {
-        window.click(("preview-entity", 0usize), cx);
+        window.click("btn-preview-hero-paste", cx);
     })
     .unwrap();
 
@@ -835,14 +835,16 @@ async fn undo_toast_restores_deleted_card_and_hud_omits_permanent_key_hint_bar(
     })
     .await;
 
-    // Toggle Mini density and verify permanent hint bar stays omitted
+    // Resize to compact width (300x390) and verify permanent hint bar stays omitted
     cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-density-toggle", cx);
+        window.resize(size(px(300.), px(390.)));
+        window.bounds_changed(cx);
+        window.render_frame(cx);
     })
     .unwrap();
-    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
         window.try_find("hud-key-hint-bar").is_none()
-            && hud.read(cx).snapshot().density == WindowDensity::Mini
+            && (f32::from(window.viewport_size().width) - 300.0).abs() < 1.0
     })
     .await;
 
@@ -1299,7 +1301,7 @@ async fn preview_drawer_hides_duplicate_entity_pill_on_pure_link_and_keeps_mixed
     })
     .unwrap();
 
-    // Index 0 is the pure link item -> no redundant quick-entity chip.
+    // Index 0 is the pure link item -> structured Link Site Card renders with no redundant quick-entity chip.
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
     })
@@ -1307,11 +1309,8 @@ async fn preview_drawer_hides_duplicate_entity_pill_on_pure_link_and_keeps_mixed
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
         hud.read(cx).snapshot().preview.as_ref().is_some_and(|p| p.item_type == "link")
             && window.try_find("hud-preview-pane").is_some()
+            && window.try_find("hud-preview-link-stage").is_some()
             && window.try_find(("preview-entity", 0usize)).is_none()
-            && window.try_find("hud-preview-stats").is_some_and(|el| {
-                el.label()
-                    .is_some_and(|lbl| lbl.contains("64") && (lbl.contains("1 行") || lbl.contains("1 line")))
-            })
     })
     .await;
 
@@ -1920,7 +1919,7 @@ async fn source_app_chip_active_filters_and_preview_find_bar_work_end_to_end(
 }
 
 #[gpui_kit::test]
-async fn native_density_resize_defers_outside_app_borrow_so_reentrant_wm_size_succeeds(
+async fn native_scale_resize_defers_outside_app_borrow_so_reentrant_wm_size_succeeds(
     cx: &mut TestAppContext,
 ) {
     use std::cell::RefCell;
@@ -1949,8 +1948,6 @@ async fn native_density_resize_defers_outside_app_borrow_so_reentrant_wm_size_su
 
     // Simulate Win32 SetWindowPos synchronously firing WM_SIZE -> GPUI on_resize ->
     // AsyncApp::update_window(win_handle, |_, w, cx| w.bounds_changed(cx)).
-    // If resize_and_clamp_native ran synchronously inside apply_snapshot (while App is mutably
-    // borrowed), AsyncApp::update_window would fail with BorrowMutError and freeze viewport_size.
     let reentrant_ok = Arc::new(AtomicUsize::new(0));
     let reentrant_err = Arc::new(AtomicUsize::new(0));
     let ok_ref = Arc::clone(&reentrant_ok);
@@ -1980,36 +1977,19 @@ async fn native_density_resize_defers_outside_app_borrow_so_reentrant_wm_size_su
         });
     });
 
-    // Seed stale oversized persisted Normal dimensions (728x868) to prove Mini -> Normal
-    // always expands cleanly to the promised 420x540 preset instead of exploding to stale prefs.
-    rig.presenter.update_ui_prefs_async(|prefs| {
-        prefs.normal_width = Some(728.0);
-        prefs.normal_height = Some(868.0);
-    });
-    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
-        rig.presenter.load_ui_prefs().normal_width == Some(728.0)
+    // 100% -> 115%
+    let _ = ensure_tokio_reactor().block_on(rig.presenter.set_ui_scale_pct_live(115));
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        hud.read(cx).snapshot().ui_scale_pct == 115
+            && (f32::from(window.viewport_size().width) - 483.0).abs() < 1.0
+            && (f32::from(window.viewport_size().height) - 621.0).abs() < 1.0
     })
     .await;
 
-    // Normal -> Mini
-    cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-density-toggle", cx);
-    })
-    .unwrap();
+    // 115% -> 100%
+    let _ = ensure_tokio_reactor().block_on(rig.presenter.set_ui_scale_pct_live(100));
     cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
-        hud.read(cx).snapshot().density == WindowDensity::Mini
-            && (f32::from(window.viewport_size().width) - 300.0).abs() < 1.0
-            && (f32::from(window.viewport_size().height) - 390.0).abs() < 1.0
-    })
-    .await;
-
-    // Mini -> Normal
-    cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-density-toggle", cx);
-    })
-    .unwrap();
-    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
-        hud.read(cx).snapshot().density == WindowDensity::Normal
+        hud.read(cx).snapshot().ui_scale_pct == 100
             && (f32::from(window.viewport_size().width) - 420.0).abs() < 1.0
             && (f32::from(window.viewport_size().height) - 540.0).abs() < 1.0
     })
@@ -2017,11 +1997,378 @@ async fn native_density_resize_defers_outside_app_borrow_so_reentrant_wm_size_su
 
     REENTRANT_WM_SIZE.with(|slot| *slot.borrow_mut() = None);
     assert_eq!(reentrant_err.load(Ordering::SeqCst), 0, "WM_SIZE callback must never hit BorrowMutError");
-    assert_eq!(reentrant_ok.load(Ordering::SeqCst), 2, "both Mini and Normal native resizes must update viewport");
-    assert_eq!(rig.shell_host.native_resizes(), vec![(300.0, 390.0), (420.0, 540.0)]);
-    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
-        let p = rig.presenter.load_ui_prefs();
-        p.normal_width.is_none() && p.normal_height.is_none()
+    assert_eq!(reentrant_ok.load(Ordering::SeqCst), 2, "both scale native resizes must update viewport");
+    assert_eq!(rig.shell_host.native_resizes(), vec![(483.0, 621.0), (420.0, 540.0)]);
+}
+
+#[gpui_kit::test]
+async fn color_picker_only_in_collection_and_clears_on_surface_switch(cx: &mut TestAppContext) {
+    let rig = build_populated_rig_with_visibility(true);
+    cx.executor().allow_parking();
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && !hud.read(cx).snapshot().cards.is_empty()
     })
     .await;
+
+    let first_id = cx.update(|cx| Arc::clone(&hud.read(cx).snapshot().cards[0].id));
+
+    // 1. History hover pill exposes paste/fav but NEVER renders a palette button or color strip.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.stream.hovered_card_id = Some(Arc::clone(&first_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find(("btn-card-paste", 0usize)).is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(window.try_find(("btn-card-color", 0usize)).is_none());
+        assert!(window.try_find(("btn-coll-color", 0usize)).is_none());
+        assert!(window.try_find(("card-bg-dot", 0usize)).is_none());
+    })
+    .unwrap();
+
+    // 2. Favorite the item and switch to Collection: palette button appears and applies a card tint.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(
+                PresenterAction::ToggleCollectionFavorite { item_id: Some(first_id.to_string()) },
+                window,
+                cx,
+            );
+            v.dispatch_intent(PresenterAction::SetSurfaceMode(SurfaceMode::Collection), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        let snap = hud.read(cx).snapshot();
+        snap.surface_mode == SurfaceMode::Collection
+            && snap.cards.iter().any(|c| c.id == first_id)
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.stream.hovered_card_id = Some(Arc::clone(&first_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find(("btn-coll-color", 0usize)).is_some()
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(("btn-coll-color", 0usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        hud.read(cx).overlays.color_picker_item_id.as_deref() == Some(first_id.as_ref())
+            && window.try_find(("card-bg-dot", 1usize)).is_some()
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(("card-bg-dot", 1usize), cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).overlays.color_picker_item_id.is_none()
+            && hud
+                .read(cx)
+                .snapshot()
+                .cards
+                .iter()
+                .find(|c| c.id == first_id)
+                .and_then(|c| c.card_background.as_deref())
+                == Some("sand")
+    })
+    .await;
+
+    // 3. Re-open color picker in Collection, then switch to History:
+    //    picker state must clear automatically, History still has no palette button,
+    //    and the item retains its persisted card_background for read-only tinting (Option A).
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.stream.hovered_card_id = Some(Arc::clone(&first_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click(("btn-coll-color", 0usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).overlays.color_picker_item_id.as_deref() == Some(first_id.as_ref())
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::SetSurfaceMode(SurfaceMode::History), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().surface_mode == SurfaceMode::History
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.stream.hovered_card_id = Some(Arc::clone(&first_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find(("btn-card-paste", 0usize)).is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(hud.read(cx).overlays.color_picker_item_id.is_none());
+        assert!(window.try_find(("btn-card-color", 0usize)).is_none());
+        assert!(window.try_find(("btn-coll-color", 0usize)).is_none());
+        assert!(window.try_find(("card-bg-dot", 0usize)).is_none());
+        let snap = hud.read(cx).snapshot();
+        let tinted = snap
+            .cards
+            .iter()
+            .find(|c| c.id == first_id)
+            .and_then(|c| c.card_background.as_deref());
+        assert_eq!(tinted, Some("sand"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn dismissless_top_bar_layout_and_free_compact_resize_work_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    let handles = crate::SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+    cx.update_window(window.into(), |_, _, cx| {
+        hud.update(cx, |v, cx| {
+            v.set_settings_handles(handles.clone());
+            cx.notify();
+        });
+    })
+    .unwrap();
+
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().is_panel_visible && !hud.read(cx).snapshot().cards.is_empty()
+    })
+    .await;
+
+    // 1. Top bar omits both `btn-hide-to-tray` and `btn-density-toggle`, ordering left [Settings] and right [Quick Note][Pin].
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("btn-hide-to-tray").is_none(), "HUD must not render close × button");
+        assert!(window.try_find("btn-density-toggle").is_none(), "HUD must not render Mini/Normal toggle button");
+        let settings_x = f32::from(window.find("btn-open-settings").bounds().origin.x);
+        let note_x = f32::from(window.find("btn-quick-note-create").bounds().origin.x);
+        let pin_x = f32::from(window.find("btn-always-on-top").bounds().origin.x);
+        assert!(settings_x < note_x && note_x < pin_x, "expected left [Settings] -> right [Quick Note][Pin], got {settings_x}, {note_x}, {pin_x}");
+        assert_eq!(hud.read(cx).ephemeral.wake_seq.get(), 0);
+    })
+    .unwrap();
+
+    // 2. Pinned state also omits `btn-hide-to-tray`; unpinning restores blur-dismiss semantics.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("btn-always-on-top", cx);
+        window.render_frame(cx);
+        assert!(rig.shell_host.is_always_on_top());
+        assert!(window.try_find("btn-hide-to-tray").is_none(), "Pinned HUD must not render close × button");
+        window.click("btn-always-on-top", cx);
+        window.render_frame(cx);
+        assert!(!rig.shell_host.is_always_on_top());
+    })
+    .unwrap();
+
+    // 3. Free drag-resize down to 300x390 renders compact layout cleanly and persists the narrow size on hide.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.resize(size(px(300.), px(390.)));
+        window.bounds_changed(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("btn-hide-to-tray").is_none());
+        assert!(window.try_find("btn-density-toggle").is_none());
+        assert!(window.try_find("btn-open-settings").is_some());
+        assert!(window.try_find("btn-always-on-top").is_some());
+    })
+    .unwrap();
+
+    // 4. Each wake advances `wake_seq` cleanly and renders without panic; Esc hides and persists 300x390.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.mark_shown_now();
+            assert_eq!(v.ephemeral.wake_seq.get(), 1);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        hud.update(cx, |v, cx| {
+            v.mark_shown_now();
+            assert_eq!(v.ephemeral.wake_seq.get(), 2);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, _| {
+        rig.shell_host.hide_count() == 1
+            && rig.presenter.load_ui_prefs().normal_width == Some(300.0)
+            && rig.presenter.load_ui_prefs().normal_height == Some(390.0)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn shortcut_badges_render_right_aligned_for_top_9_and_yield_to_hover_pill(
+    cx: &mut TestAppContext,
+) {
+    let rig = build_populated_rig_with_visibility(true);
+    ensure_tokio_reactor().block_on(async {
+        let fixed_now = 1_775_100_000;
+        let meta = WindowMetadata {
+            source_app: "WeChat".to_string(),
+            window_title: "研发群".to_string(),
+            source_url: None,
+            is_self: false,
+        };
+        for i in 0..8_i64 {
+            let mut item = ClipboardItem::new_text(
+                format!("Extra history item #{i} with enough detail for testing"),
+                meta.clone(),
+            );
+            item.created_at = fixed_now - 300 - i * 10;
+            item.updated_at = fixed_now - 300 - i * 10;
+            rig.manager.insert_item(&item).await.expect("insert extra item");
+        }
+        rig.presenter
+            .dispatch(PresenterAction::Initialize)
+            .await
+            .expect("refresh presenter");
+    });
+
+    let (window, hud) = mount_hud_window(
+        cx,
+        Arc::clone(&rig.presenter),
+        Arc::clone(&rig.shell_host),
+    );
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx).snapshot().cards.len() >= 10
+    })
+    .await;
+
+    // Resize tall enough so rows 0..=9 are all realized in the virtual list.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.resize(size(px(880.), px(880.)));
+        window.bounds_changed(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let first_id = cx.update(|cx| Arc::clone(&hud.read(cx).snapshot().cards[0].id));
+
+    // 1. History default state: top-9 badges sit on the right of metadata; 10th row omits badge; no hover peek overlay.
+    cx.update_window(window.into(), |_, window, _| {
+        let src_x = f32::from(window.find(("hud-card-source-app", 0usize)).bounds().origin.x);
+        let badge_x = f32::from(window.find(("card-shortcut-badge", 0usize)).bounds().origin.x);
+        assert!(
+            badge_x > src_x,
+            "expected right-aligned shortcut badge ({badge_x}) after source app ({src_x})"
+        );
+        assert!(window.try_find(("card-shortcut-badge", 8usize)).is_some());
+        assert!(window.try_find(("card-shortcut-badge", 9usize)).is_none());
+        assert!(window.try_find("hud-docked-peek-card").is_none());
+    })
+    .unwrap();
+
+    // 2. Hovering row 0 hides its shortcut badge in favor of the hover action pill; row 1 keeps its badge.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.stream.hovered_card_id = Some(Arc::clone(&first_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find(("btn-card-paste", 0usize)).is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(
+            window.try_find(("card-shortcut-badge", 0usize)).is_none(),
+            "hovered history row must hide shortcut badge so hover pill takes the right slot"
+        );
+        assert!(window.try_find(("card-shortcut-badge", 1usize)).is_some());
+        assert!(window.try_find("hud-docked-peek-card").is_none());
+    })
+    .unwrap();
+
+    // 3. Collection view: badge sits right of metadata & left of star, and yields to hover actions on hover.
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.dispatch_intent(PresenterAction::SetSurfaceMode(SurfaceMode::Collection), window, cx);
+        });
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, cx| {
+        hud.read(cx).snapshot().surface_mode == SurfaceMode::Collection
+            && window.try_find(("coll-shortcut-badge", 0usize)).is_some()
+    })
+    .await;
+
+    let coll_first_id = cx.update(|cx| Arc::clone(&hud.read(cx).snapshot().cards[0].id));
+    cx.update_window(window.into(), |_, window, _| {
+        let src_x = f32::from(window.find(("coll-card-source-app", 0usize)).bounds().origin.x);
+        let badge_x = f32::from(window.find(("coll-shortcut-badge", 0usize)).bounds().origin.x);
+        let fav_x = f32::from(window.find(("btn-card-fav", 0usize)).bounds().origin.x);
+        assert!(
+            src_x < badge_x && badge_x < fav_x,
+            "expected collection shortcut badge ({badge_x}) between source ({src_x}) and star ({fav_x})"
+        );
+    })
+    .unwrap();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        hud.update(cx, |v, cx| {
+            v.stream.hovered_card_id = Some(Arc::clone(&coll_first_id));
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |window, _| {
+        window.try_find(("btn-coll-paste", 0usize)).is_some()
+    })
+    .await;
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(
+            window.try_find(("coll-shortcut-badge", 0usize)).is_none(),
+            "hovered collection card must hide shortcut badge when hover actions appear"
+        );
+        assert!(window.try_find(("btn-card-fav", 0usize)).is_some());
+    })
+    .unwrap();
 }

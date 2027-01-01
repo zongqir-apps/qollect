@@ -457,15 +457,17 @@ fn assemble_mime(
     inline_images: Vec<EmailInlineImage>,
     file_attachments: Vec<EmailAttachment>,
 ) -> Result<Message, String> {
-    let parse_ct = |m: &str, fallback: &str| {
-        ContentType::parse(m).unwrap_or_else(|_| ContentType::parse(fallback).unwrap())
+    let parse_ct = |m: &str, fallback: &str| -> Result<ContentType, String> {
+        ContentType::parse(m)
+            .or_else(|_| ContentType::parse(fallback))
+            .map_err(|e| format!("解析附件 MIME 类型失败 ({fallback}): {e}"))
     };
     if !inline_images.is_empty() {
         let mut related = MultiPart::related().singlepart(SinglePart::html(html_body));
         for img in inline_images {
+            let ct = parse_ct(&img.mime_type, "image/png")?;
             related = related.singlepart(
-                Attachment::new_inline_with_name(img.cid, img.filename)
-                    .body(img.bytes, parse_ct(&img.mime_type, "image/png")),
+                Attachment::new_inline_with_name(img.cid, img.filename).body(img.bytes, ct),
             );
         }
         let alternative = MultiPart::alternative()
@@ -474,10 +476,8 @@ fn assemble_mime(
         if !file_attachments.is_empty() {
             let mut mixed = MultiPart::mixed().multipart(alternative);
             for att in file_attachments {
-                mixed = mixed.singlepart(
-                    Attachment::new(att.filename)
-                        .body(att.bytes, parse_ct(&att.mime_type, "application/octet-stream")),
-                );
+                let ct = parse_ct(&att.mime_type, "application/octet-stream")?;
+                mixed = mixed.singlepart(Attachment::new(att.filename).body(att.bytes, ct));
             }
             email_builder
                 .multipart(mixed)
@@ -493,10 +493,8 @@ fn assemble_mime(
             .singlepart(SinglePart::html(html_body));
         let mut mixed = MultiPart::mixed().multipart(alternative);
         for att in file_attachments {
-            mixed = mixed.singlepart(
-                Attachment::new(att.filename)
-                    .body(att.bytes, parse_ct(&att.mime_type, "application/octet-stream")),
-            );
+            let ct = parse_ct(&att.mime_type, "application/octet-stream")?;
+            mixed = mixed.singlepart(Attachment::new(att.filename).body(att.bytes, ct));
         }
         email_builder
             .multipart(mixed)

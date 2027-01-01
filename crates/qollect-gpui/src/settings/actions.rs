@@ -74,6 +74,45 @@ impl SettingsWindowView {
         cx.notify();
     }
 
+    pub(super) fn resize_window_for_scale(&self, pct: u8, window: &mut Window, cx: &gpui_kit::App) {
+        let s = crate::theme::ui_scale_factor(pct);
+        let (tw, th) = (
+            crate::theme::scale_px(super::SETTINGS_WINDOW_WIDTH, s),
+            crate::theme::scale_px(super::SETTINGS_WINDOW_HEIGHT, s),
+        );
+        let (rw, rh) = window.display(cx).map_or((tw.min(1200.0), th.min(900.0)), |d| {
+            let db = d.visible_bounds();
+            crate::host::clamp_window_size_to_work_area(tw, th, f32::from(db.size.width), f32::from(db.size.height), 450.0, 324.0, 48.0)
+        });
+        window.resize(gpui_kit::size(gpui_kit::px(rw), gpui_kit::px(rh)));
+    }
+
+    pub(super) fn sync_external_ui_scale(&mut self, pct: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let norm = qollect_presenter::normalize_ui_scale_pct(pct);
+        if self.ui_scale_pct == norm { return; }
+        crate::theme::apply_ui_scale(norm, cx);
+        self.ui_scale_pct = norm;
+        self.resize_window_for_scale(norm, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_ui_scale_pct(&mut self, pct: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let norm = qollect_presenter::normalize_ui_scale_pct(pct);
+        if norm == self.ui_scale_pct {
+            self.show_toast(qollect_presenter::i18n::hud::ui_scale_toast(self.locale(), norm), window, cx);
+            return;
+        }
+        crate::theme::apply_ui_scale(norm, cx);
+        self.ui_scale_pct = norm;
+        self.resize_window_for_scale(norm, window, cx);
+        let settings = self.handles.settings().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            settings.set_ui_scale_pct_async(norm).await;
+            let _ = this.update_in(cx, |v, w, cx| v.show_toast(settings_text(v.locale()).toast_scale_saved, w, cx));
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn save_excluded_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prev = self.general.clone();
         let parsed = qollect_presenter::SettingsPresenter::parse_excluded_apps(&self.excluded_apps_input.read(cx).value());

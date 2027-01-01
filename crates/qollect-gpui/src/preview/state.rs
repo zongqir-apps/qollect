@@ -3,6 +3,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{Context, Entity, Subscription, Window};
 use qollect_presenter::PresenterAction;
 
+use super::cards::ImageBackdropMode;
 use crate::hud_view::QollectHudView;
 
 /// Cohesive preview drawer & in-body find state owned by `QollectHudView`.
@@ -18,6 +19,10 @@ pub(crate) struct PreviewDrawerState {
     pub(crate) find_input: Entity<InputState>,
     pub(crate) _find_sub: Subscription,
     pub(crate) find_idx: usize,
+    pub(crate) image_backdrop: ImageBackdropMode,
+    pub(crate) inline_copied_key: Option<String>,
+    pub(crate) inline_copied_seq: u64,
+    pub(crate) url_params_expanded_id: Option<String>,
 }
 
 impl PreviewDrawerState {
@@ -42,6 +47,8 @@ impl PreviewDrawerState {
 
     pub(crate) fn clear_for_hidden_panel(&mut self, window: &mut Window, cx: &mut Context<QollectHudView>) {
         self.last_synced_id = None;
+        self.inline_copied_key = None;
+        self.url_params_expanded_id = None;
         super::highlighter::sync_preview_editor_language(&self.textarea, &mut self.last_synced_lang, None, cx);
         if !self.synced_text.is_empty()
             || !self.last_source_text.is_empty()
@@ -53,6 +60,10 @@ impl PreviewDrawerState {
             self.last_source_text.shrink_to_fit();
             self.textarea.update(cx, |ta, cx| ta.set_value("", window, cx));
         }
+    }
+
+    pub(crate) fn is_inline_copied(&self, key: &str) -> bool {
+        self.inline_copied_key.as_deref() == Some(key)
     }
 }
 
@@ -70,6 +81,7 @@ impl QollectHudView {
         if self.preview.open {
             self.preview.open = false;
             self.preview.find_open = false;
+            self.preview.inline_copied_key = None;
             self.overlays.more_actions_open = false;
             self.focus_root(window, cx);
             self.dispatch_intent(PresenterAction::SetPreviewOpen(false), window, cx);

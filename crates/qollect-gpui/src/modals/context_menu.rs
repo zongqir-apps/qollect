@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use qollect_presenter::{CardViewModel, Locale, TransformRuleId, email_text, hud_text};
 
-use crate::theme::{ANIM_FAST_MS, MacHudPalette, RADIUS_LG, RADIUS_SM, TEXT_MICRO, anim_duration, lucide_icon};
+use crate::theme::{ANIM_FAST_MS, MacHudPalette, RADIUS_LG, RADIUS_SM, TEXT_CONTROL, TEXT_MICRO, anim_duration, current_ui_scale, lucide_icon, scale_px, spx};
 
 static CONTEXT_MENU_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -94,12 +94,15 @@ where
     let can_open = matches!(menu.item_type.as_str(), "link" | "file");
     let can_reveal = matches!(menu.item_type.as_str(), "image" | "file");
     let vp = window.viewport_size();
-    let compact_menu = f32::from(vp.height) < 430.0;
-    let row_h = if compact_menu { 25.0 } else { 29.0 };
-    let menu_w = if compact_menu { 196.0 } else { 212.0 };
+    let scale = current_ui_scale();
+    let compact_menu = (f32::from(vp.height) / scale) < 430.0;
+    let base_row_h = if compact_menu { 25.0 } else { 29.0 };
+    let base_menu_w = if compact_menu { 196.0 } else { 212.0 };
+    let row_h_px = scale_px(base_row_h, scale);
+    let menu_w_px = scale_px(base_menu_w, scale);
     let row_count = menu.selectable_commands(selected_count).len() as f32;
-    let menu_h = (row_count * row_h + 26.0).min((f32::from(vp.height) - 16.0).max(150.0));
-    let left = f32::from(menu.position.x).clamp(6.0, (f32::from(vp.width) - menu_w - 8.0).max(6.0));
+    let menu_h = (row_count * row_h_px + scale_px(26.0, scale)).min((f32::from(vp.height) - 16.0).max(150.0));
+    let left = f32::from(menu.position.x).clamp(6.0, (f32::from(vp.width) - menu_w_px - 8.0).max(6.0));
     let top = f32::from(menu.position.y).clamp(6.0, (f32::from(vp.height) - menu_h - 8.0).max(6.0));
     let (sc_copy, sc_tag, sc_multi, sc_queue, sc_del) = if cfg!(target_os = "macos") {
         ("Cmd+C", "Cmd+T", "Cmd+Click", "Opt+Q", "⌫")
@@ -113,7 +116,7 @@ where
         let is_kb_active = active_row == Some(this_idx);
         row_cursor += 1;
         let (fg, icon_fg, hover_bg) = if danger { (palette.danger_fg, palette.danger_fg, palette.danger_hover_bg) } else { (palette.text_primary, palette.text_secondary, palette.hover_pill_bg) };
-        h_flex().id(id).test_support().w_full().h(px(row_h)).px(px(9.)).rounded(px(RADIUS_SM))
+        h_flex().id(id).test_support().w_full().h(spx(base_row_h)).px(spx(9.)).rounded(spx(RADIUS_SM))
             .items_center().justify_between().cursor_pointer()
             .when(is_kb_active, |row| row.bg(hover_bg)).hover(move |s| s.bg(hover_bg))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -121,11 +124,11 @@ where
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); on_cmd(this, cmd, &menu_clone, window, cx); }))
-            .child(h_flex().flex_1().min_w_0().items_center().gap(px(8.)).child(lucide_icon(icon, 13.0, icon_fg)).child(div().text_size(px(12.)).text_color(fg).truncate().child(label)))
-            .when_some(shortcut, |row, sc| row.child(div().flex_shrink_0().text_size(px(TEXT_MICRO)).text_color(if danger { palette.danger_fg } else { palette.text_tertiary }).child(sc)))
+            .child(h_flex().flex_1().min_w_0().items_center().gap(spx(8.)).child(lucide_icon(icon, 13.0, icon_fg)).child(div().text_size(spx(TEXT_CONTROL)).text_color(fg).truncate().child(label)))
+            .when_some(shortcut, |row, sc| row.child(div().flex_shrink_0().text_size(spx(TEXT_MICRO)).text_color(if danger { palette.danger_fg } else { palette.text_tertiary }).child(sc)))
             .into_any_element()
     };
-    let divider = || div().w_full().h(px(1.)).my(px(2.5)).bg(palette.hairline).into_any_element();
+    let divider = || div().w_full().h(px(1.)).my(spx(2.5)).bg(palette.hairline).into_any_element();
     let mut rows: Vec<AnyElement> = Vec::new();
     if is_multi {
         let batch_key = format!("__batch_{selected_count}");
@@ -174,15 +177,15 @@ where
         .child(
             v_flex()
                 .id("hud-context-menu-card").occlude().absolute().left(px(left)).top(px(top))
-                .w(px(menu_w)).max_h(px((f32::from(vp.height) - 16.0).max(150.0)))
+                .w(px(menu_w_px)).max_h(px((f32::from(vp.height) - 16.0).max(150.0)))
                 .overflow_y_scroll().track_scroll(&menu.scroll_handle)
-                .p(px(4.)).rounded(px(RADIUS_LG)).bg(palette.drawer_bg).border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
+                .p(spx(4.)).rounded(spx(RADIUS_LG)).bg(palette.drawer_bg).border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(rows)
                 .with_animation(
                     ("hud-context-menu-anim", menu.seq),
                     Animation::new(anim_duration(ANIM_FAST_MS)).with_easing(ease_out_quint()),
-                    |el, d| el.opacity(0.25 + 0.75 * d).mt(px((1.0 - d) * 4.0)),
+                    |el, d| el.opacity(0.25 + 0.75 * d).mt(spx((1.0 - d) * 4.0)),
                 ),
         )
         .into_any_element()

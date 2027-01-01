@@ -16,10 +16,13 @@ impl QollectPresenter {
     ) -> crate::error::PresenterResult<()> {
         let mut state = self.state.lock().await;
         let ui_prefs = self.load_ui_prefs_from_db().await;
-        state.density = ui_prefs.density;
         state.glass_opacity_pct = ui_prefs
             .glass_opacity
             .map(|v| (v.clamp(0.40, 1.00) * 100.0).round() as u8);
+        state.ui_scale_pct = ui_prefs
+            .ui_scale_pct
+            .map(crate::model::normalize_ui_scale_pct)
+            .unwrap_or(crate::model::DEFAULT_UI_SCALE_PCT);
         state.history_filter.recent_searches = ui_prefs.recent_searches;
         state.collection_filter.recent_searches = ui_prefs.collection_recent_searches;
         if !cfg.language.trim().is_empty() {
@@ -88,10 +91,13 @@ impl QollectPresenter {
         match action {
             PresenterAction::Initialize => {
                 let ui_prefs = self.load_ui_prefs_from_db().await;
-                state.density = ui_prefs.density;
                 state.glass_opacity_pct = ui_prefs
                     .glass_opacity
                     .map(|v| (v.clamp(0.40, 1.00) * 100.0).round() as u8);
+                state.ui_scale_pct = ui_prefs
+                    .ui_scale_pct
+                    .map(crate::model::normalize_ui_scale_pct)
+                    .unwrap_or(crate::model::DEFAULT_UI_SCALE_PCT);
                 state.history_filter.recent_searches = ui_prefs.recent_searches;
                 state.collection_filter.recent_searches = ui_prefs.collection_recent_searches;
                 if let Ok(Some(cfg)) = self.manager.config_repo().load_general_config().await {
@@ -193,17 +199,6 @@ impl QollectPresenter {
                     if open && state.is_panel_visible {
                         self.publish_focus_only_snapshot(state).await;
                     }
-                }
-            }
-
-            PresenterAction::SetWindowDensity(density) => {
-                if state.density != density {
-                    state.density = density;
-                    let (prefs_snap, seq) = self.mutate_ui_prefs(|prefs| {
-                        prefs.density = density;
-                    });
-                    self.save_ui_prefs_now(&prefs_snap, seq).await;
-                    self.publish_snapshot(state).await;
                 }
             }
 

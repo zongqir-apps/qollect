@@ -2,6 +2,7 @@ pub mod email; // [CORE MANDATORY FEATURE — DO NOT REMOVE]
 pub mod errors;
 pub mod hud;
 pub mod patterns;
+pub mod preview;
 pub mod settings;
 pub mod time;
 pub mod toasts;
@@ -84,6 +85,13 @@ mod tests {
         for (k, v) in settings::SETTINGS_EN.all_fields() {
             assert_clean_msg(&format!("settings_en.{k}"), v);
             assert!(!has_cjk(v), "CJK leaked into settings_en.{k}: {v}");
+        }
+        for (k, v) in preview::PREVIEW_ZH.all_fields() {
+            assert_clean_msg(&format!("preview_zh.{k}"), v);
+        }
+        for (k, v) in preview::PREVIEW_EN.all_fields() {
+            assert_clean_msg(&format!("preview_en.{k}"), v);
+            assert!(!has_cjk(v), "CJK leaked into preview_en.{k}: {v}");
         }
 
         for bucket in [

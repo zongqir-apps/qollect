@@ -47,7 +47,7 @@ pub struct GeneralConfig {
     /// User-configured application names/executables excluded from clipboard capture (case-insensitive, `.exe` optional).
     #[serde(default)]
     pub excluded_apps: Vec<String>,
-    /// HUD wake placement strategy: `"center"` (default upper-center), `"cursor"` (near mouse), or `"last"` (remembered drag position).
+    /// HUD wake placement strategy: `"center"` (default upper-center), `"cursor"` (near mouse), `"caret"` (near input caret with cursor fallback), or `"last"` (remembered drag position).
     #[serde(default = "default_hud_position_mode")]
     pub hud_position_mode: String,
     /// Single-click card behavior: `"focus"` (instant select, default) or `"paste"` (immediate paste).
@@ -184,7 +184,7 @@ impl GeneralConfig {
         }
         self.cleanup_max_items = self.cleanup_max_items.clamp(100, 999999);
         self.cleanup_max_age_days = self.cleanup_max_age_days.clamp(1, 3650);
-        if !["center", "cursor", "last"].contains(&self.hud_position_mode.as_str()) {
+        if !["center", "cursor", "caret", "last"].contains(&self.hud_position_mode.as_str()) {
             self.hud_position_mode = default_hud_position_mode();
         }
         if !["focus", "paste"].contains(&self.single_click_action.as_str()) {
@@ -253,6 +253,9 @@ mod tests {
         assert_eq!(cfg.excluded_apps, vec!["keepass", "1password", "bitwarden"]);
         assert_eq!(cfg.hud_position_mode, "center");
         assert_eq!(cfg.single_click_action, "focus");
+        cfg.hud_position_mode = "caret".into();
+        cfg.validate();
+        assert_eq!(cfg.hud_position_mode, "caret");
         assert!(cfg.is_source_app_excluded("KeePass.exe"));
         assert!(cfg.is_source_app_excluded("C:\\Program Files\\KeePass\\keepass.exe"));
         assert!(cfg.is_source_app_excluded("1password"));

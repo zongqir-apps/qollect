@@ -7,13 +7,10 @@ use crate::model::{PasteQueueMode, SurfaceMode};
 #[derive(Debug, Clone, Copy)]
 pub struct HudText {
     // Top bar & chrome
-    pub tip_expand_normal: &'static str,
-    pub tip_shrink_mini: &'static str,
     pub tip_quick_note: &'static str,
     pub tip_settings: &'static str,
     pub tip_unpin: &'static str,
     pub tip_pin: &'static str,
-    pub tip_hide_tray: &'static str,
     pub tip_back_history: &'static str,
     pub tip_open_collection: &'static str,
     pub tip_filter_tag: &'static str,
@@ -200,13 +197,10 @@ pub struct HudText {
 }
 
 pub static HUD_ZH: HudText = HudText {
-    tip_expand_normal: "放大至 420×540 (Ctrl+M)",
-    tip_shrink_mini: "缩小至 300×390 (Ctrl+M)",
     tip_quick_note: "快捷记录笔记",
     tip_settings: "设置 (Ctrl+,)",
     tip_unpin: "取消置顶（失焦自动隐藏）",
     tip_pin: "置顶固定窗口",
-    tip_hide_tray: "隐藏到托盘 (Esc)",
     tip_back_history: "返回历史流 (Tab)",
     tip_open_collection: "查看收藏夹 (Tab)",
     tip_filter_tag: "按标签筛选",
@@ -385,13 +379,10 @@ pub static HUD_ZH: HudText = HudText {
 };
 
 pub static HUD_EN: HudText = HudText {
-    tip_expand_normal: "Expand to 420×540 (Ctrl+M)",
-    tip_shrink_mini: "Shrink to 300×390 (Ctrl+M)",
     tip_quick_note: "Quick Note",
     tip_settings: "Settings (Ctrl+,)",
     tip_unpin: "Unpin (auto-hide on blur)",
     tip_pin: "Pin Window",
-    tip_hide_tray: "Hide to Tray (Esc)",
     tip_back_history: "Back to History (Tab)",
     tip_open_collection: "Favorites (Tab)",
     tip_filter_tag: "Filter by Tag",
@@ -632,7 +623,7 @@ pub const fn shortcut_help_rows(locale: Locale) -> [(&'static str, &'static str)
             ("直接打字 · Ctrl+F", "即时搜索 / 预览内查找"),
             ("F2 / Ctrl+T", "快速备注 / 管理标签"),
             ("Alt+F / Del×2", "收藏 / 二次确认删除"),
-            ("Ctrl+M / Alt+D", "切换 300×390 ↔ 420×540"),
+            ("Ctrl+= / - / 0", "放大 / 缩小 / 重置界面缩放"),
             ("Ctrl+, / F1 / Esc", "设置 / 速查 / 逐层退出"),
         ],
         Locale::EnUs => [
@@ -649,9 +640,16 @@ pub const fn shortcut_help_rows(locale: Locale) -> [(&'static str, &'static str)
             ("Type · Ctrl+F", "Search / Find in preview"),
             ("F2 / Ctrl+T", "Quick note / Edit tags"),
             ("Alt+F / Del×2", "Favorite / Confirm delete"),
-            ("Ctrl+M / Alt+D", "Toggle 300×390 ↔ 420×540"),
+            ("Ctrl+= / - / 0", "Zoom in / out / reset UI scale"),
             ("Ctrl+, / F1 / Esc", "Settings / Help / Dismiss"),
         ],
+    }
+}
+
+pub fn ui_scale_toast(locale: Locale, pct: u8) -> String {
+    match locale {
+        Locale::ZhCn => format!("界面缩放：{pct}%"),
+        Locale::EnUs => format!("UI Scale: {pct}%"),
     }
 }
 
@@ -822,13 +820,10 @@ pub fn batch_tag_title(locale: Locale, count: usize) -> String {
 impl HudText {
     pub fn all_fields(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("tip_expand_normal", self.tip_expand_normal),
-            ("tip_shrink_mini", self.tip_shrink_mini),
             ("tip_quick_note", self.tip_quick_note),
             ("tip_settings", self.tip_settings),
             ("tip_unpin", self.tip_unpin),
             ("tip_pin", self.tip_pin),
-            ("tip_hide_tray", self.tip_hide_tray),
             ("tip_back_history", self.tip_back_history),
             ("tip_open_collection", self.tip_open_collection),
             ("tip_filter_tag", self.tip_filter_tag),

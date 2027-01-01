@@ -3,13 +3,14 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use gpui_kit::base::ObservedElement;
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, BoxShadow, Div, ElementId, FontStyle, HighlightStyle, Hsla, SharedString, Stateful, TestSupportExt as _, Window, div, px, rgba};
+use gpui_kit::{App, BoxShadow, Div, ElementId, FontStyle, HighlightStyle, Hsla, Rems, SharedString, Stateful, TestSupportExt as _, Window, div, px, rems, rgba};
 
 pub const MIN_GLASS_OPACITY: f32 = 0.40;
 pub const MAX_GLASS_OPACITY: f32 = 1.00;
@@ -22,25 +23,37 @@ pub const RADIUS_LG: f32 = 10.0;
 pub const RADIUS_XL: f32 = 12.0;
 pub const RADIUS_PILL: f32 = 99.0;
 
+pub const BASE_REM_PX: f32 = 16.0;
+pub const BASE_MONO_FONT_PX: f32 = 13.0;
+
 pub const TEXT_MICRO: f32 = 11.0;
-pub const TEXT_META: f32 = 11.0;
+pub const TEXT_META: f32 = 11.5;
 pub const TEXT_CONTROL: f32 = 12.0;
+pub const TEXT_SUBTITLE: f32 = 12.5;
 pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_TITLE: f32 = 15.0;
 
 pub const ANIM_FAST_MS: u64 = 120;
 pub const ANIM_DRAWER_MS: u64 = 140;
 pub const ANIM_FLASH_MS: u64 = 150;
 pub const ANIM_NEW_CARD_MS: u64 = 180;
 
-static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+static CURRENT_UI_SCALE_PCT: AtomicU8 = AtomicU8::new(qollect_presenter::DEFAULT_UI_SCALE_PCT);
 
-pub fn set_reduced_motion(enabled: bool) {
-    REDUCED_MOTION.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
+#[inline] pub fn ui_scale_factor(pct: u8) -> f32 { f32::from(qollect_presenter::normalize_ui_scale_pct(pct)) / 100.0 }
+#[inline] pub fn current_ui_scale_pct() -> u8 { CURRENT_UI_SCALE_PCT.load(Ordering::Relaxed) }
+#[inline] pub fn current_ui_scale() -> f32 { ui_scale_factor(current_ui_scale_pct()) }
+/// Scalable UI length unit backed by GPUI's window `rem_size` (`100%` == exact `px(v)`).
+#[inline] pub fn spx(px_at_100: f32) -> Rems { rems(px_at_100 / BASE_REM_PX) }
+/// Explicit pixel scaling for APIs that strictly require `Pixels` (virtual list, window bounds).
+#[inline] pub fn scale_px(px_at_100: f32, scale: f32) -> f32 { (px_at_100 * scale).round() }
+pub fn set_reduced_motion(enabled: bool) { REDUCED_MOTION.store(enabled, Ordering::Relaxed); }
+#[inline] pub fn is_reduced_motion() -> bool { REDUCED_MOTION.load(Ordering::Relaxed) }
 
 #[inline]
 pub fn anim_duration(base_ms: u64) -> std::time::Duration {
-    if REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+    if REDUCED_MOTION.load(Ordering::Relaxed) {
         std::time::Duration::from_millis(1)
     } else {
         std::time::Duration::from_millis(base_ms)
@@ -199,9 +212,30 @@ pub fn apply_theme_mode(mode: &str, mut window: Option<&mut Window>, cx: &mut Ap
     cx.refresh_windows();
 }
 
+/// Apply discrete global UI scale (`90`..=`135`) live across all GPUI windows via `Theme::font_size`.
+pub fn apply_ui_scale(raw_pct: u8, cx: &mut App) -> u8 {
+    let pct = qollect_presenter::normalize_ui_scale_pct(raw_pct);
+    let prev = CURRENT_UI_SCALE_PCT.swap(pct, Ordering::Relaxed);
+    let s = ui_scale_factor(pct);
+    let target_font = px(BASE_REM_PX * s);
+    let target_mono = px(BASE_MONO_FONT_PX * s);
+    let needs_update = prev != pct
+        || Theme::global(cx).font_size != target_font
+        || Theme::global(cx).mono_font_size != target_mono;
+    if needs_update {
+        Theme::update(cx, |theme| {
+            theme.font_size = target_font;
+            theme.mono_font_size = target_mono;
+        });
+        cx.refresh_windows();
+    }
+    pct
+}
+
 /// Calibrate `gpui-component` global Theme tokens to match Qollect's bright minimalist aesthetic.
 pub fn apply_macos_theme_overrides(cx: &mut App) {
     let (puhuiti, code_font) = resolved_app_fonts(cx);
+    let scale = current_ui_scale();
     Theme::update(cx, |theme| {
         if let Some(family) = puhuiti {
             theme.font_family = family;
@@ -209,6 +243,8 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
         if let Some(mono) = code_font {
             theme.mono_font_family = mono;
         }
+        theme.font_size = px(BASE_REM_PX * scale);
+        theme.mono_font_size = px(BASE_MONO_FONT_PX * scale);
         let (fg_rgb, muted_rgb, pri, sec, dan, ring_a, border_a, input_a, sel_a) = if theme.is_dark() {
             (0xECECF0, 0x92929D, (0x0A84FF, 0x409CFF, 0x0071E3), (0xFFFFFF, 0.07, 0.11, 0.15), (0xFF453A, 0xFF6961, 0xD70015), 0.38, 0.08, 0.10, 0.28)
         } else {
@@ -246,23 +282,31 @@ pub fn apply_macos_theme_overrides(cx: &mut App) {
 
 /// Calibrated rectangular action button (`RADIUS_MD`) backed by `gpui-component`'s `Button`.
 pub fn action_button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Button {
-    let btn = Button::new(id).label(label).xsmall().rounded(ButtonRounded::Size(px(RADIUS_MD))).h(px(28.)).px(px(12.)).font_medium().cursor_pointer();
+    let r = scale_px(RADIUS_MD, current_ui_scale());
+    let btn = Button::new(id).label(label).xsmall().rounded(ButtonRounded::Size(px(r))).h(spx(28.)).px(spx(12.)).font_medium().cursor_pointer();
     if primary { btn.primary() } else { btn.secondary() }
 }
 
 /// Lightweight rectangular primary/disabled button (`RADIUS_MD`) with solid neutral disabled state.
 pub fn rect_action_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool, palette: &MacHudPalette) -> ObservedElement<Stateful<Div>> {
-    div().id(id).test_support().h(px(28.)).px(px(14.)).rounded(px(RADIUS_MD))
+    div().id(id).test_support().h(spx(28.)).px(spx(14.)).rounded(spx(RADIUS_MD))
         .bg(if enabled { palette.accent } else { palette.chip_bg })
-        .flex().items_center().justify_center().text_size(px(TEXT_CONTROL)).font_medium()
+        .flex().items_center().justify_center().text_size(spx(TEXT_CONTROL)).font_medium()
         .text_color(if enabled { palette.text_on_accent } else { palette.text_tertiary })
         .when(enabled, |el| el.hover(|s| s.opacity(0.88)))
         .cursor_pointer().child(label.into())
 }
 
+/// Rounded L1 preview content card column (`preview_card_bg` + subtle border & elevation shadow).
+pub fn preview_card_col(radius_px: f32, palette: &MacHudPalette) -> Div {
+    div().flex().flex_col().rounded(spx(radius_px))
+        .bg(palette.preview_card_bg()).border_1()
+        .border_color(palette.collection_card_border).shadow(palette.collection_card_shadows())
+}
+
 /// Render a crisp Lucide SVG icon bundled inside `gpui_kit::assets::AllAssets`.
 pub fn lucide_icon(name: &'static str, size_px: f32, color: Hsla) -> Icon {
-    Icon::empty().path(format!("icons/{name}.svg")).size(px(size_px)).text_color(color)
+    Icon::empty().path(format!("icons/{name}.svg")).size(spx(size_px)).text_color(color)
 }
 
 /// Lightweight text tooltip closure compatible with GPUI's `.tooltip(...)`.
@@ -425,10 +469,18 @@ impl MacHudPalette {
     pub fn search_highlight_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.28) } else { rgba_alpha(0x007AFF, 0.16) } }
     pub fn date_divider_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x8E8E96, 0.85) } else { rgba_alpha(0x6E6E78, 0.92) } }
     pub fn modal_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.46 } else { 0.20 }) }
-    pub fn drawer_strip_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.38 } else { 0.18 }) }
+    pub fn drawer_strip_scrim(&self) -> Hsla { rgba_alpha(0x000000, if self.is_dark { 0.36 } else { 0.11 }) }
     pub fn segmented_active_bg(&self) -> Hsla { rgba_alpha(if self.is_dark { 0x32323A } else { 0xFFFFFF }, 1.0) }
     pub fn segmented_active_shadows(&self) -> Vec<BoxShadow> { if self.is_dark { vec![BoxShadow::new(px(0.), px(1.), rgba_alpha(0x000000, 0.28)).blur_radius(px(2.)), BoxShadow::new(px(0.), px(1.), rgba_alpha(0xFFFFFF, 0.10)).inset()] } else { vec![BoxShadow::new(px(0.), px(1.), rgba_alpha(0x000000, 0.08)).blur_radius(px(2.))] } }
     pub fn accent_focus_border(&self) -> Hsla { if self.is_dark { rgba_alpha(0x0A84FF, 0.42) } else { rgba_alpha(0x007AFF, 0.36) } }
+    pub fn success_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x4ADE80, 1.0) } else { rgba_alpha(0x16803C, 1.0) } }
+    pub fn success_soft_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0x22C55E, 0.16) } else { rgba_alpha(0x16A34A, 0.11) } }
+    pub fn warning_fg(&self) -> Hsla { if self.is_dark { rgba_alpha(0xFBBF24, 1.0) } else { rgba_alpha(0xB45309, 1.0) } }
+    pub fn warning_soft_bg(&self) -> Hsla { if self.is_dark { rgba_alpha(0xF59E0B, 0.16) } else { rgba_alpha(0xD97706, 0.11) } }
+    pub fn checkerboard_colors(&self) -> (Hsla, Hsla) { if self.is_dark { (rgba_alpha(0x28282E, 1.0), rgba_alpha(0x1E1E23, 1.0)) } else { (rgba_alpha(0xF4F4F7, 1.0), rgba_alpha(0xE3E3E9, 1.0)) } }
+    pub fn image_dark_stage_bg(&self) -> Hsla { rgba_alpha(0x141418, 1.0) }
+    pub fn color_hero_foregrounds(light_fg: bool) -> (Hsla, Hsla, Hsla) { if light_fg { (rgba_alpha(0xFFFFFF, 0.96), rgba_alpha(0xFFFFFF, 0.78), rgba_alpha(0x000000, 0.24)) } else { (rgba_alpha(0x18181B, 0.92), rgba_alpha(0x18181B, 0.68), rgba_alpha(0xFFFFFF, 0.45)) } }
+    pub fn hex_rgb_to_hsla(hex: &str) -> Option<Hsla> { let b = hex.trim().strip_prefix('#')?; (b.len() >= 6).then(|| u32::from_str_radix(&b[..6], 16).ok()).flatten().map(|rgb| rgba_alpha(rgb, 1.0)) }
     pub fn favorite_active_border(&self) -> Hsla { if self.is_dark { rgba_alpha(0xF5A623, 0.36) } else { rgba_alpha(0xD97706, 0.34) } }
     pub fn thumb_inner_border(&self) -> Hsla { if self.is_dark { rgba_alpha(0xFFFFFF, 0.11) } else { rgba_alpha(0x000000, 0.075) } }
     pub fn toast_bg(&self, is_error: bool) -> Hsla {
@@ -439,6 +491,25 @@ impl MacHudPalette {
     pub fn qr_surface_bg(&self) -> Hsla { rgba_alpha(0xFFFFFF, 1.0) }
     /// Opaque L0 neutral shell for the QuickNote overlay (no bleed-through ghosting).
     pub fn quick_note_shell_bg(&self) -> Hsla { rgba_alpha(if self.is_dark { 0x17171A } else { 0xF2F2F5 }, 1.0) }
+    /// Preview drawer L0 shell (header/toolbar chrome & structured-stage canvas).
+    /// Light uses serene cool gray `#EFEFF3`; dark steps gently above `#17171A` (`#1A1A1E`).
+    pub fn preview_shell_bg(&self) -> Hsla {
+        rgba_alpha(if self.is_dark { 0x1A1A1E } else { 0xEFEFF3 }, self.drawer_bg.a.max(if self.is_dark { 0.96 } else { 0.98 }))
+    }
+    /// Preview drawer L1 seamless text/code reading surface (misty gray-white `#F7F7FA` in light,
+    /// `#212126` in dark — visibly lighter than header/footer chrome without stark `#FFFFFF` glare).
+    pub fn preview_body_bg(&self) -> Hsla {
+        rgba_alpha(if self.is_dark { 0x212126 } else { 0xF7F7FA }, self.drawer_bg.a.max(if self.is_dark { 0.96 } else { 0.98 }))
+    }
+    /// Preview drawer L1+ modular card surface for structured stages (Link/Timestamp/Color/File/Image)
+    /// — restrained misty paper `#FAFAFC` in light, `#242429` in dark.
+    pub fn preview_card_bg(&self) -> Hsla {
+        rgba_alpha(if self.is_dark { 0x242429 } else { 0xFAFAFC }, self.collection_card_bg.a.max(if self.is_dark { 0.96 } else { 0.98 }))
+    }
+    /// Restrained opaque hover surface for interactive preview cards (no alpha bleed-through flash).
+    pub fn preview_card_hover_bg(&self) -> Hsla {
+        rgba_alpha(if self.is_dark { 0x2B2B31 } else { 0xF2F2F6 }, 1.0)
+    }
     /// Opaque L1 editor card surface with subtle mineral paper tint; text stays 100% neutral.
     pub fn quick_note_editor_bg(&self, bg_id: Option<&str>) -> Hsla {
         let base = if self.is_dark { 0x202024 } else { 0xFFFFFF };
@@ -465,15 +536,6 @@ impl MacHudPalette {
         ]
     }
 
-    pub fn peek_card_shadows(&self) -> Vec<BoxShadow> {
-        let (main, edge, rim) = if self.is_dark {
-            (rgba_alpha(0x000000, 0.50), rgba_alpha(0x000000, 0.26), rgba_alpha(0xFFFFFF, 0.12))
-        } else {
-            (rgba_alpha(0x000000, 0.13), rgba_alpha(0x000000, 0.06), rgba_alpha(0xFFFFFF, 0.85))
-        };
-        vec![BoxShadow::new(px(0.), px(10.), main).blur_radius(px(26.)), BoxShadow::new(px(0.), px(2.), edge).blur_radius(px(6.)), BoxShadow::new(px(0.), px(1.), rim).inset()]
-    }
-
     pub fn window_rim_shadows(&self) -> Vec<BoxShadow> {
         if self.is_dark {
             vec![
@@ -486,6 +548,12 @@ impl MacHudPalette {
                 BoxShadow::new(px(0.), px(0.), rgba_alpha(0xFFFFFF, 0.30)).spread_radius(px(1.)).inset(),
             ]
         }
+    }
+
+    /// Soft outer drop shadows rendered into the transparent `HUD_SHADOW_PAD_DIP` margin.
+    pub fn window_drop_shadows(&self) -> Vec<BoxShadow> {
+        let (main, edge) = if self.is_dark { (rgba_alpha(0x000000, 0.44), rgba_alpha(0x000000, 0.26)) } else { (rgba_alpha(0x000000, 0.14), rgba_alpha(0x000000, 0.08)) };
+        vec![BoxShadow::new(px(0.), px(4.), main).blur_radius(px(12.)), BoxShadow::new(px(0.), px(1.), edge).blur_radius(px(3.))]
     }
 
     pub fn type_badge_colors(&self, item_type: &str, code_language: Option<&str>) -> (Hsla, Hsla) {

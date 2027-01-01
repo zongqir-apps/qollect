@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use parking_lot::Mutex;
 use qollect_presenter::{
@@ -249,12 +249,26 @@ impl SettingsRuntimeHandles {
                     }
                     *active_slot.lock() = None;
                 }
-                let bounds = Bounds::centered(None, size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)), cx);
+                let s = crate::theme::ui_scale_factor(snap.ui_scale_pct);
+                let (tw, th) = (
+                    crate::theme::scale_px(SETTINGS_WINDOW_WIDTH, s),
+                    crate::theme::scale_px(SETTINGS_WINDOW_HEIGHT, s),
+                );
+                let (win_w, win_h) = cx.primary_display().map_or((tw, th), |disp| {
+                    let db = disp.visible_bounds();
+                    crate::host::clamp_window_size_to_work_area(tw, th, f32::from(db.size.width), f32::from(db.size.height), 450.0, 324.0, 48.0)
+                });
+                let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+                let title_str = settings_text(Locale::from_tag(&snap.general.language)).window_title;
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(500.), px(360.))),
-                    titlebar: None,
-                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_min_size: Some(size(px(450.), px(324.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title_str.into()),
+                        appears_transparent: false,
+                        ..Default::default()
+                    }),
+                    window_background: WindowBackgroundAppearance::Opaque,
                     kind: WindowKind::Normal,
                     focus: true, show: true, is_movable: true, is_resizable: true, is_minimizable: true,
                     app_id: Some(crate::APP_IDENTIFIER.to_string()),

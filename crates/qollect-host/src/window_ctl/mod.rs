@@ -1,5 +1,7 @@
 mod geometry;
 mod hwnd_ops;
+#[cfg(target_os = "windows")]
+mod resize_drag;
 mod runtime;
 mod system_integration;
 mod wndproc_guard;
@@ -9,8 +11,13 @@ use runtime::{HUD_HANDLES, HUD_RUNTIME};
 pub(crate) use geometry::normalized_instance_hash;
 pub use geometry::{
     choose_window_position_centered_upper, choose_window_position_clamped,
-    choose_window_position_near_cursor, compute_clamped_physical_popup_size,
-    resolve_default_app_data_dir, should_start_minimized_from_args, HudPositionMode,
+    choose_window_position_near_caret, choose_window_position_near_cursor,
+    compute_clamped_physical_popup_size, compute_resized_outer_rect, hit_test_rounded_hud_frame,
+    hud_shadow_pad_phys, is_point_inside_rounded_card, outer_to_visual_origin,
+    resolve_default_app_data_dir, should_start_minimized_from_args, visual_to_outer_frame,
+    HudHitFrame, HudHitZone, HudPositionMode, HudResizeConstraints, HudResizeEdge, PhysRect,
+    HUD_CORNER_RADIUS_DIP, HUD_MINI_CORNER_RADIUS_DIP, HUD_RESIZE_CORNER_SPAN_DIP,
+    HUD_RESIZE_INNER_GRIP_DIP, HUD_RESIZE_OUTER_GRIP_DIP, HUD_SHADOW_PAD_DIP,
 };
 pub use hwnd_ops::{
     clamp_win32_hwnd_to_work_area, hide_win32_hwnd, is_win32_hwnd_foreground,
@@ -97,6 +104,19 @@ pub fn record_last_hud_position(x: i32, y: i32) {
 
 pub fn last_hud_position() -> Option<(i32, i32)> {
     HUD_RUNTIME.placement.lock().last_position
+}
+
+/// Update the logical visual-card min/max resize bounds enforced during interactive border drag
+/// (called by the desktop shell whenever `ui_scale` initializes or changes).
+pub fn set_hud_resize_bounds_logical(min_w: i32, min_h: i32, max_w: i32, max_h: i32) {
+    let min_w = min_w.max(200);
+    let min_h = min_h.max(200);
+    HUD_RUNTIME.placement.lock().resize_bounds = runtime::HudResizeBoundsLogical {
+        min_w,
+        min_h,
+        max_w: max_w.max(min_w),
+        max_h: max_h.max(min_h),
+    };
 }
 
 /// Detect whether the OS prefers reduced UI motion (`SPI_GETCLIENTAREAANIMATION` on Windows;

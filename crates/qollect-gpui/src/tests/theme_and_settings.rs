@@ -5,7 +5,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext, px, size};
 use qollect_host::TrayMenuSnapshot;
-use qollect_presenter::{SurfaceMode, WindowDensity};
+use qollect_presenter::SurfaceMode;
 
 use crate::host::HudShellHost;
 use crate::hud_view::QollectHudView;
@@ -261,15 +261,13 @@ async fn switches_locale_live_across_hud_preview_modals_and_mini(cx: &mut TestAp
     })
     .await;
 
-    // Toggle Mini density under en-US and verify zero errors.
+    // Resize to compact width (300x390) under en-US and verify zero errors.
     cx.update_window(window.into(), |_, window, cx| {
-        window.click("btn-density-toggle", cx);
+        window.resize(size(px(300.), px(390.)));
+        window.bounds_changed(cx);
+        window.render_frame(cx);
     })
     .unwrap();
-    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
-        hud.read(cx).snapshot().density == WindowDensity::Mini
-    })
-    .await;
 
     // Verify host tray tooltip & menu labels in en-US contain zero CJK.
     let tray_state = TrayMenuSnapshot {
@@ -333,6 +331,27 @@ fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
         (light.quick_note_shell_bg().l - light.window_bg.l).abs() < 0.005,
         "light quick_note_shell_bg must match L0 window_bg cloud-gray luminance"
     );
+    assert!(
+        light.preview_shell_bg().l < light.preview_body_bg().l
+            && light.preview_body_bg().l < light.preview_card_bg().l
+            && light.preview_card_bg().l < light.drawer_bg.l
+            && light.preview_shell_bg().a >= 0.98
+            && light.preview_body_bg().a >= 0.98,
+        "light preview must progress across calm cool grays without stark pure-white washout: shell={} < body={} < card={} < drawer={}",
+        light.preview_shell_bg().l,
+        light.preview_body_bg().l,
+        light.preview_card_bg().l,
+        light.drawer_bg.l
+    );
+    assert!(
+        light.preview_body_bg().l - light.preview_shell_bg().l >= 0.02,
+        "light preview_body_bg must gently lift above cool-gray header/footer chrome"
+    );
+    assert!(
+        light.preview_shell_bg().l < light.preview_card_hover_bg().l
+            && light.preview_card_hover_bg().l < light.preview_card_bg().l,
+        "light preview_card_hover_bg must sit strictly between gray shell and structured card"
+    );
     assert_ne!(light.window_bg, light.input_bg, "light window_bg must differ from input_bg");
     assert_ne!(
         light.window_bg, light.collection_card_bg,
@@ -382,8 +401,8 @@ fn light_theme_has_three_layer_luminance_and_calm_accent_selection() {
         light.accent_soft_bg.a
     );
     assert!(
-        light.drawer_strip_scrim().a >= 0.15,
-        "light drawer_strip_scrim alpha {} must be >= 0.15 to calm underlying list text",
+        (0.09..=0.14).contains(&light.drawer_strip_scrim().a),
+        "light drawer_strip_scrim alpha {} must gently recede underlying list without turning murky",
         light.drawer_strip_scrim().a
     );
 }
@@ -422,6 +441,28 @@ fn dark_theme_luminance_and_mineral_palette_invariants() {
         dark.collection_card_bg.l,
         dark.drawer_bg.l
     );
+    assert!(
+        dark.window_bg.l < dark.preview_shell_bg().l
+            && dark.preview_shell_bg().l < dark.preview_body_bg().l
+            && dark.preview_body_bg().l < dark.preview_card_bg().l
+            && dark.preview_card_bg().l < dark.preview_card_hover_bg().l,
+        "dark preview surfaces must progress cleanly: L0={} < shell={} < body={} < card={} < hover={}",
+        dark.window_bg.l,
+        dark.preview_shell_bg().l,
+        dark.preview_body_bg().l,
+        dark.preview_card_bg().l,
+        dark.preview_card_hover_bg().l
+    );
+    for (name, ink) in [
+        ("primary", dark.text_primary),
+        ("secondary", dark.text_secondary),
+        ("tertiary", dark.text_tertiary),
+    ] {
+        let body_ratio = wcag_contrast(ink, dark.preview_body_bg());
+        assert!(body_ratio >= 4.5, "dark text_{name} contrast {body_ratio:.2} < 4.5 on preview_body_bg");
+        let card_ratio = wcag_contrast(ink, dark.preview_card_bg());
+        assert!(card_ratio >= 4.5, "dark text_{name} contrast {card_ratio:.2} < 4.5 on preview_card_bg");
+    }
     assert!(
         dark.accent_focus_border().a < 0.55,
         "dark focus border must stay soft, not full-bright neon: alpha={}",
@@ -553,39 +594,29 @@ async fn source_app_visible_image_context_menu_has_share_and_share_modal_fits_mi
 #[test]
 fn resolves_hud_window_size_and_quick_note_theme_aliases() {
     use crate::host::{
-        MAX_NORMAL_HEIGHT_PX, MAX_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX, MIN_NORMAL_WIDTH_PX,
+        MAX_HUD_HEIGHT_PX, MAX_HUD_WIDTH_PX, MIN_HUD_HEIGHT_PX, MIN_HUD_WIDTH_PX,
         resolve_hud_window_size, resolve_show_hud_window_size,
     };
     use crate::theme::QuickNoteThemeId;
 
-    assert_eq!(resolve_hud_window_size(WindowDensity::Mini, Some(700.0), Some(800.0)), (300.0, 390.0));
-    assert_eq!(resolve_hud_window_size(WindowDensity::Normal, None, None), (420.0, 540.0));
+    assert_eq!(resolve_hud_window_size(None, None), (420.0, 540.0));
+    assert_eq!(resolve_hud_window_size(Some(300.0), Some(390.0)), (300.0, 390.0));
     assert_eq!(
-        resolve_hud_window_size(WindowDensity::Normal, Some(100.0), Some(200.0)),
-        (MIN_NORMAL_WIDTH_PX, MIN_NORMAL_HEIGHT_PX)
+        resolve_hud_window_size(Some(100.0), Some(200.0)),
+        (MIN_HUD_WIDTH_PX, MIN_HUD_HEIGHT_PX)
     );
+    assert_eq!(resolve_hud_window_size(Some(840.0), Some(780.0)), (840.0, 780.0));
     assert_eq!(
-        resolve_hud_window_size(WindowDensity::Normal, Some(1920.0), Some(1080.0)),
-        (MAX_NORMAL_WIDTH_PX, MAX_NORMAL_HEIGHT_PX)
+        resolve_hud_window_size(Some(1920.0), Some(1080.0)),
+        (MAX_HUD_WIDTH_PX, MAX_HUD_HEIGHT_PX)
     );
-    // Waking into Normal while viewport still holds Mini (300x390) must fall back to saved/default
-    // Normal size instead of ratcheting Normal down to MIN_NORMAL (380x400).
-    assert_eq!(
-        resolve_show_hud_window_size(WindowDensity::Normal, 300.0, 390.0, None, None),
-        (420.0, 540.0)
-    );
-    assert_eq!(
-        resolve_show_hud_window_size(WindowDensity::Normal, 300.0, 390.0, Some(500.0), Some(640.0)),
-        (500.0, 640.0)
-    );
-    assert_eq!(
-        resolve_show_hud_window_size(WindowDensity::Normal, 480.0, 600.0, Some(500.0), Some(640.0)),
-        (480.0, 600.0)
-    );
-    assert_eq!(
-        resolve_show_hud_window_size(WindowDensity::Mini, 480.0, 600.0, Some(500.0), Some(640.0)),
-        (300.0, 390.0)
-    );
+    // Uninitialized viewport (0x0) falls back to saved or default HUD dimensions.
+    assert_eq!(resolve_show_hud_window_size(0.0, 0.0, None, None), (420.0, 540.0));
+    assert_eq!(resolve_show_hud_window_size(0.0, 0.0, Some(320.0), Some(420.0)), (320.0, 420.0));
+    // Valid narrow or wide viewport sizes within [300x390 .. 960x900] are preserved as-is.
+    assert_eq!(resolve_show_hud_window_size(300.0, 390.0, Some(500.0), Some(640.0)), (300.0, 390.0));
+    assert_eq!(resolve_show_hud_window_size(480.0, 600.0, Some(500.0), Some(640.0)), (480.0, 600.0));
+    assert_eq!(resolve_show_hud_window_size(840.0, 780.0, Some(500.0), Some(640.0)), (840.0, 780.0));
 
     assert_eq!(QuickNoteThemeId::from_saved(Some("amber")), QuickNoteThemeId::Amber);
     assert_eq!(QuickNoteThemeId::from_saved(Some("sand")), QuickNoteThemeId::Amber);
@@ -677,6 +708,7 @@ async fn settings_esc_blurs_focused_input_first_and_tray_close_keeps_hidden_hud_
     let handles = SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
     let snap = rt.block_on(handles.settings().load_snapshot_async());
 
+    cx.executor().allow_parking();
     cx.executor().allow_parking();
     cx.update(|cx| gpui_kit::init(cx));
     let (hud_win, _hud) = mount_hud_window(
@@ -775,6 +807,7 @@ async fn preview_drawer_geometry_and_window_scoped_theme_switch_stay_consistent(
     );
     assert_eq!(preview_drawer_geometry(false), (34.0, 58.0));
 
+    cx.executor().allow_parking();
     cx.update(|cx| gpui_kit::init(cx));
     let win = cx.open_window(size(px(720.), px(560.)), |window, cx| {
         let view = cx.new(|_| gpui_kit::Empty);
@@ -805,9 +838,13 @@ fn mini_compact_mode_tightens_every_card_variant_height() {
     base.snippet = "short".into();
 
     assert_eq!(estimate_row_height_px(&base, false, false, false), 60.0);
+    assert_eq!(estimate_row_height_px(&base, false, true, false), 60.0);
     assert_eq!(estimate_row_height_px(&base, false, false, true), 56.0);
+    assert_eq!(estimate_row_height_px(&base, false, true, true), 56.0);
     assert_eq!(estimate_row_height_px(&base, true, false, false), 70.0);
+    assert_eq!(estimate_row_height_px(&base, true, true, false), 100.0);
     assert_eq!(estimate_row_height_px(&base, true, false, true), 58.0);
+    assert_eq!(estimate_row_height_px(&base, true, true, true), 88.0);
 
     let mut long_coll = base.clone();
     long_coll.snippet = "this snippet exceeds twenty six characters easily".into();
@@ -867,47 +904,376 @@ fn file_card_header_uses_specific_ext_icon_for_single_icon_layout() {
 }
 
 #[test]
-fn plain_snippet_omits_ellipsis_and_hover_peek_filters_short_items() {
+fn plain_snippet_omits_ellipsis() {
     use crate::hud_view::collapse_whitespace_plain;
-    use crate::preview::overlays::CARD_PEEK_DELAY_MS;
-    use qollect_presenter::{FileSummary, Locale, build_card_peek_content};
-
-    assert_eq!(CARD_PEEK_DELAY_MS, 1200);
 
     assert_eq!(collapse_whitespace_plain("hello   world\nline2…", 12), "hello world");
     assert!(!collapse_whitespace_plain("a very long sentence exceeding limit", 10).ends_with('…'));
+}
 
+#[test]
+fn ui_scale_window_math_and_compact_threshold_avoid_drift() {
+    use crate::host::{
+        clamp_window_size_to_work_area, resolve_hud_window_size_scaled,
+        resolve_show_hud_window_size_scaled,
+    };
+    use crate::hud_view::{estimate_row_height_px_scaled, is_compact_hud_width};
+    use crate::theme::ui_scale_factor;
+    use qollect_presenter::UI_SCALE_PRESETS;
+
+    assert_eq!(resolve_hud_window_size_scaled(Some(300.0), Some(390.0), 0.90), (270.0, 351.0));
+    assert_eq!(resolve_hud_window_size_scaled(None, None, 1.00), (420.0, 540.0));
+    assert_eq!(resolve_hud_window_size_scaled(None, None, 1.15), (483.0, 621.0));
+    assert_eq!(resolve_hud_window_size_scaled(None, None, 1.25), (525.0, 675.0));
+    assert_eq!(resolve_hud_window_size_scaled(None, None, 1.35), (567.0, 729.0));
+    assert_eq!(resolve_hud_window_size_scaled(Some(300.0), Some(390.0), 1.35), (405.0, 527.0));
+
+    // Drag-resize at 135% normalized back to base must round-trip cleanly across 100% <-> 135%.
+    let (w135, h135) = resolve_hud_window_size_scaled(Some(480.0), Some(600.0), 1.35);
+    let base_w = w135 / 1.35;
+    let base_h = h135 / 1.35;
+    let (w100, h100) = resolve_hud_window_size_scaled(Some(base_w), Some(base_h), 1.0);
+    assert!((w100 - 480.0).abs() <= 1.0 && (h100 - 600.0).abs() <= 1.0);
+
+    // Same-scale active compact (405x527 @ 135%) and wide (575x690 @ 115%) drag viewports are both preserved.
+    assert_eq!(
+        resolve_show_hud_window_size_scaled(405.0, 527.0, Some(460.0), Some(580.0), 1.35, 1.35),
+        (405.0, 527.0)
+    );
+    assert_eq!(
+        resolve_show_hud_window_size_scaled(575.0, 690.0, Some(420.0), Some(540.0), 1.15, 1.15),
+        (575.0, 690.0)
+    );
+    // Cross-scale wake (135% viewport 567x729 woken at 90%) must NOT inflate to MAX_HUD*0.90 (486x612).
+    assert_eq!(
+        resolve_show_hud_window_size_scaled(567.0, 729.0, None, None, 1.35, 0.90),
+        (378.0, 486.0)
+    );
+    assert_eq!(
+        resolve_show_hud_window_size_scaled(567.0, 729.0, Some(460.0), Some(580.0), 1.35, 0.90),
+        (414.0, 522.0)
+    );
+
+    // Cold-start / Settings work-area clamping prevents oversized 135% window from overflowing 1080p@150% DPI.
+    assert_eq!(clamp_window_size_to_work_area(729.0, 918.0, 1280.0, 680.0, 270.0, 342.0, 24.0), (729.0, 656.0));
+    assert_eq!(clamp_window_size_to_work_area(567.0, 729.0, 250.0, 300.0, 270.0, 342.0, 24.0), (270.0, 342.0));
+
+    // Compact threshold scales proportionally so 405px Mini @ 135% stays compact while 567px Normal @ 135% stays normal.
+    assert!(is_compact_hud_width(405.0, 1.35));
+    assert!(!is_compact_hud_width(567.0, 1.35));
+    assert!(is_compact_hud_width(270.0, 0.90));
+    assert!(!is_compact_hud_width(378.0, 0.90));
+
+    // Row height grows monotonically across all 5 presets.
     let rig = build_populated_rig_with_visibility(true);
-    let mut card = rig.presenter.snapshot().cards[0].clone();
-    card.item_type = "text".into();
-    card.file_summary = None;
-    card.link_summary = None;
-    card.code_language = None;
-    card.snippet = "defuddle".into();
-    card.char_count = 8;
-    card.line_count = 1;
-    assert_eq!(build_card_peek_content(&card, true, Locale::ZhCn), None);
+    let card = &rig.presenter.snapshot().cards[0];
+    let heights: Vec<f32> = UI_SCALE_PRESETS
+        .iter()
+        .map(|&pct| estimate_row_height_px_scaled(card, false, false, false, ui_scale_factor(pct)))
+        .collect();
+    for pair in heights.windows(2) {
+        assert!(pair[1] > pair[0], "row height must grow monotonically: {heights:?}");
+    }
+}
 
-    card.snippet = "line 1\nline 2\nline 3".into();
-    card.char_count = 20;
-    card.line_count = 3;
-    let multi = build_card_peek_content(&card, true, Locale::ZhCn).expect("multiline peek");
-    assert_eq!(multi.body, "line 1\nline 2\nline 3");
-    assert_eq!(multi.footer, None);
+#[gpui_kit::test]
+async fn ui_scale_survives_theme_switches_and_renders_all_five_presets_without_clipping(cx: &mut TestAppContext) {
+    use crate::host::resolve_hud_window_size_scaled;
+    use crate::settings::{SETTINGS_WINDOW_HEIGHT, SETTINGS_WINDOW_WIDTH, SettingsTab, SettingsWindowView};
+    use crate::theme::{BASE_MONO_FONT_PX, BASE_REM_PX, apply_theme_mode, apply_ui_scale, scale_px, ui_scale_factor};
+    use qollect_presenter::UI_SCALE_PRESETS;
 
-    card.char_count = 500;
-    card.line_count = 12;
-    let long = build_card_peek_content(&card, true, Locale::EnUs).expect("long peek");
-    assert!(long.footer.is_some());
+    cx.executor().allow_parking();
+    cx.update(|cx| gpui_kit::init(cx));
+    let rig = build_populated_rig_with_visibility(true);
+    let handles = crate::SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
 
-    card.item_type = "file".into();
-    card.file_summary = Some(FileSummary {
-        primary_name: "setup.exe".into(),
-        primary_ext: Some("EXE".into()),
-        primary_is_dir: false,
-        total_count: 1,
-        paths: vec!["C:\\Downloads\\setup.exe".into()],
+    // Verify theme mode switch (dark <-> light) never resets Theme::font_size or mono_font_size.
+    cx.update(|cx| {
+        apply_ui_scale(135, cx);
+        apply_theme_mode("dark", None, cx);
+        let t_dark = gpui_kit::component::Theme::global(cx);
+        assert_eq!(t_dark.font_size, px(BASE_REM_PX * 1.35));
+        assert_eq!(t_dark.mono_font_size, px(BASE_MONO_FONT_PX * 1.35));
+
+        apply_theme_mode("light", None, cx);
+        let t_light = gpui_kit::component::Theme::global(cx);
+        assert_eq!(t_light.font_size, px(BASE_REM_PX * 1.35));
+        assert_eq!(t_light.mono_font_size, px(BASE_MONO_FONT_PX * 1.35));
     });
-    let file_peek = build_card_peek_content(&card, true, Locale::ZhCn).expect("file path peek");
-    assert_eq!(file_peek.body, "C:\\Downloads\\setup.exe");
+
+    // Render Settings + HUD across all 5 discrete presets and verify rem_size + zero horizontal clipping.
+    let mut prev_card_h = 0.0f32;
+    for &pct in &UI_SCALE_PRESETS {
+        let s = ui_scale_factor(pct);
+        let _ = ensure_tokio_reactor().block_on(rig.presenter.set_ui_scale_pct_live(pct));
+        cx.update(|cx| {
+            apply_ui_scale(pct, cx);
+        });
+        let sw = scale_px(SETTINGS_WINDOW_WIDTH, s);
+        let sh = scale_px(SETTINGS_WINDOW_HEIGHT, s);
+        let mut settings_view_slot = None;
+        let settings_win = cx.open_window(size(px(sw), px(sh)), |window, cx| {
+            let view = cx.new(|cx| SettingsWindowView::new(handles.clone(), window.window_handle(), window, cx));
+            settings_view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let settings_view = settings_view_slot.expect("settings view");
+        cx.update_window(settings_win.into(), |_, window, cx| {
+            settings_view.update(cx, |s_view, cx| {
+                s_view.ui_scale_pct = pct;
+                s_view.active_tab = SettingsTab::General;
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(settings_win.into(), |_, window, _| {
+            assert!((f32::from(window.rem_size()) - BASE_REM_PX * s).abs() < 0.05);
+            let vp_w = f32::from(window.viewport_size().width);
+            let scale_pill = window.try_find("st-choice-scale-4").expect("135% scale pill");
+            let b = scale_pill.bounds();
+            assert!(
+                f32::from(b.origin.x) + f32::from(b.size.width) <= vp_w + 0.5,
+                "Settings scale pill clipped at {pct}%: right={} > vp_w={vp_w}",
+                f32::from(b.origin.x) + f32::from(b.size.width)
+            );
+        })
+        .unwrap();
+        cx.update_window(settings_win.into(), |_, window, cx| {
+            settings_view.update(cx, |v, cx| {
+                v.active_tab = SettingsTab::Integrations;
+                v.email.enabled = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let vp_w = f32::from(window.viewport_size().width);
+            for id in ["st-em-port-wrap", "st-em-save-wrap"] {
+                let b = window.try_find(id).expect(id).bounds();
+                assert!(
+                    f32::from(b.origin.x) + f32::from(b.size.width) <= vp_w + 0.5,
+                    "Settings '{id}' clipped at {pct}%"
+                );
+            }
+        })
+        .unwrap();
+
+        // Render HUD at scaled dimensions and confirm card height increases monotonically.
+        let (hw, hh) = resolve_hud_window_size_scaled(None, None, s);
+        let rig_hud = build_populated_rig_with_visibility(true);
+        let _ = ensure_tokio_reactor().block_on(rig_hud.presenter.set_ui_scale_pct_live(pct));
+        let hud_win = cx.open_window(size(px(hw), px(hh)), |window, cx| {
+            let v = cx.new(|cx| QollectHudView::new(Arc::clone(&rig_hud.presenter), Arc::clone(&rig_hud.shell_host) as Arc<dyn HudShellHost>, window, cx));
+            Root::new(v, window, cx)
+        });
+        cx.update_window(hud_win.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!((f32::from(window.rem_size()) - BASE_REM_PX * s).abs() < 0.05);
+            let vp_w = f32::from(window.viewport_size().width);
+            let card_b = window.try_find(("hud-card", 0usize)).expect("card 0").bounds();
+            let card_h = f32::from(card_b.size.height);
+            assert!(card_h > prev_card_h, "card height did not grow at {pct}%: {card_h} <= {prev_card_h}");
+            prev_card_h = card_h;
+            let type_btn = window.try_find("btn-type-filter-menu").expect("type filter btn").bounds();
+            assert!(
+                f32::from(type_btn.origin.x) + f32::from(type_btn.size.width) <= vp_w + 0.5,
+                "HUD top bar clipped at {pct}%"
+            );
+        })
+        .unwrap();
+    }
+
+    // Restore global scale to default 100% so sibling tests start clean.
+    cx.update(|cx| {
+        apply_ui_scale(100, cx);
+    });
+}
+
+#[gpui_kit::test]
+async fn hud_zoom_shortcuts_step_presets_and_defer_to_lightbox(cx: &mut TestAppContext) {
+    use crate::keymap::{HudZoomIn, HudZoomOut, HudZoomReset};
+    use crate::modals::LightboxState;
+    use crate::theme::apply_ui_scale;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_hud_keybindings(cx);
+        apply_ui_scale(100, cx);
+    });
+    let rig = build_populated_rig_with_visibility(true);
+    let (window, hud) = mount_hud_window(cx, Arc::clone(&rig.presenter), Arc::clone(&rig.shell_host));
+    cx.update_window(window.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.dispatch_action(Box::new(HudZoomIn), cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        rig.presenter.snapshot().ui_scale_pct == 115 && hud.read(cx).snapshot().ui_scale_pct == 115
+    })
+    .await;
+
+    // When Lightbox is open, HudZoomIn zooms the image instead of changing UI scale.
+    cx.update_window(window.into(), |_, w, cx| {
+        hud.update(cx, |v, cx| {
+            v.overlays.open_modal(crate::hud_view::ActiveModal::Lightbox(LightboxState::new(
+                "lb-1".into(),
+                "missing.png".into(),
+            )));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.dispatch_action(Box::new(HudZoomIn), cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        hud.read(cx)
+            .overlays
+            .modal
+            .lightbox()
+            .is_some_and(|lb| (lb.zoom - 1.25).abs() < 1e-4)
+    })
+    .await;
+    assert_eq!(rig.presenter.snapshot().ui_scale_pct, 115);
+
+    // Close lightbox -> HudZoomReset returns UI scale to 100% and HudZoomOut steps to 90%.
+    cx.update_window(window.into(), |_, w, cx| {
+        hud.update(cx, |v, cx| {
+            v.overlays.modal = crate::hud_view::ActiveModal::None;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.dispatch_action(Box::new(HudZoomReset), cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        rig.presenter.snapshot().ui_scale_pct == 100 && hud.read(cx).snapshot().ui_scale_pct == 100
+    })
+    .await;
+
+    cx.update_window(window.into(), |_, w, cx| {
+        w.dispatch_action(Box::new(HudZoomOut), cx);
+    })
+    .unwrap();
+    cx.wait_for(window.into(), Duration::from_secs(2), |_, cx| {
+        rig.presenter.snapshot().ui_scale_pct == 90 && hud.read(cx).snapshot().ui_scale_pct == 90
+    })
+    .await;
+
+    cx.update(|cx| apply_ui_scale(100, cx));
+}
+
+#[gpui_kit::test]
+async fn ui_scale_syncs_bidirectionally_between_hud_and_settings_skips_hidden_resize_and_stacks_narrow_row(
+    cx: &mut TestAppContext,
+) {
+    use crate::keymap::HudZoomIn;
+    use crate::settings::{SettingsTab, SettingsWindowView};
+    use crate::theme::{BASE_REM_PX, apply_ui_scale};
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_hud_keybindings(cx);
+        apply_ui_scale(100, cx);
+    });
+    let rig = build_populated_rig_with_visibility(true);
+    rig.shell_host.enable_native_resize_with_hook(|_, _| {});
+    let handles = crate::SettingsRuntimeHandles::new(Arc::clone(&rig.presenter));
+    let (hud_win, hud) = mount_hud_window(cx, Arc::clone(&rig.presenter), Arc::clone(&rig.shell_host));
+
+    let mut settings_view_slot = None;
+    let settings_win = cx.open_window(size(px(720.), px(560.)), |window, cx| {
+        let view = cx.new(|cx| SettingsWindowView::new(handles.clone(), window.window_handle(), window, cx));
+        settings_view_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings_view = settings_view_slot.expect("settings view");
+
+    // 1. HUD Ctrl+= propagates live to open Settings window (state + rem_size).
+    cx.update_window(hud_win.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.dispatch_action(Box::new(HudZoomIn), cx);
+    })
+    .unwrap();
+    cx.wait_for(settings_win.into(), Duration::from_secs(2), |_, cx| {
+        settings_view.read(cx).ui_scale_pct == 115 && hud.read(cx).snapshot().ui_scale_pct == 115
+    })
+    .await;
+    cx.update_window(settings_win.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!((f32::from(w.rem_size()) - BASE_REM_PX * 1.15).abs() < 0.05);
+    })
+    .unwrap();
+
+    // 2. Settings Ctrl+= and Ctrl+0 propagate back to presenter + HUD.
+    cx.update_window(settings_win.into(), |_, w, cx| {
+        w.press("ctrl-=", cx);
+    })
+    .unwrap();
+    cx.wait_for(hud_win.into(), Duration::from_secs(2), |_, cx| {
+        settings_view.read(cx).ui_scale_pct == 125
+            && rig.presenter.snapshot().ui_scale_pct == 125
+            && hud.read(cx).snapshot().ui_scale_pct == 125
+    })
+    .await;
+    cx.update_window(settings_win.into(), |_, w, cx| {
+        w.press("ctrl-0", cx);
+    })
+    .unwrap();
+    cx.wait_for(hud_win.into(), Duration::from_secs(2), |_, cx| {
+        settings_view.read(cx).ui_scale_pct == 100 && hud.read(cx).snapshot().ui_scale_pct == 100
+    })
+    .await;
+
+    // 3. When HUD is hidden, changing scale updates target logical size without calling native resize.
+    let _ = ensure_tokio_reactor().block_on(rig.presenter.dispatch(qollect_presenter::PresenterAction::SetPanelVisible(false)));
+    cx.wait_for(hud_win.into(), Duration::from_secs(2), |_, cx| !hud.read(cx).snapshot().is_panel_visible).await;
+    let resizes_before = rig.shell_host.native_resizes().len();
+    let targets_before = rig.shell_host.target_sizes().len();
+    let _ = ensure_tokio_reactor().block_on(rig.presenter.set_ui_scale_pct_live(135));
+    cx.wait_for(hud_win.into(), Duration::from_secs(2), |_, cx| hud.read(cx).snapshot().ui_scale_pct == 135).await;
+    assert_eq!(rig.shell_host.native_resizes().len(), resizes_before, "hidden HUD must skip native resize on scale change");
+    assert!(rig.shell_host.target_sizes().len() > targets_before, "hidden HUD must still record updated target logical size");
+    let prefs = rig.presenter.load_ui_prefs();
+    let expected_hidden_target = crate::host::resolve_hud_window_size_scaled(
+        prefs.normal_width,
+        prefs.normal_height,
+        1.35,
+    );
+    assert_eq!(rig.shell_host.target_sizes().last().copied(), Some(expected_hidden_target));
+
+    // 4. Narrow Settings window (460px) at 135% stacks the 5-option scale row vertically without clipping.
+    cx.wait_for(settings_win.into(), Duration::from_secs(2), |_, cx| settings_view.read(cx).ui_scale_pct == 135).await;
+    let mut narrow_view_slot = None;
+    let narrow_win = cx.open_window(size(px(460.), px(520.)), |window, cx| {
+        let view = cx.new(|cx| SettingsWindowView::new(handles.clone(), window.window_handle(), window, cx));
+        narrow_view_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let narrow_view = narrow_view_slot.expect("narrow settings view");
+    cx.update_window(narrow_win.into(), |_, w, cx| {
+        narrow_view.update(cx, |v, cx| {
+            v.active_tab = SettingsTab::General;
+            cx.notify();
+        });
+        w.render_frame(cx);
+        let vp_w = f32::from(w.viewport_size().width);
+        let row_b = w.try_find("st-choice-row-scale").expect("scale row").bounds();
+        let pill0 = w.try_find("st-choice-scale-0").expect("scale 90% pill").bounds();
+        let pill4 = w.try_find("st-choice-scale-4").expect("scale 135% pill").bounds();
+        assert!(
+            f32::from(pill4.origin.x) + f32::from(pill4.size.width) <= vp_w + 0.5,
+            "narrow 135% scale pills clipped: right={} > vp_w={vp_w}",
+            f32::from(pill4.origin.x) + f32::from(pill4.size.width)
+        );
+        assert!(
+            f32::from(pill0.origin.y) >= f32::from(row_b.origin.y) + 20.0,
+            "narrow 135% scale pills must stack below label text: pill_y={} vs row_y={}",
+            f32::from(pill0.origin.y),
+            f32::from(row_b.origin.y)
+        );
+    })
+    .unwrap();
+
+    cx.update(|cx| apply_ui_scale(100, cx));
 }

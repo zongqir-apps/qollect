@@ -301,7 +301,9 @@ pub fn decode_url_percent(text: &str) -> Option<String> {
                 }
             }
         } else {
-            let ch = text[i..].chars().next().unwrap();
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }

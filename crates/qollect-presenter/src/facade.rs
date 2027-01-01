@@ -98,6 +98,16 @@ impl QollectPresenter {
         .map_err(PresenterError::internal)?
     }
 
+    pub async fn set_ui_scale_pct_async(self: &Arc<Self>, raw_pct: u8) -> u8 {
+        let presenter = Arc::clone(self);
+        let norm = crate::model::normalize_ui_scale_pct(raw_pct);
+        qollect_core::async_rt::run_on_tokio(async move {
+            presenter.set_ui_scale_pct_live(norm).await
+        })
+        .await
+        .unwrap_or(norm)
+    }
+
     pub async fn run_ai_assistant_async(
         self: &Arc<Self>,
         source: String,

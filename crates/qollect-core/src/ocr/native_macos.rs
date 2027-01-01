@@ -100,8 +100,14 @@ impl MacNativeOcr {
             // Set recognition languages: Chinese + English
             let ns_array_cls = Class::get("NSArray")
                 .ok_or_else(|| OcrError::EngineError("NSArray not found".into()))?;
-            let lang_zh: *mut Object = msg_send![ns_string_cls, stringWithUTF8String: CString::new("zh-Hans").unwrap().as_ptr()];
-            let lang_en: *mut Object = msg_send![ns_string_cls, stringWithUTF8String: CString::new("en").unwrap().as_ptr()];
+            let lang_zh_c = CString::new("zh-Hans")
+                .map_err(|e| OcrError::EngineError(format!("Invalid OCR language tag: {e}")))?;
+            let lang_en_c = CString::new("en")
+                .map_err(|e| OcrError::EngineError(format!("Invalid OCR language tag: {e}")))?;
+            let lang_zh: *mut Object =
+                msg_send![ns_string_cls, stringWithUTF8String: lang_zh_c.as_ptr()];
+            let lang_en: *mut Object =
+                msg_send![ns_string_cls, stringWithUTF8String: lang_en_c.as_ptr()];
             let langs: *mut Object =
                 msg_send![ns_array_cls, arrayWithObjects: &[lang_zh, lang_en][0] count: 2usize];
             let _: () = msg_send![request.0, setRecognitionLanguages: langs];

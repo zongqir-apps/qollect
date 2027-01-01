@@ -11,8 +11,6 @@
 //!   serialization; must NEVER be acquired while holding any Domain 2 lock.
 
 #[cfg(target_os = "windows")]
-use std::collections::HashMap;
-#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
@@ -36,8 +34,6 @@ pub(super) struct HudWindowHandles {
     #[cfg(target_os = "windows")]
     prev_hud_wndproc: AtomicUsize,
     #[cfg(target_os = "windows")]
-    uses_win10_rgn_rounding: AtomicBool,
-    #[cfg(target_os = "windows")]
     hotkey_registered_on_hud: AtomicBool,
 }
 
@@ -51,8 +47,6 @@ impl HudWindowHandles {
             tray_helper_hwnd: AtomicUsize::new(0),
             #[cfg(target_os = "windows")]
             prev_hud_wndproc: AtomicUsize::new(0),
-            #[cfg(target_os = "windows")]
-            uses_win10_rgn_rounding: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             hotkey_registered_on_hud: AtomicBool::new(false),
         }
@@ -102,17 +96,6 @@ impl HudWindowHandles {
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn uses_win10_rgn_rounding(&self) -> bool {
-        self.uses_win10_rgn_rounding.load(Ordering::Relaxed)
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(super) fn set_uses_win10_rgn_rounding(&self, enabled: bool) {
-        self.uses_win10_rgn_rounding
-            .store(enabled, Ordering::Relaxed);
-    }
-
-    #[cfg(target_os = "windows")]
     pub(super) fn is_hotkey_registered(&self) -> bool {
         self.hotkey_registered_on_hud.load(Ordering::SeqCst)
     }
@@ -130,11 +113,32 @@ impl HudWindowHandles {
     }
 }
 
+/// Logical min/max visual card bounds synced from the active UI scale (`[300x390, 960x900] * ui_scale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HudResizeBoundsLogical {
+    pub(super) min_w: i32,
+    pub(super) min_h: i32,
+    pub(super) max_w: i32,
+    pub(super) max_h: i32,
+}
+
+impl Default for HudResizeBoundsLogical {
+    fn default() -> Self {
+        Self {
+            min_w: 300,
+            min_h: 390,
+            max_w: 960,
+            max_h: 900,
+        }
+    }
+}
+
 /// Persisted/user-dragged HUD placement preferences (survives `init_hud_lifecycle` resets).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct HudPlacementState {
     pub(super) mode: HudPositionMode,
     pub(super) last_position: Option<(i32, i32)>,
+    pub(super) resize_bounds: HudResizeBoundsLogical,
 }
 
 /// Domain 2: short-lived, non-reentrant HUD runtime state.
@@ -145,8 +149,6 @@ pub(super) struct HudWindowRuntime {
     pub(super) hotkey_suppression: Mutex<HotkeySuppressionState>,
     pub(super) active_hotkey: Mutex<Option<ParsedGlobalHotkey>>,
     pub(super) event_sink: Mutex<Option<tokio::sync::mpsc::UnboundedSender<TrayDaemonEvent>>>,
-    #[cfg(target_os = "windows")]
-    pub(super) aux_wndprocs: Mutex<HashMap<usize, usize>>,
 }
 
 impl HudWindowRuntime {
@@ -162,8 +164,6 @@ impl HudWindowRuntime {
             }),
             active_hotkey: Mutex::new(None),
             event_sink: Mutex::new(None),
-            #[cfg(target_os = "windows")]
-            aux_wndprocs: Mutex::new(HashMap::new()),
         }
     }
 

@@ -2,7 +2,7 @@ use qollect_core::email::EmailRelayConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::format::TimelineBucket;
-use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode, WindowDensity};
+use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode};
 use crate::transforms::TransformRuleId;
 
 fn default_auto_favorite() -> bool {
@@ -20,8 +20,6 @@ pub enum PresenterAction {
     /// Notification from the UI shell that the preview drawer opened or closed.
     /// While closed, `↑/↓` navigation skips DB full-body reads and filesystem `stat` calls.
     SetPreviewOpen(bool),
-    /// Switch between `Normal` (`420x540`) and `Mini` (`300x390`) density.
-    SetWindowDensity(WindowDensity),
     /// Toggle `History <-> Collection` (`Tab` shortcut).
     ToggleSurfaceMode,
     /// Explicitly select `History` or `Collection`.

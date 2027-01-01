@@ -1,18 +1,17 @@
-//! Preview drawer content body stage (image + OCR drawer, file entries, or text/code textarea).
+//! Preview drawer semantic stage router (Image 2.0, File + Single-Image-File canvas,
+//! Color stage, Link site card, Timestamp stage, or syntax-highlighted text/code Editor).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, input::Editor, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, input::Editor, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{Context, ObjectFit, Role, SharedString, div, img, px};
+use gpui_kit::{Context, SharedString, div};
 use qollect_presenter::{PreviewViewModel, hud_text};
 
 use crate::hud_view::{QollectHudView, resolve_preview_display_text};
 use crate::modals::{FilePreviewAction, render_file_preview_stage};
-use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_SM, TEXT_BODY, TEXT_MICRO, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_SM, TEXT_BODY, TEXT_MICRO, lucide_icon, spx};
 
 pub(crate) fn preview_body_typography(is_code: bool) -> (f32, f32) {
     if is_code {
@@ -26,103 +25,33 @@ impl QollectHudView {
     pub(super) fn render_drawer_body(
         &self,
         preview: &PreviewViewModel,
+        is_compact: bool,
+        drawer_avail_w: f32,
         palette: &MacHudPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let loc = self.locale();
         let h = hud_text(loc);
-        let preview_img_path = preview.thumbnail_path.as_deref()
+
+        // 1. Clipboard image stage (Image Preview 2.0)
+        let preview_img_path = preview
+            .thumbnail_path
+            .as_deref()
             .filter(|p| !p.trim().is_empty())
             .or_else(|| preview.raw_image_path.as_deref().filter(|p| !p.trim().is_empty()));
         if let Some(img_path) = preview_img_path {
-            let lightbox_img_path = preview.raw_image_path.as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .unwrap_or(img_path);
-            let (fg_muted, is_visible) = (palette.text_tertiary, self.should_render_thumbnails());
-            let ocr_clean = preview.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-            let (lb_id, lb_path, lb_thumb) = (
-                preview.id.clone(),
-                lightbox_img_path.to_string(),
-                img_path.to_string(),
-            );
-            let (ocr_item_id, ocr_busy) = (preview.id.clone(), self.ephemeral.in_flight_ocr_ids.contains(&preview.id));
-            return v_flex()
-                .id("hud-preview-image-stage").test_support().flex_1().w_full().px(px(14.)).py(px(4.)).gap_2().overflow_hidden()
-                .child(
-                    div().id("hud-preview-image-box").test_support().relative().flex_1().w_full().min_h(px(150.))
-                        .rounded(px(RADIUS_MD)).bg(palette.input_bg).border_1().border_color(palette.thumb_inner_border()).overflow_hidden().cursor_pointer()
-                        .on_click(cx.listener(move |t, _, w, cx| {
-                            t.open_lightbox_for_item(lb_id.clone(), lb_path.clone(), Some(lb_thumb.clone()), w, cx);
-                        }))
-                        .when(is_visible, |box_el| {
-                            box_el.child(
-                                img(PathBuf::from(img_path)).image_cache(&self.image_cache)
-                                    .id("hud-preview-image").size_full().rounded(px(RADIUS_MD)).object_fit(ObjectFit::Contain)
-                                    .with_loading(move || {
-                                        div().size_full().flex().items_center().justify_center()
-                                            .text_size(px(12.)).text_color(fg_muted).child(h.body_loading_image).into_any_element()
-                                    })
-                                    .with_fallback(move || {
-                                        div().id("hud-preview-image-fallback").size_full().flex().items_center().justify_center()
-                                            .text_size(px(12.)).text_color(fg_muted).child(h.body_image_missing).into_any_element()
-                                    }),
-                            )
-                        })
-                        .child(
-                            h_flex().absolute().right(px(6.)).bottom(px(6.)).px(px(3.)).py(px(2.)).gap(px(2.)).items_center()
-                                .rounded(px(RADIUS_MD)).bg(palette.drawer_bg).border_1().border_color(palette.input_border).shadow(palette.drawer_shadows())
-                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .when(ocr_busy, |r| {
-                                    r.child(h_flex().px(px(3.)).items_center().gap(px(4.))
-                                        .child(Spinner::new().with_size(Size::XSmall).color(palette.accent))
-                                        .child(div().text_size(px(TEXT_MICRO)).text_color(palette.accent).child(h.body_ocr_recognizing)))
-                                })
-                                .child(self.render_icon_btn_sized(
-                                    "btn-preview-run-ocr", if ocr_busy { "loader-circle" } else { "scan-text" },
-                                    if ocr_busy { h.tip_ocr_busy } else { h.tip_ocr_extract },
-                                    ocr_busy || ocr_clean.is_some(),
-                                    if ocr_busy || ocr_clean.is_some() { palette.accent } else { palette.icon_muted },
-                                    true, palette,
-                                    cx.listener(move |t, _, w, cx| { cx.stop_propagation(); t.trigger_ocr_for_item_id(ocr_item_id.clone(), w, cx); }),
-                                ))
-                                .when_some(ocr_clean.clone(), |row, ocr_copy| {
-                                    row.child(self.render_icon_btn_sized(
-                                        "btn-preview-copy-ocr", "copy", h.tip_copy_ocr, false, palette.accent, true, palette,
-                                        cx.listener(move |t, _, w, cx| {
-                                            cx.stop_propagation();
-                                            let (presenter, txt) = (Arc::clone(&t.presenter), ocr_copy.clone());
-                                            cx.spawn_in(w, async move |this, cx| {
-                                                let _ = cx.background_executor().spawn(async move { presenter.copy_plain_text_async(txt).await }).await;
-                                                let _ = this.update_in(cx, |v, w, cx| v.show_toast(hud_text(v.locale()).toast_ocr_copied.to_string(), w, cx));
-                                            }).detach();
-                                        }),
-                                    ))
-                                }),
-                        ),
-                )
-                .when_some(ocr_clean, |col, ocr| {
-                    col.child(
-                        v_flex().id("hud-preview-ocr-drawer").role(Role::Region).test_support()
-                            .aria_label(SharedString::from(ocr))
-                            .w_full().h(px(124.)).p(px(8.)).gap(px(4.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).overflow_hidden()
-                            .child(div().flex_shrink_0().text_size(px(TEXT_MICRO)).text_color(palette.accent).child("OCR"))
-                            .child(
-                                div().key_context(crate::keymap::HUD_PREVIEW_CONTEXT).flex_1().w_full().min_h_0().overflow_hidden().child(
-                                    Editor::new(&self.preview.textarea)
-                                        .readonly(true)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .h_full()
-                                        .font_family(cx.theme().font_family.clone())
-                                        .text_size(px(12.))
-                                        .line_height(px(18.)),
-                                ),
-                            ),
-                    )
-                })
-                .into_any_element();
+            return self.render_image_preview_stage(preview, img_path, is_compact, palette, cx);
         }
+
+        // 2. File stage (single local image file delegates to Image 2.0 stacked canvas)
         if preview.item_type == "file" {
+            if let [entry] = preview.file_entries.as_slice()
+                && entry.exists
+                && entry.image_meta.is_some()
+            {
+                return self.render_single_image_file_stage(preview, entry, is_compact, palette, cx);
+            }
+
             return render_file_preview_stage(&preview.file_entries, loc, palette, cx, |view, act, window, cx| match act {
                 FilePreviewAction::Open(p) => {
                     let presenter = Arc::clone(&view.presenter);
@@ -150,53 +79,54 @@ impl QollectHudView {
                 }
             });
         }
+
+        // 3. Dedicated structured stages (when no manual transform override is active)
+        if preview.active_transform_id.is_none() {
+            if let Some(swatch) = preview.color_swatch.as_ref() {
+                return self.render_color_preview_stage(swatch, is_compact, drawer_avail_w, palette, cx);
+            }
+            if let Some(url_detail) = preview.url_detail.as_ref() {
+                return self.render_link_preview_stage(preview, url_detail, is_compact, palette, cx);
+            }
+            if let Some(ts_detail) = preview.timestamp_detail.as_ref() {
+                return self.render_timestamp_preview_stage(ts_detail, is_compact, palette, cx);
+            }
+        }
+
+        // 4. Full-bleed seamless text / code / transformed preview surface (`preview_body_bg`)
+        // Editor itself adds symmetric 12px left/right inset once `.folding(false)` is set.
         let display_text = resolve_preview_display_text(preview, loc);
         let is_truncated = preview.is_render_truncated && self.preview.expanded_id.as_deref() != Some(preview.id.as_str());
         let (is_code, expand_id) = (preview.code_language.is_some(), preview.id.clone());
         let (body_font_px, body_line_h) = preview_body_typography(is_code);
+        let outer_px = if is_compact { 2.0 } else { 4.0 };
         v_flex().id("hud-preview-body").test_support().aria_label(SharedString::from(display_text))
-            .flex_1().w_full().px(px(14.)).pt(px(10.)).pb(px(8.)).gap(px(4.)).overflow_hidden()
+            .flex_1().w_full().min_h_0().bg(palette.preview_body_bg())
+            .px(spx(outer_px)).pt(spx(4.)).pb(spx(6.)).gap(spx(4.)).overflow_hidden()
             .child(
-                div().key_context(crate::keymap::HUD_PREVIEW_CONTEXT).flex_1().w_full().overflow_hidden()
+                div().key_context(crate::keymap::HUD_PREVIEW_CONTEXT).flex_1().w_full().min_h_0().overflow_hidden()
                     .child(
-                        Editor::new(&self.preview.textarea)
-                            .readonly(true)
-                            .appearance(false)
-                            .bordered(false)
-                            .h_full()
+                        Editor::new(&self.preview.textarea).readonly(true).appearance(false).bordered(false).h_full()
                             .when(!is_code, |e| e.font_family(cx.theme().font_family.clone()))
-                            .text_size(px(body_font_px))
-                            .line_height(px(body_line_h)),
+                            .text_size(spx(body_font_px)).line_height(spx(body_line_h)),
                     ),
             )
             .when(is_truncated, |col| {
                 col.child(
-                    h_flex().id("btn-preview-expand-full").w_full().py(px(3.)).gap(px(4.)).rounded(px(RADIUS_SM))
+                    h_flex().id("btn-preview-expand-full").mx(spx(10.)).py(spx(3.)).gap(spx(4.)).rounded(spx(RADIUS_SM))
                         .bg(palette.accent_soft_bg).items_center().justify_center()
-                        .text_size(px(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
+                        .text_size(spx(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
                         .on_click(cx.listener(move |t, _, w, cx| t.expand_truncated_preview(expand_id.clone(), w, cx)))
                         .child(lucide_icon("chevrons-down", 12.0, palette.accent))
                         .child(h.btn_expand),
                 )
             })
             .when(preview.char_count > 0, |col| {
-                let stats_label = qollect_presenter::i18n::hud::preview_content_stats(
-                    loc,
-                    preview.char_count,
-                    preview.line_count,
-                );
+                let stats_label = qollect_presenter::i18n::hud::preview_content_stats(loc, preview.char_count, preview.line_count);
                 col.child(
-                    h_flex()
-                        .id("hud-preview-stats")
-                        .test_support()
-                        .aria_label(SharedString::from(stats_label.clone()))
-                        .w_full()
-                        .justify_end()
-                        .pt(px(2.))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(TEXT_MICRO))
-                        .text_color(palette.text_tertiary)
-                        .child(stats_label),
+                    h_flex().id("hud-preview-stats").test_support().aria_label(SharedString::from(stats_label.clone()))
+                        .w_full().justify_end().px(spx(10.)).font_family(cx.theme().mono_font_family.clone())
+                        .text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(stats_label),
                 )
             })
             .into_any_element()

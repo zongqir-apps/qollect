@@ -28,7 +28,7 @@ pub(crate) struct HudEphemeralState {
     pub(crate) new_card_flash: Option<(String, u64)>,
     pub(crate) toast_seq: SeqToken,
     pub(crate) toast: Option<HudToastState>,
-    pub(crate) hover_peek_seq: SeqToken,
+    pub(crate) wake_seq: SeqToken,
     pub(crate) native_resize_seq: SeqToken,
     pub(crate) last_capture_seq: u64,
     pub(crate) last_data_cleared_seq: u64,

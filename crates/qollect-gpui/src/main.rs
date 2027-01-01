@@ -6,6 +6,9 @@
 
 extern crate gpui_kit as gpui;
 
+// Windows uses the native OS heap (`std::alloc::System`) to avoid mimalloc's arena commit
+// charge overhead; keep mimalloc on non-Windows targets.
+#[cfg(not(target_os = "windows"))]
 #[global_allocator]
 static GLOBAL: qollect_host::MiMalloc = qollect_host::MiMalloc;
 
@@ -19,8 +22,8 @@ use gpui_kit::{
 use qollect_gpui::{
     BootstrappedRuntime, HudShellHost, NativeShellHost, NativeSystemIntegrationPort,
     QollectHudView, SettingsRuntimeHandles, TrayDaemonHandle, TrayMenuSnapshot,
-    attach_resident_daemon_coordinator, register_hud_keybindings, resolve_default_app_data_dir,
-    resolve_hud_window_size, resolve_startup_hotkey,
+    attach_resident_daemon_coordinator, clamp_window_size_to_work_area, register_hud_keybindings,
+    resolve_default_app_data_dir, resolve_hud_window_size_scaled, resolve_startup_hotkey,
 };
 
 fn main() {
@@ -102,21 +105,41 @@ fn main() {
             register_hud_keybindings(cx);
 
             let ui_prefs = presenter.load_ui_prefs();
-            let initial_density = presenter.snapshot().density;
-            let (win_w, win_h) =
-                resolve_hud_window_size(initial_density, ui_prefs.normal_width, ui_prefs.normal_height);
-            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let initial_scale_pct = qollect_gpui::theme::apply_ui_scale(
+                ui_prefs.ui_scale_pct.unwrap_or(qollect_presenter::DEFAULT_UI_SCALE_PCT),
+                cx,
+            );
+            let initial_scale = qollect_gpui::theme::ui_scale_factor(initial_scale_pct);
+            let (win_w, win_h) = resolve_hud_window_size_scaled(
+                ui_prefs.normal_width,
+                ui_prefs.normal_height,
+                initial_scale,
+            );
+            let (win_w, win_h) = cx.primary_display().map_or((win_w, win_h), |disp| {
+                let db = disp.visible_bounds();
+                clamp_window_size_to_work_area(
+                    win_w,
+                    win_h,
+                    f32::from(db.size.width),
+                    f32::from(db.size.height),
+                    270.0,
+                    342.0,
+                    24.0,
+                )
+            });
+            let pad = if cfg!(target_os = "windows") { qollect_host::HUD_SHADOW_PAD_DIP } else { 0.0 };
+            let bounds = Bounds::centered(None, size(px(win_w + pad * 2.0), px(win_h + pad * 2.0)), cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(300.), px(380.))),
+                window_min_size: Some(size(px(270. + pad * 2.0), px(342. + pad * 2.0))),
                 titlebar: None,
                 window_background: WindowBackgroundAppearance::Transparent,
-                kind: WindowKind::Normal,
+                kind: if cfg!(target_os = "windows") { WindowKind::PopUp } else { WindowKind::Normal },
                 focus: initial_visible,
                 show: initial_visible,
                 is_movable: true,
-                is_resizable: true,
+                is_resizable: !cfg!(target_os = "windows"),
                 is_minimizable: false,
                 app_id: Some(qollect_gpui::APP_IDENTIFIER.to_string()),
                 ..WindowOptions::default()

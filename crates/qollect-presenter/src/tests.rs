@@ -19,7 +19,7 @@ use crate::format::{
     parse_file_summary, parse_link_summary, truncate_chars_safe, truncate_for_preview_render,
     QuickEntityKind, TimelineBucket, RENDER_TRUNCATE_BYTE_THRESHOLD,
 };
-use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode, WindowDensity};
+use crate::model::{ContentTypeFilter, PasteQueueMode, SurfaceMode};
 use crate::presenter::{PresenterEventBridge, QollectPresenter};
 use crate::transforms::TransformRuleId;
 
@@ -592,17 +592,6 @@ async fn keyboard_navigation_timeline_jumps_and_three_stage_escape() {
         .unwrap();
     assert_eq!(eff_jump, vec![ShellEffect::ScrollToCardIndex(2)]);
     assert_eq!(harness.presenter.snapshot().focused_index, Some(2));
-    assert_eq!(
-        harness.presenter.snapshot().preview.as_ref().unwrap().id,
-        last7_id
-    );
-
-    // Switch to Mini density -> preview stays hydrated for unified single-window responsive layout
-    harness
-        .presenter
-        .dispatch(PresenterAction::SetWindowDensity(WindowDensity::Mini))
-        .await
-        .unwrap();
     assert_eq!(
         harness.presenter.snapshot().preview.as_ref().unwrap().id,
         last7_id
@@ -1948,6 +1937,67 @@ fn enforces_presenter_i18n_and_cjk_ratchet_firewall() {
 }
 
 #[test]
+fn enforces_presenter_panic_free_and_clippy_allow_ratchet_firewall() {
+    const MAX_TOO_MANY_ARGS_ALLOWS: usize = 2;
+
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+
+    let banned_calls = [
+        ".unwrap()",
+        ".expect(",
+        "panic!(",
+        "todo!(",
+        "unimplemented!(",
+        "dbg!(",
+    ];
+    let mut clippy_allows = 0usize;
+
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .expect("strip prefix")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "tests.rs" || rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).expect("read presenter source");
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                break;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for needle in &banned_calls {
+                assert!(
+                    !trimmed.contains(needle),
+                    "Presenter panic-safety violation ('{needle}') in {}:{}",
+                    path.display(),
+                    idx + 1
+                );
+            }
+            if trimmed.contains("#[allow(clippy::") {
+                assert!(
+                    trimmed.contains("#[allow(clippy::too_many_arguments)]"),
+                    "Disallowed clippy suppression in {}:{}: {trimmed}",
+                    path.display(),
+                    idx + 1
+                );
+                clippy_allows += 1;
+            }
+        }
+    }
+    assert!(
+        clippy_allows <= MAX_TOO_MANY_ARGS_ALLOWS,
+        "qollect-presenter clippy allow ratchet exceeded: {clippy_allows} > {MAX_TOO_MANY_ARGS_ALLOWS}"
+    );
+}
+
+#[test]
 fn split_search_highlight_spans_handles_case_cjk_emoji_and_skips_filter_tokens() {
     use crate::format::split_search_highlight_spans;
 
@@ -2271,13 +2321,13 @@ async fn preview_stats_and_titlebar_status_format_bilingually() {
 }
 
 #[tokio::test]
-async fn idle_trim_delays_keep_sqlite_warm_for_120s_and_tag_facets_cache_tracks_dirty_state() {
+async fn idle_trim_delays_use_tight_tiered_schedule_and_tag_facets_cache_tracks_dirty_state() {
     use crate::ports::{
         DEEP_IDLE_MEMORY_TRIM_DELAY, IDLE_MEMORY_TRIM_DELAY, WORKING_SET_EMPTY_IDLE_DELAY,
     };
 
-    assert_eq!(IDLE_MEMORY_TRIM_DELAY, Duration::from_secs(120));
-    assert_eq!(DEEP_IDLE_MEMORY_TRIM_DELAY, Duration::from_secs(600));
+    assert_eq!(IDLE_MEMORY_TRIM_DELAY, Duration::from_secs(15));
+    assert_eq!(DEEP_IDLE_MEMORY_TRIM_DELAY, Duration::from_secs(60));
     assert_eq!(WORKING_SET_EMPTY_IDLE_DELAY, Duration::from_secs(3600));
 
     let fixed_now = 1_775_170_000;

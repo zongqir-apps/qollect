@@ -6,6 +6,52 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const RECENT_SUBSTRING_WINDOW: i32 = 500;
+const REGEX_SCAN_WINDOW: i32 = 2_000;
+const REGEX_SIZE_LIMIT_BYTES: usize = 1 << 20;
+
+fn compile_search_regex(raw: &str) -> Option<regex::Regex> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (pattern, case_insensitive) = if let Some(inner) = trimmed
+        .strip_prefix('/')
+        .and_then(|s| s.strip_suffix("/i"))
+    {
+        (inner, true)
+    } else if let Some(inner) = trimmed
+        .strip_prefix('/')
+        .and_then(|s| s.strip_suffix('/'))
+    {
+        (inner, false)
+    } else {
+        (trimmed, false)
+    };
+    if pattern.is_empty() {
+        return None;
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .build()
+        .ok()
+}
+
+fn fields_match_regex(
+    re: &regex::Regex,
+    content: Option<&str>,
+    ocr_text: Option<&str>,
+    user_note: Option<&str>,
+    metadata: Option<&str>,
+    tags: Option<&str>,
+) -> bool {
+    content.is_some_and(|s| re.is_match(s))
+        || ocr_text.is_some_and(|s| re.is_match(s))
+        || user_note.is_some_and(|s| re.is_match(s))
+        || metadata.is_some_and(|s| re.is_match(s))
+        || tags.is_some_and(|s| re.is_match(s))
+}
 
 fn is_search_cancelled(cancel_token: Option<(&AtomicU64, u64)>) -> bool {
     cancel_token.is_some_and(|(counter, expected)| counter.load(Ordering::Relaxed) != expected)
@@ -200,6 +246,17 @@ impl ClipboardRepository {
         }
         let limit = limit.clamp(1, 5000);
 
+        if let Some(raw_regex) = filters
+            .regex_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self
+                .search_with_regex(query, filters, raw_regex, limit, cancel_token)
+                .await;
+        }
+
         // When there's a query, combine fast partial-index note recall + unified FTS5
         // (which now indexes content, ocr, note, title, AI queries, translations, AND tags).
         let mut merged_items: Vec<ClipboardItem> = Vec::new();
@@ -341,6 +398,17 @@ impl ClipboardRepository {
             return Ok(vec![]);
         }
         let limit = limit.clamp(1, 6000);
+
+        if let Some(raw_regex) = filters
+            .regex_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return self
+                .search_ids_with_regex(query, filters, raw_regex, limit, cancel_token)
+                .await;
+        }
 
         let mut merged_ids: Vec<String> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -565,6 +633,127 @@ impl ClipboardRepository {
             .fetch_all(&self.pool)
             .await?;
 
+        Ok(items)
+    }
+
+    async fn search_ids_with_regex(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        raw_regex: &str,
+        limit: i32,
+        cancel_token: Option<(&AtomicU64, u64)>,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let Some(re) = compile_search_regex(raw_regex) else {
+            return Ok(vec![]);
+        };
+        if is_search_cancelled(cancel_token) {
+            return Ok(vec![]);
+        }
+
+        type RegexRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+
+        let rows: Vec<RegexRow> = if !query.trim().is_empty() {
+            let mut non_regex = filters.clone();
+            non_regex.regex_query = None;
+            let candidate_ids = Box::pin(self.search_ids(
+                query,
+                &non_regex,
+                REGEX_SCAN_WINDOW,
+                cancel_token,
+            ))
+            .await?;
+            if candidate_ids.is_empty() || is_search_cancelled(cancel_token) {
+                return Ok(vec![]);
+            }
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT id, content, ocr_text, user_note, metadata, tags FROM clipboard_items WHERE is_deleted = 0 AND id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in &candidate_ids {
+                sep.push_bind(id.clone());
+            }
+            qb.push(") ORDER BY is_favorite DESC, updated_at DESC, id DESC");
+            qb.build_query_as().fetch_all(&self.pool).await?
+        } else {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT id, content, ocr_text, user_note, metadata, tags FROM clipboard_items WHERE is_deleted = 0",
+            );
+            filter_sql::push_common_search_filters(&mut qb, filters, &filter_sql::DIRECT_COLUMNS);
+            qb.push(" ORDER BY is_favorite DESC, updated_at DESC, id DESC LIMIT ");
+            qb.push_bind(REGEX_SCAN_WINDOW);
+            qb.build_query_as().fetch_all(&self.pool).await?
+        };
+
+        if is_search_cancelled(cancel_token) {
+            return Ok(vec![]);
+        }
+
+        let cap = limit as usize;
+        let matched_ids = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(cap.min(64));
+            for (id, content, ocr_text, user_note, metadata, tags) in rows {
+                if fields_match_regex(
+                    &re,
+                    content.as_deref(),
+                    ocr_text.as_deref(),
+                    user_note.as_deref(),
+                    metadata.as_deref(),
+                    tags.as_deref(),
+                ) {
+                    out.push(id);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+
+        Ok(matched_ids)
+    }
+
+    async fn search_with_regex(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        raw_regex: &str,
+        limit: i32,
+        cancel_token: Option<(&AtomicU64, u64)>,
+    ) -> Result<Vec<ClipboardItem>, sqlx::Error> {
+        let matched_ids = self
+            .search_ids_with_regex(query, filters, raw_regex, limit, cancel_token)
+            .await?;
+        if matched_ids.is_empty() || is_search_cancelled(cancel_token) {
+            return Ok(vec![]);
+        }
+
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
+        qb.push(search_projection_columns("ci"));
+        qb.push(" FROM clipboard_items ci WHERE ci.is_deleted = 0 AND ci.id IN (");
+        let mut sep = qb.separated(", ");
+        for id in &matched_ids {
+            sep.push_bind(id.clone());
+        }
+        qb.push(") ORDER BY ci.is_favorite DESC, ci.updated_at DESC, ci.id DESC");
+        let mut items = qb
+            .build_query_as::<ClipboardItem>()
+            .fetch_all(&self.pool)
+            .await?;
+
+        if !query.trim().is_empty() {
+            Self::rank_search_results(&mut items, query);
+        }
+        items.truncate(limit as usize);
         Ok(items)
     }
 

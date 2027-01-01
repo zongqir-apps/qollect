@@ -87,7 +87,8 @@ impl ClipboardRepository {
     /// FTS index version — bump this when tokenizer logic or FTS schema changes to trigger rebuild.
     /// v7: adds CJK adjacent bigram tokens and ASCII camelCase/snake_case subword tokens.
     /// v8: replaces `jieba-rs` with zero-dependency CJK bigram/unigram + ASCII camelCase/snake_case tokenizer.
-    pub(super) const FTS_VERSION: i64 = 8;
+    /// v9: adds static CJK full-pinyin, initials prefix windows, and polyphonic bigram tokens.
+    pub(super) const FTS_VERSION: i64 = 9;
 
     pub(super) async fn delete_fts_entry_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,

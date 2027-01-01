@@ -409,7 +409,9 @@ pub fn launch_silent_windows_installer(installer_path: &std::path::Path) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_win32_user_fonts_installed, font_registry_value_matches_path};
+    #[cfg(not(target_os = "windows"))]
+    use super::ensure_win32_user_fonts_installed;
+    use super::font_registry_value_matches_path;
     use std::path::Path;
 
     #[test]

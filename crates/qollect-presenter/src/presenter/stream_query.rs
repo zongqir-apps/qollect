@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use qollect_core::core::models::ClipboardItem;
-use qollect_core::core::safe_open::inspect_file_entries;
+use qollect_core::core::safe_open::{inspect_file_entries, probe_image_file_meta};
 
 use crate::error::{PresenterError, PresenterResult};
 use crate::model::{PasteQueueMode, PreviewViewModel, SurfaceMode, MAX_PAGE_LIMIT};
 
-use super::projection::project_preview_model;
+use super::projection::{extract_image_paths, project_preview_model};
 use super::{PresenterState, QollectPresenter};
 
 impl QollectPresenter {
@@ -286,6 +286,36 @@ impl QollectPresenter {
             Vec::new()
         };
 
+        let image_meta = if full_item.type_ == "image" {
+            let cache_hit = state
+                .cached_image_meta
+                .as_ref()
+                .is_some_and(|(id, _)| id == &full_item.id);
+            if cache_hit {
+                state
+                    .cached_image_meta
+                    .as_ref()
+                    .and_then(|(_, meta)| meta.clone())
+            } else if !state.preview_open {
+                None
+            } else {
+                let (raw_img, thumb_img) =
+                    extract_image_paths(full_item.image_paths.as_deref(), self.manager.image_dir());
+                let target = raw_img.or(thumb_img);
+                let probed = match target {
+                    Some(path) => tokio::task::spawn_blocking(move || probe_image_file_meta(&path))
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                state.cached_image_meta = Some((full_item.id.clone(), probed.clone()));
+                probed
+            }
+        } else {
+            None
+        };
+
         let active_transform_for_item = state
             .active_preview_transform
             .as_ref()
@@ -299,6 +329,7 @@ impl QollectPresenter {
             now_secs,
             active_transform_for_item,
             file_entries,
+            image_meta,
         ))
     }
 }

@@ -1,6 +1,22 @@
+use pinyin::{ToPinyin, ToPinyinMulti};
+use std::collections::HashSet;
+
 /// Cap per-field text length tokenized for FTS5 indexing so multi-megabyte
 /// minified logs/base64 blobs cannot bloat `clipboard_fts` or stall inserts.
 const MAX_FTS_INDEX_BYTES: usize = 65_536;
+
+/// Cap per-field Hanzi characters converted to pinyin tokens so giant pasted
+/// documents stay sub-millisecond on insert while everyday clips get full pinyin recall.
+const MAX_PINYIN_INDEX_CHARS: usize = 2_048;
+
+/// Maximum syllables per sliding full-pinyin prefix window (e.g. `"baoxiaocanfei"`).
+const MAX_PINYIN_WINDOW_SYLLABLES: usize = 4;
+
+/// Maximum characters per sliding initials prefix window (e.g. `"wxbxcf"`).
+const MAX_INITIALS_WINDOW_CHARS: usize = 8;
+
+/// Maximum contiguous CJK run length for emitting a single whole-run concatenated pinyin token.
+const MAX_WHOLE_RUN_PINYIN_CHARS: usize = 16;
 
 fn truncate_for_fts(text: &str) -> &str {
     if text.len() <= MAX_FTS_INDEX_BYTES {
@@ -79,8 +95,110 @@ fn push_unique_token(out: &mut Vec<String>, token: String) {
     }
 }
 
-/// Zero-dependency run-based tokenizer for SQLite FTS5 indexing (0 MB dictionary RAM):
-/// - Contiguous CJK runs: adjacent 2-char bigrams + individual unigrams.
+/// Emit bounded full-pinyin and initial-letter sliding prefix tokens for a contiguous CJK run
+/// so FTS5 prefix queries (`"baoxiao"*`, `"bx"*`, `"yinhang"*`, `"yh"*`) match both start and
+/// mid-sentence Chinese phrases without full-table LIKE scans.
+fn append_cjk_pinyin_tokens(run: &[char], budget_left: &mut usize, tokens: &mut Vec<String>) {
+    let take_len = run.len().min(*budget_left);
+    if take_len == 0 {
+        return;
+    }
+    *budget_left -= take_len;
+    let slice = &run[..take_len];
+
+    let mut primary_syllables: Vec<&'static str> = Vec::with_capacity(slice.len());
+    let mut primary_initials: Vec<char> = Vec::with_capacity(slice.len());
+    let mut alt_readings: Vec<Option<&'static str>> = Vec::with_capacity(slice.len());
+
+    for &ch in slice {
+        let Some(py) = ch.to_pinyin() else {
+            continue;
+        };
+        let plain = py.plain();
+        if plain.is_empty() {
+            continue;
+        }
+        let first = plain.as_bytes()[0] as char;
+        primary_syllables.push(plain);
+        primary_initials.push(first);
+
+        let mut alt: Option<&'static str> = None;
+        if let Some(multi) = ch.to_pinyin_multi() {
+            for candidate in multi.into_iter().take(3) {
+                let c_plain = candidate.plain();
+                if !c_plain.is_empty() && c_plain != plain {
+                    alt = Some(c_plain);
+                    break;
+                }
+            }
+        }
+        alt_readings.push(alt);
+    }
+
+    let n = primary_syllables.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut seen: HashSet<String> = HashSet::with_capacity(n * 3);
+    let mut emit = |tok: String| {
+        if !tok.is_empty() && seen.insert(tok.clone()) {
+            tokens.push(tok);
+        }
+    };
+
+    // 1. Whole-run full pinyin for short phrases (e.g. `"rengongzhineng"`, `"zhonghuarenmin"`).
+    if n > MAX_PINYIN_WINDOW_SYLLABLES && n <= MAX_WHOLE_RUN_PINYIN_CHARS {
+        let joined: String = primary_syllables.iter().copied().collect();
+        emit(joined);
+    }
+
+    // 2. Per-position sliding full-pinyin prefix window (up to 4 syllables) & initials window (up to 8 chars).
+    for start in 0..n {
+        let end = (start + MAX_PINYIN_WINDOW_SYLLABLES).min(n);
+        let mut joined = String::with_capacity((end - start) * 4);
+        for &syl in &primary_syllables[start..end] {
+            joined.push_str(syl);
+        }
+        emit(joined);
+
+        let init_end = (start + MAX_INITIALS_WINDOW_CHARS).min(n);
+        if init_end - start >= 2 {
+            let initials: String = primary_initials[start..init_end].iter().collect();
+            emit(initials);
+        }
+    }
+
+    // 3. Polyphonic 2-char bigram rescue (e.g. `"银行"` -> `yinhang` / `yh`, `"重庆"` -> `chongqing` / `cq`).
+    for i in 0..n.saturating_sub(1) {
+        let a0 = primary_syllables[i];
+        let b0 = primary_syllables[i + 1];
+        let a_alt = alt_readings[i];
+        let b_alt = alt_readings[i + 1];
+        if a_alt.is_none() && b_alt.is_none() {
+            continue;
+        }
+        let pairs = [
+            a_alt.map(|a| (a, b0)),
+            b_alt.map(|b| (a0, b)),
+            a_alt.zip(b_alt),
+        ];
+        for (a, b) in pairs.into_iter().flatten() {
+            let mut full = String::with_capacity(a.len() + b.len());
+            full.push_str(a);
+            full.push_str(b);
+            emit(full);
+
+            let mut init = String::with_capacity(2);
+            init.push(a.as_bytes()[0] as char);
+            init.push(b.as_bytes()[0] as char);
+            emit(init);
+        }
+    }
+}
+
+/// Zero-dependency run-based tokenizer for SQLite FTS5 indexing (plus static pinyin lookup):
+/// - Contiguous CJK runs: adjacent 2-char bigrams, individual unigrams, and bounded full-pinyin/initials prefix windows.
 /// - Contiguous ASCII identifier/number runs: original token + camelCase/snake_case sub-tokens.
 /// - Other Unicode alphabetic runs (Kana, Hangul, Cyrillic, accented Latin): lowercased run.
 pub fn tokenize(text: &str) -> String {
@@ -89,6 +207,7 @@ pub fn tokenize(text: &str) -> String {
     }
     let bounded = truncate_for_fts(text);
     let mut tokens = Vec::new();
+    let mut pinyin_budget = MAX_PINYIN_INDEX_CHARS;
     let mut chars = bounded.chars().peekable();
 
     while let Some(&ch) = chars.peek() {
@@ -108,9 +227,10 @@ pub fn tokenize(text: &str) -> String {
                 bg.push(pair[1]);
                 tokens.push(bg);
             }
-            for c in run {
+            for &c in &run {
                 tokens.push(c.to_string());
             }
+            append_cjk_pinyin_tokens(&run, &mut pinyin_budget, &mut tokens);
         } else if is_ascii_ident_char(ch) {
             let mut word = String::new();
             while let Some(&c) = chars.peek() {
@@ -305,5 +425,36 @@ mod tests {
 
         assert_eq!(tokenize_for_query("AuthToken"), "\"auth\"* AND \"token\"*");
         assert_eq!(tokenize_for_query("foo_bar"), "\"foo\"* AND \"bar\"*");
+    }
+
+    #[test]
+    fn emits_cjk_full_pinyin_initials_and_polyphonic_bigrams() {
+        let out = tokenize("我今天去报销餐费 微信");
+        let parts: Vec<&str> = out.split_whitespace().collect();
+        // Mid-sentence full-pinyin prefix window covers `"baoxiao"*`
+        assert!(
+            parts.iter().any(|p| p.starts_with("baoxiao")),
+            "expected baoxiao prefix token in: {out}"
+        );
+        // Mid-sentence initials window covers `"bx"*` and `"bxcf"*`
+        assert!(
+            parts.iter().any(|p| p.starts_with("bxcf")),
+            "expected bxcf initials token in: {out}"
+        );
+        // Short phrase full pinyin + initials
+        assert!(parts.contains(&"weixin"), "expected weixin in: {out}");
+        assert!(parts.contains(&"wx"), "expected wx in: {out}");
+
+        // Polyphonic 2-char bigram rescue (`银行` -> `yinhang` / `yh`)
+        let bank = tokenize("招商银行卡");
+        let bank_parts: Vec<&str> = bank.split_whitespace().collect();
+        assert!(
+            bank_parts.iter().any(|p| p.starts_with("yinhang")),
+            "expected yinhang polyphonic token in: {bank}"
+        );
+        assert!(
+            bank_parts.iter().any(|p| p.starts_with("yh")),
+            "expected yh polyphonic initials in: {bank}"
+        );
     }
 }

@@ -15,7 +15,7 @@ use gpui_kit::{
 use crate::hud_view::BoundedImageCache;
 
 use crate::keymap::{HUD_QUICK_NOTE_CONTEXT, HudSmartEscape};
-use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_PILL, lucide_icon, text_tooltip};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_PILL, TEXT_CONTROL, TEXT_META, current_ui_scale, lucide_icon, spx, text_tooltip};
 
 #[derive(Debug, Clone)]
 pub struct LightboxState {
@@ -212,7 +212,7 @@ where
     let h = qollect_presenter::hud_text(locale);
     let vp = window.viewport_size();
     let vp_w = f32::from(vp.width);
-    let compact = vp_w < 380.0;
+    let compact = crate::hud_view::is_compact_hud_width(vp_w, current_ui_scale());
     let (_, _, stage_w, stage_h) = stage_bounds(vp_w, f32::from(vp.height), lb.zoom);
     let (backdrop_bg, pbg, phov, pborder, fg) = palette.lightbox_palette();
     let raw_res = gpui_kit::Resource::from(PathBuf::from(&lb.image_path));
@@ -226,13 +226,13 @@ where
     let has_thumb_underlay = thumb_underlay.is_some();
 
     let bar_btn = |id: &'static str, icon: &'static str, label: Option<&'static str>, tip: Option<&'static str>, ev: LightboxEvent, cb: F, cx: &mut Context<V>| -> AnyElement {
-        h_flex().id(id).test_support().h(px(28.)).px(px(if label.is_some() { 10. } else { 8. })).gap(px(5.)).items_center().justify_center()
-            .rounded(px(RADIUS_PILL)).bg(pbg).border_1().border_color(pborder).cursor_pointer().hover(move |s| s.bg(phov))
+        h_flex().id(id).test_support().h(spx(28.)).px(spx(if label.is_some() { 10. } else { 8. })).gap(spx(5.)).items_center().justify_center()
+            .rounded(spx(RADIUS_PILL)).bg(pbg).border_1().border_color(pborder).cursor_pointer().hover(move |s| s.bg(phov))
             .when_some(tip, |el, t| el.tooltip(text_tooltip(t)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); cb(v, ev, w, cx); }))
             .child(lucide_icon(icon, 13.0, fg))
-            .when_some(label, |r, t| r.child(div().text_size(px(11.5)).text_color(fg).child(t)))
+            .when_some(label, |r, t| r.child(div().text_size(spx(TEXT_META)).text_color(fg).child(t)))
             .into_any_element()
     };
 
@@ -248,12 +248,12 @@ where
         .object_fit(ObjectFit::Contain)
         .with_fallback(move || {
             div().size_full().flex().items_center().justify_center()
-                .text_size(px(12.)).text_color(fg).child(h.body_image_missing).into_any_element()
+                .text_size(spx(TEXT_CONTROL)).text_color(fg).child(h.body_image_missing).into_any_element()
         });
     if !has_thumb_underlay {
         raw_img = raw_img.with_loading(move || {
             div().size_full().flex().items_center().justify_center()
-                .text_size(px(12.)).text_color(fg).child(h.body_loading_image).into_any_element()
+                .text_size(spx(TEXT_CONTROL)).text_color(fg).child(h.body_loading_image).into_any_element()
         });
     }
 
@@ -283,9 +283,9 @@ where
             }
         }))
         .child(
-            h_flex().w_full().p(px(12.)).items_center().justify_between()
+            h_flex().w_full().p(spx(12.)).items_center().justify_between()
                 .child(
-                    h_flex().gap(px(6.))
+                    h_flex().gap(spx(6.))
                         .child(bar_btn("btn-lb-save", "download", (!compact).then_some(h.lb_save_copy), compact.then_some(h.lb_save_copy), LightboxEvent::SaveCopy, on_event.clone(), cx))
                         .child(bar_btn("btn-lb-reveal", "folder-open", (!compact).then_some(h.lb_reveal), compact.then_some(h.lb_reveal), LightboxEvent::RevealInFolder, on_event.clone(), cx)),
                 )
@@ -320,17 +320,17 @@ where
                 ),
         )
         .child(
-            h_flex().w_full().pb(px(14.)).justify_center().child(
-                h_flex().gap(px(5.)).items_center()
+            h_flex().w_full().pb(spx(14.)).justify_center().child(
+                h_flex().gap(spx(5.)).items_center()
                     .when(lb.image_total > 1, |row| {
                         row.child(bar_btn("btn-lb-prev", "chevron-left", None, Some(h.lb_prev_img), LightboxEvent::PrevImage, on_event.clone(), cx))
-                            .child(div().px(px(6.)).text_size(px(11.5)).text_color(fg).child(format!("{}/{}", lb.image_pos + 1, lb.image_total)))
+                            .child(div().px(spx(6.)).text_size(spx(TEXT_META)).text_color(fg).child(format!("{}/{}", lb.image_pos + 1, lb.image_total)))
                             .child(bar_btn("btn-lb-next", "chevron-right", None, Some(h.lb_next_img), LightboxEvent::NextImage, on_event.clone(), cx))
                     })
                     .child(bar_btn("btn-lb-zoom-out", "zoom-out", None, None, LightboxEvent::ZoomOut, on_event.clone(), cx))
                     .child(
-                        div().id("btn-lb-zoom-reset").h(px(28.)).px(px(9.)).rounded(px(RADIUS_PILL)).bg(pbg).border_1().border_color(pborder)
-                            .flex().items_center().justify_center().cursor_pointer().text_size(px(11.5)).font_medium().text_color(fg).hover(move |s| s.bg(phov))
+                        div().id("btn-lb-zoom-reset").h(spx(28.)).px(spx(9.)).rounded(spx(RADIUS_PILL)).bg(pbg).border_1().border_color(pborder)
+                            .flex().items_center().justify_center().cursor_pointer().text_size(spx(TEXT_META)).font_medium().text_color(fg).hover(move |s| s.bg(phov))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_reset(v, LightboxEvent::ZoomReset, w, cx); }))
                             .child(format!("{}%", (lb.zoom * 100.0).round() as i32)),

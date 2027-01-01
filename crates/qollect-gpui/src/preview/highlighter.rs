@@ -36,7 +36,7 @@ pub(crate) fn create_preview_highlighter(language: &str) -> Option<Box<dyn Input
 pub(crate) fn new_preview_editor_state(initial_lang: Option<&str>, initial_text: String, window: &mut Window, cx: &mut Context<QollectHudView>) -> Entity<EditorState> {
     let lang = initial_lang.unwrap_or("plaintext").to_ascii_lowercase();
     cx.new(|cx| {
-        let mut st = EditorState::new(window, cx).language(lang).line_number(false).soft_wrap(true).default_value(initial_text);
+        let mut st = EditorState::new(window, cx).language(lang).line_number(false).folding(false).soft_wrap(true).default_value(initial_text);
         st.set_highlighter_factory(Rc::new(create_preview_highlighter), cx);
         st
     })

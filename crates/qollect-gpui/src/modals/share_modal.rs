@@ -11,7 +11,7 @@ use qollect_presenter::{Locale, PreparedShareModal, PresenterResult, hud_text};
 use crate::modals::{
     modal_backdrop, modal_card, modal_card_max_height, modal_close_btn, modal_header,
 };
-use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_XL, TEXT_MICRO, action_button, lucide_icon};
+use crate::theme::{MacHudPalette, RADIUS_MD, RADIUS_XL, TEXT_CONTROL, TEXT_META, TEXT_MICRO, TEXT_SUBTITLE, action_button, lucide_icon, spx};
 
 #[derive(Clone)]
 pub enum ShareModalPhase {
@@ -72,11 +72,11 @@ impl ShareModalState {
 pub enum ShareModalEvent { Close, ConfirmCloudUpload, OpenSettings, CopyPayload }
 
 fn qr_preview_box(qr_image: &Arc<Image>, snippet: String, hint: String, palette: &MacHudPalette) -> AnyElement {
-    v_flex().w_full().items_center().gap(px(10.))
-        .child(div().w(px(176.)).h(px(176.)).p(px(10.)).rounded(px(RADIUS_XL)).bg(palette.qr_surface_bg()).border_1().border_color(palette.hairline).flex().items_center().justify_center()
-            .child(img(Arc::clone(qr_image)).w(px(156.)).h(px(156.)).object_fit(ObjectFit::Contain)))
-        .child(div().w_full().px(px(10.)).py(px(6.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg()).text_size(px(11.5)).text_color(palette.text_secondary).line_height(px(16.)).max_h(px(56.)).overflow_hidden().child(SharedString::from(snippet)))
-        .child(div().text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(hint))
+    v_flex().w_full().items_center().gap(spx(10.))
+        .child(div().w(spx(176.)).h(spx(176.)).p(spx(10.)).rounded(spx(RADIUS_XL)).bg(palette.qr_surface_bg()).border_1().border_color(palette.hairline).flex().items_center().justify_center()
+            .child(img(Arc::clone(qr_image)).w(spx(156.)).h(spx(156.)).object_fit(ObjectFit::Contain)))
+        .child(div().w_full().px(spx(10.)).py(spx(6.)).rounded(spx(RADIUS_MD)).bg(palette.surface_inset_bg()).text_size(spx(TEXT_META)).text_color(palette.text_secondary).line_height(spx(16.)).max_h(spx(56.)).overflow_hidden().child(SharedString::from(snippet)))
+        .child(div().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(hint))
         .into_any_element()
 }
 
@@ -87,9 +87,9 @@ where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
     let h = hud_text(locale);
     let (on_bg, on_x) = (on_event.clone(), on_event.clone());
     let spinner_view = |msg: &'static str| {
-        v_flex().w_full().py(px(26.)).items_center().gap(px(10.))
+        v_flex().w_full().py(spx(26.)).items_center().gap(spx(10.))
             .child(Spinner::new().with_size(Size::Medium).color(palette.accent))
-            .child(div().text_size(px(12.5)).text_color(palette.text_secondary).child(msg))
+            .child(div().text_size(spx(TEXT_SUBTITLE)).text_color(palette.text_secondary).child(msg))
             .into_any_element()
     };
 
@@ -99,10 +99,10 @@ where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
         ShareModalPhase::LocalQr { qr_image, text } => {
             let on_copy = on_event.clone();
             let snippet: String = text.chars().take(72).collect();
-            v_flex().w_full().gap(px(10.))
+            v_flex().w_full().gap(spx(10.))
                 .child(qr_preview_box(qr_image, snippet, h.share_offline_hint.to_string(), palette))
                 .child(h_flex().w_full().justify_end().child(
-                    action_button("btn-share-copy-text", h.share_copy_text, true).px(px(14.))
+                    action_button("btn-share-copy-text", h.share_copy_text, true).px(spx(14.))
                         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_copy(v, ShareModalEvent::CopyPayload, w, cx); })),
                 )).into_any_element()
         }
@@ -110,10 +110,10 @@ where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
             let on_copy = on_event.clone();
             let snippet = filename.clone().unwrap_or_else(|| download_url.chars().take(72).collect());
             let hint = qollect_presenter::i18n::hud::share_cloud_ttl_hint(locale, *ttl_seconds);
-            v_flex().w_full().gap(px(10.))
+            v_flex().w_full().gap(spx(10.))
                 .child(qr_preview_box(qr_image, snippet, hint, palette))
                 .child(h_flex().w_full().justify_end().child(
-                    action_button("btn-share-copy-link", h.share_cloud_copy_link, true).px(px(14.))
+                    action_button("btn-share-copy-link", h.share_cloud_copy_link, true).px(spx(14.))
                         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_copy(v, ShareModalEvent::CopyPayload, w, cx); })),
                 )).into_any_element()
         }
@@ -122,29 +122,29 @@ where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
             let host = relay_endpoint.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string();
             let size_label = qollect_presenter::i18n::hud::format_share_size(*payload_bytes);
             let meta = filename.clone().unwrap_or_else(|| qollect_presenter::i18n::hud::share_content_type_label(locale, content_type).to_string());
-            v_flex().w_full().min_w_0().gap(px(10.)).pt(px(4.))
-                .child(h_flex().w_full().min_w_0().gap(px(8.)).items_start()
-                    .child(div().flex_shrink_0().pt(px(2.)).child(lucide_icon("key-round", 16.0, palette.accent)))
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(palette.text_secondary).child(h.share_cloud_confirm_desc)))
-                .child(v_flex().w_full().min_w_0().overflow_hidden().px(px(10.)).py(px(7.)).gap(px(3.)).rounded(px(RADIUS_MD)).bg(palette.surface_inset_bg())
-                    .child(div().w_full().min_w_0().text_size(px(11.5)).font_medium().text_color(palette.text_primary).truncate().child(SharedString::from(meta)))
-                    .child(h_flex().w_full().min_w_0().justify_between().gap(px(8.))
-                        .child(div().flex_1().min_w_0().text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).truncate().child(SharedString::from(host)))
-                        .child(div().flex_shrink_0().text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(SharedString::from(size_label)))))
-                .child(h_flex().w_full().justify_end().gap(px(8.)).pt(px(2.))
-                    .child(action_button("btn-share-cancel-upload", h.share_cloud_btn_cancel, false).px(px(12.))
+            v_flex().w_full().min_w_0().gap(spx(10.)).pt(spx(4.))
+                .child(h_flex().w_full().min_w_0().gap(spx(8.)).items_start()
+                    .child(div().flex_shrink_0().pt(spx(2.)).child(lucide_icon("key-round", 16.0, palette.accent)))
+                    .child(div().flex_1().min_w_0().text_size(spx(TEXT_CONTROL)).line_height(spx(17.)).text_color(palette.text_secondary).child(h.share_cloud_confirm_desc)))
+                .child(v_flex().w_full().min_w_0().overflow_hidden().px(spx(10.)).py(spx(7.)).gap(spx(3.)).rounded(spx(RADIUS_MD)).bg(palette.surface_inset_bg())
+                    .child(div().w_full().min_w_0().text_size(spx(TEXT_META)).font_medium().text_color(palette.text_primary).truncate().child(SharedString::from(meta)))
+                    .child(h_flex().w_full().min_w_0().justify_between().gap(spx(8.))
+                        .child(div().flex_1().min_w_0().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).truncate().child(SharedString::from(host)))
+                        .child(div().flex_shrink_0().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(SharedString::from(size_label)))))
+                .child(h_flex().w_full().justify_end().gap(spx(8.)).pt(spx(2.))
+                    .child(action_button("btn-share-cancel-upload", h.share_cloud_btn_cancel, false).px(spx(12.))
                         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_cancel(v, ShareModalEvent::Close, w, cx); })))
-                    .child(div().id("btn-share-confirm-upload-wrap").test_support().child(action_button("btn-share-confirm-upload", h.share_cloud_btn_upload, true).px(px(14.))
+                    .child(div().id("btn-share-confirm-upload-wrap").test_support().child(action_button("btn-share-confirm-upload", h.share_cloud_btn_upload, true).px(spx(14.))
                         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_upload(v, ShareModalEvent::ConfirmCloudUpload, w, cx); })))))
                 .into_any_element()
         }
         ShareModalPhase::Error { message, show_settings_cta } => {
             let on_cfg = on_event.clone();
-            v_flex().w_full().py(px(12.)).gap(px(12.)).items_center()
+            v_flex().w_full().py(spx(12.)).gap(spx(12.)).items_center()
                 .child(lucide_icon("circle-alert", 22.0, palette.danger_fg))
-                .child(div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(palette.danger_fg).child(SharedString::from(message.clone())))
+                .child(div().w_full().text_size(spx(TEXT_CONTROL)).line_height(spx(17.)).text_color(palette.danger_fg).child(SharedString::from(message.clone())))
                 .when(*show_settings_cta, |col| col.child(h_flex().w_full().justify_end().child(
-                    action_button("btn-share-open-settings", h.share_open_settings, true).px(px(12.))
+                    action_button("btn-share-open-settings", h.share_open_settings, true).px(spx(12.))
                         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_cfg(v, ShareModalEvent::OpenSettings, w, cx); })),
                 ))).into_any_element()
         }
@@ -156,6 +156,6 @@ where F: Fn(&mut V, ShareModalEvent, &mut Window, &mut Context<V>) + Clone + 'st
         .on_click(cx.listener(move |v, _, w, cx| { cx.stop_propagation(); on_bg(v, ShareModalEvent::Close, w, cx); }))
         .child(modal_card("hud-share-modal-card", 300.0, palette).test_support().max_h(px(modal_card_max_height(window))).overflow_y_scroll()
             .child(modal_header("qr-code", h.share_title, close_btn, palette)).child(body)
-            .with_animation(("hud-share-card-anim", modal.seq), Animation::new(crate::theme::anim_duration(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d).mt(px((1.0 - d) * 6.0))))
+            .with_animation(("hud-share-card-anim", modal.seq), Animation::new(crate::theme::anim_duration(crate::theme::ANIM_FAST_MS)).with_easing(ease_out_quint()), |el, d| el.opacity(0.35 + 0.65 * d).mt(spx((1.0 - d) * 6.0))))
         .into_any_element()
 }

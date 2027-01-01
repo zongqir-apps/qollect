@@ -1,13 +1,11 @@
 use std::path::PathBuf;
 
-use qollect_presenter::WindowDensity;
-
-use crate::host::window_size_for_density;
+use crate::host::{DEFAULT_HUD_HEIGHT_PX, DEFAULT_HUD_WIDTH_PX, MIN_HUD_HEIGHT_PX, MIN_HUD_WIDTH_PX, resolve_hud_window_size};
 
 // Recalibrated after adding full UX capabilities (preview in-body find, active filter chips,
-// source-app filtering, lightbox gallery nav, AI streaming stop, and position/opacity/exclusions settings)
-// while keeping the strict 1,000-LOC single-file hard cap unchanged.
-const MAX_HUD_SHELL_NON_TEST_LOC: usize = 5_000;
+// source-app filtering, lightbox gallery nav, AI streaming stop, position/opacity/exclusions
+// settings, and discrete global UI scaling) while keeping the strict 1,000-LOC single-file cap.
+const MAX_HUD_SHELL_NON_TEST_LOC: usize = 5_150;
 const MAX_HUD_SINGLE_FILE_NON_TEST_LOC: usize = 1_000;
 const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_950;
 
@@ -17,8 +15,8 @@ const MAX_SETTINGS_WINDOW_NON_TEST_LOC: usize = 1_950;
 ///    each on-demand subdir under `MAX_SETTINGS_WINDOW_NON_TEST_LOC` (1,950), and every single file `< 1,000` LOC.
 #[test]
 fn enforces_thin_shell_dependency_zero_unsafe_and_loc_budget_firewall() {
-    assert_eq!(window_size_for_density(WindowDensity::Normal), (420.0, 540.0));
-    assert_eq!(window_size_for_density(WindowDensity::Mini), (300.0, 390.0));
+    assert_eq!(resolve_hud_window_size(None, None), (DEFAULT_HUD_WIDTH_PX, DEFAULT_HUD_HEIGHT_PX));
+    assert_eq!(resolve_hud_window_size(Some(100.0), Some(100.0)), (MIN_HUD_WIDTH_PX, MIN_HUD_HEIGHT_PX));
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
@@ -131,8 +129,8 @@ fn enforces_thin_shell_dependency_zero_unsafe_and_loc_budget_firewall() {
                 line_no + 1
             );
             assert!(
-                !t.contains("text_size(px(10.5))"),
-                "Typography violation ('text_size(px(10.5))'; use TEXT_MICRO) in {}:{}",
+                !t.contains("text_size(px("),
+                "Typography scale violation ('text_size(px(...)'; use spx(TEXT_*)) in {}:{}",
                 path.display(),
                 line_no + 1
             );
@@ -322,4 +320,159 @@ fn enforces_ui_cjk_ratchet_firewall() {
         cjk_files.len(),
         cjk_files
     );
+}
+
+#[test]
+fn enforces_ui_panic_free_clippy_ratchet_and_critical_writes_firewall() {
+    const MAX_TOO_MANY_ARGS_ALLOWS: usize = 21;
+
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read qollect-gpui src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                if path.file_name().and_then(|s| s.to_str()) == Some("tests") {
+                    continue;
+                }
+                collect_rs(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_dir, &mut files);
+
+    let banned_calls = [
+        ".unwrap()",
+        ".expect(",
+        "panic!(",
+        "todo!(",
+        "unimplemented!(",
+        "dbg!(",
+    ];
+    let critical_writes = ["save_settings", "delete_item", "send_email", "clear_history"];
+    let mut clippy_allows = 0usize;
+
+    for path in files {
+        let raw = std::fs::read_to_string(&path).expect("read rust source");
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                break;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for needle in &banned_calls {
+                assert!(
+                    !trimmed.contains(needle),
+                    "UI panic-safety violation ('{needle}') in {}:{}",
+                    path.display(),
+                    idx + 1
+                );
+            }
+            if trimmed.contains("#[allow(clippy::") {
+                assert!(
+                    trimmed.contains("#[allow(clippy::too_many_arguments)]"),
+                    "Disallowed clippy suppression in {}:{}: {trimmed}",
+                    path.display(),
+                    idx + 1
+                );
+                clippy_allows += 1;
+            }
+            if trimmed.contains("let _ =") {
+                for op in &critical_writes {
+                    assert!(
+                        !trimmed.contains(op),
+                        "Silent error discard on critical UI operation '{op}' in {}:{}",
+                        path.display(),
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        clippy_allows <= MAX_TOO_MANY_ARGS_ALLOWS,
+        "qollect-gpui clippy allow ratchet exceeded: {clippy_allows} > {MAX_TOO_MANY_ARGS_ALLOWS}"
+    );
+}
+
+#[test]
+fn enforces_docs_relative_links_exist_firewall() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("resolve repo root");
+
+    if !repo_root.join(".git").exists() && !repo_root.join("README.md").is_file() {
+        return;
+    }
+
+    let doc_files = [
+        "README.md",
+        "README.zh-CN.md",
+        "AGENTS.md",
+        "crates/qollect-gpui/AGENTS.md",
+        "collector/AGENTS.md",
+        "docs/RELEASE.md",
+    ];
+
+    for rel in &doc_files {
+        let doc_path = repo_root.join(rel);
+        assert!(doc_path.is_file(), "Tracked documentation file missing: {rel}");
+        let base_dir = doc_path.parent().expect("doc parent dir");
+        let content = std::fs::read_to_string(&doc_path).expect("read doc markdown");
+
+        let mut in_fence = false;
+        for (line_no, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(open) = rest.find("](") {
+                let after = &rest[open + 2..];
+                let Some(close) = after.find(')') else {
+                    break;
+                };
+                let raw_target = after[..close].trim();
+                rest = &after[close + 1..];
+                if raw_target.is_empty()
+                    || raw_target.starts_with("http://")
+                    || raw_target.starts_with("https://")
+                    || raw_target.starts_with("mailto:")
+                    || raw_target.starts_with('#')
+                {
+                    continue;
+                }
+                let path_part = raw_target
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if path_part.is_empty() {
+                    continue;
+                }
+                let resolved = base_dir.join(path_part);
+                assert!(
+                    resolved.exists(),
+                    "Broken relative markdown link in {}:{} -> '{}' (resolved {})",
+                    rel,
+                    line_no + 1,
+                    raw_target,
+                    resolved.display()
+                );
+            }
+        }
+    }
 }

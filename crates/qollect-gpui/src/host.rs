@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -12,15 +12,14 @@ use qollect_host::{
     hud_window_corner_radius_px, init_hud_lifecycle, is_win32_autostart_enabled,
     is_win32_hwnd_visible_or_unbound, launch_silent_windows_installer, parse_global_hotkey,
     record_external_active_window, register_hud_hwnd_and_install_guard_themed,
-    resolve_startup_hotkey,
-    set_hud_target_logical_size, set_win32_autostart, set_win32_hwnd_always_on_top,
-    trim_process_heap, trim_win32_working_set,
+    resolve_startup_hotkey, set_hud_resize_bounds_logical, set_hud_target_logical_size,
+    set_win32_autostart, set_win32_hwnd_always_on_top, trim_process_heap, trim_win32_working_set,
 };
 pub use qollect_presenter::{
     DEEP_IDLE_MEMORY_TRIM_DELAY, IDLE_MEMORY_TRIM_DELAY, WORKING_SET_EMPTY_IDLE_DELAY,
 };
 use qollect_presenter::{
-    PresenterAction, QollectPresenter, SystemIntegrationPort, WindowDensity, wait_event_or_watch,
+    PresenterAction, QollectPresenter, SystemIntegrationPort, wait_event_or_watch,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -85,59 +84,62 @@ impl SystemIntegrationPort for NativeSystemIntegrationPort {
     fn trim_working_set(&self) { trim_win32_working_set(); }
 }
 
-pub const MIN_NORMAL_WIDTH_PX: f32 = 380.0;
-pub const MAX_NORMAL_WIDTH_PX: f32 = 540.0;
-pub const MIN_NORMAL_HEIGHT_PX: f32 = 400.0;
-pub const MAX_NORMAL_HEIGHT_PX: f32 = 680.0;
-
-/// Window pixel dimensions `(width, height)` for each HUD density mode:
-/// - `Mini`: truly compact portrait (`300x390`, W/H `0.77`)
-/// - `Normal`: balanced drawer-capable HUD (`420x540`, W/H `0.78`, resizable via native edges)
-pub fn window_size_for_density(density: WindowDensity) -> (f32, f32) {
-    match density {
-        WindowDensity::Normal => (420.0, 540.0),
-        WindowDensity::Mini => (300.0, 390.0),
-    }
-}
+pub const DEFAULT_HUD_WIDTH_PX: f32 = 420.0;
+pub const DEFAULT_HUD_HEIGHT_PX: f32 = 540.0;
+pub const MIN_HUD_WIDTH_PX: f32 = 300.0;
+pub const MAX_HUD_WIDTH_PX: f32 = 960.0;
+pub const MIN_HUD_HEIGHT_PX: f32 = 390.0;
+pub const MAX_HUD_HEIGHT_PX: f32 = 900.0;
 
 pub fn resolve_hud_window_size(
-    density: WindowDensity,
-    normal_width: Option<f32>,
-    normal_height: Option<f32>,
+    saved_width: Option<f32>,
+    saved_height: Option<f32>,
 ) -> (f32, f32) {
-    match density {
-        WindowDensity::Normal => {
-            let (def_w, def_h) = window_size_for_density(WindowDensity::Normal);
-            (
-                normal_width.unwrap_or(def_w).clamp(MIN_NORMAL_WIDTH_PX, MAX_NORMAL_WIDTH_PX),
-                normal_height.unwrap_or(def_h).clamp(MIN_NORMAL_HEIGHT_PX, MAX_NORMAL_HEIGHT_PX),
-            )
-        }
-        WindowDensity::Mini => window_size_for_density(WindowDensity::Mini),
-    }
+    resolve_hud_window_size_scaled(saved_width, saved_height, 1.0)
 }
 
-/// Resolve the logical window dimensions for `NativeShellHost::show_window`, ensuring a
-/// Mini-sized or stale viewport (`< MIN_NORMAL_*`) never ratchets `WindowDensity::Normal`
-/// down to `380×400` instead of restoring persisted/default Normal dimensions.
-pub fn resolve_show_hud_window_size(
-    density: WindowDensity,
-    cur_w: f32,
-    cur_h: f32,
-    saved_normal_w: Option<f32>,
-    saved_normal_h: Option<f32>,
+/// Scale the resolved 100%-base HUD window dimensions by `ui_scale` (`0.90..=1.35`).
+pub fn resolve_hud_window_size_scaled(
+    base_width: Option<f32>,
+    base_height: Option<f32>,
+    ui_scale: f32,
 ) -> (f32, f32) {
-    match density {
-        WindowDensity::Mini => resolve_hud_window_size(WindowDensity::Mini, None, None),
-        WindowDensity::Normal => {
-            let valid_normal = cur_w >= MIN_NORMAL_WIDTH_PX && cur_h >= MIN_NORMAL_HEIGHT_PX;
-            resolve_hud_window_size(
-                WindowDensity::Normal,
-                valid_normal.then_some(cur_w).or(saved_normal_w),
-                valid_normal.then_some(cur_h).or(saved_normal_h),
-            )
-        }
-    }
+    let s = ui_scale.clamp(0.90, 1.35);
+    let bw = base_width.unwrap_or(DEFAULT_HUD_WIDTH_PX).clamp(MIN_HUD_WIDTH_PX, MAX_HUD_WIDTH_PX);
+    let bh = base_height.unwrap_or(DEFAULT_HUD_HEIGHT_PX).clamp(MIN_HUD_HEIGHT_PX, MAX_HUD_HEIGHT_PX);
+    ((bw * s).round(), (bh * s).round())
+}
+
+/// Clamp logical `(win_w, win_h)` to a display work area with margin, never below `(min_w, min_h)`.
+pub fn clamp_window_size_to_work_area(win_w: f32, win_h: f32, work_w: f32, work_h: f32, min_w: f32, min_h: f32, margin: f32) -> (f32, f32) {
+    (win_w.min((work_w - margin).max(min_w)), win_h.min((work_h - margin).max(min_h)))
+}
+
+/// Resolve logical window dimensions for `show_window`; cross-scale or uninitialized viewports restore saved base size.
+pub fn resolve_show_hud_window_size(cur_w: f32, cur_h: f32, saved_w: Option<f32>, saved_h: Option<f32>) -> (f32, f32) {
+    resolve_show_hud_window_size_scaled(cur_w, cur_h, saved_w, saved_h, 1.0, 1.0)
+}
+
+pub fn resolve_show_hud_window_size_scaled(
+    cur_w: f32, cur_h: f32, saved_base_w: Option<f32>, saved_base_h: Option<f32>, viewport_scale: f32, target_scale: f32,
+) -> (f32, f32) {
+    let (ts, vs) = (target_scale.clamp(0.90, 1.35), viewport_scale.clamp(0.90, 1.35));
+    let (base_cur_w, base_cur_h) = (cur_w / ts, cur_h / ts);
+    // Allow 2 DIP DPI-rounding tolerance around the minimum boundary before clamping.
+    let valid = (vs - ts).abs() < 0.001
+        && base_cur_w >= MIN_HUD_WIDTH_PX - 2.0
+        && base_cur_h >= MIN_HUD_HEIGHT_PX - 2.0;
+    resolve_hud_window_size_scaled(valid.then_some(base_cur_w).or(saved_base_w), valid.then_some(base_cur_h).or(saved_base_h), ts)
+}
+
+fn sync_hud_resize_bounds_for_scale(ui_scale_pct: u8) {
+    let s = crate::theme::ui_scale_factor(ui_scale_pct);
+    set_hud_resize_bounds_logical(
+        (MIN_HUD_WIDTH_PX * s).round() as i32,
+        (MIN_HUD_HEIGHT_PX * s).round() as i32,
+        (MAX_HUD_WIDTH_PX * s).round() as i32,
+        (MAX_HUD_HEIGHT_PX * s).round() as i32,
+    );
 }
 
 /// Platform window/focus side-effect adapter invoked when `QollectPresenter` emits `ShellEffect`s.
@@ -164,6 +166,7 @@ pub trait HudShellHost: Send + Sync + 'static {
         false
     }
     fn update_target_logical_size(&self, _logical_w: f32, _logical_h: f32) {}
+    fn record_applied_scale_pct(&self, _pct: u8) {}
     fn try_blur_auto_hide(&self, _blocked_by_ui: bool) -> bool {
         false
     }
@@ -173,10 +176,9 @@ pub trait HudShellHost: Send + Sync + 'static {
     fn is_native_hud_visible(&self) -> bool {
         false
     }
-    fn is_exit_requested(&self) -> bool {
-        false
-    }
+    fn is_exit_requested(&self) -> bool { false }
     fn request_exit(&self) {}
+    fn transparent_shadow_pad_dip(&self) -> f32 { 0.0 }
 }
 
 /// Production warm-window lifecycle controller (`SW_HIDE` / `SW_SHOW` + `SetWindowPos` near cursor
@@ -187,6 +189,7 @@ pub struct NativeShellHost {
     always_on_top: AtomicBool,
     visible: AtomicBool,
     exit_requested: AtomicBool,
+    applied_scale_pct: AtomicU8,
 }
 
 /// Apply Win32 rounded corners + soft border tint to any GPUI window (HUD or Settings).
@@ -213,14 +216,15 @@ pub fn apply_window_rounding_for_secondary_window(window: &Window, is_dark: bool
 
 impl NativeShellHost {
     pub fn new(presenter: Arc<QollectPresenter>, initial_visible: bool) -> Arc<Self> {
-        let (def_w, def_h) = window_size_for_density(WindowDensity::Normal);
-        init_hud_lifecycle(initial_visible, def_w as i32, def_h as i32);
+        let initial_scale_pct = presenter.snapshot().ui_scale_pct;
+        init_hud_lifecycle(initial_visible, DEFAULT_HUD_WIDTH_PX as i32, DEFAULT_HUD_HEIGHT_PX as i32);
         Arc::new(Self {
             presenter,
             native_hwnd: AtomicUsize::new(0),
             always_on_top: AtomicBool::new(false),
             visible: AtomicBool::new(initial_visible),
             exit_requested: AtomicBool::new(false),
+            applied_scale_pct: AtomicU8::new(initial_scale_pct),
         })
     }
 
@@ -235,6 +239,9 @@ impl NativeShellHost {
         tray_daemon: &TrayDaemonHandle,
     ) {
         let initial_visible = self.visible.load(Ordering::SeqCst);
+        let init_scale_pct = self.presenter.snapshot().ui_scale_pct;
+        self.applied_scale_pct.store(init_scale_pct, Ordering::SeqCst);
+        sync_hud_resize_bounds_for_scale(init_scale_pct);
         init_hud_lifecycle(initial_visible, initial_w.round() as i32, initial_h.round() as i32);
         if let Ok(wh) = HasWindowHandle::window_handle(window) {
             if let RawWindowHandle::Win32(win32) = wh.as_raw() {
@@ -265,17 +272,16 @@ impl NativeShellHost {
 
     /// Instantly surface the warm HUD centered slightly above vertical center via UI-thread
     /// Win32 APIs (zero synthetic Alt keys, zero async `window.resize()` race on Windows).
-    pub fn show_window(self: &Arc<Self>, window: &mut Window, density: WindowDensity, cx: &mut App) {
+    pub fn show_window(self: &Arc<Self>, window: &mut Window, cx: &mut App) {
         self.on_show_window();
         let vp = window.viewport_size();
-        let (cur_w, cur_h) = (f32::from(vp.width), f32::from(vp.height));
-        let (saved_w, saved_h) = if density == WindowDensity::Normal {
-            let prefs = self.presenter.load_ui_prefs();
-            (prefs.normal_width, prefs.normal_height)
-        } else {
-            (None, None)
-        };
-        let (win_w, win_h) = resolve_show_hud_window_size(density, cur_w, cur_h, saved_w, saved_h);
+        let pad2 = self.transparent_shadow_pad_dip() * 2.0;
+        let (cur_w, cur_h) = ((f32::from(vp.width) - pad2).max(0.0), (f32::from(vp.height) - pad2).max(0.0));
+        let prefs = self.presenter.load_ui_prefs();
+        let target_pct = qollect_presenter::normalize_ui_scale_pct(prefs.ui_scale_pct.unwrap_or(qollect_presenter::DEFAULT_UI_SCALE_PCT));
+        sync_hud_resize_bounds_for_scale(target_pct);
+        let (scale, prev_scale) = (crate::theme::ui_scale_factor(target_pct), crate::theme::ui_scale_factor(self.applied_scale_pct.swap(target_pct, Ordering::SeqCst)));
+        let (win_w, win_h) = resolve_show_hud_window_size_scaled(cur_w, cur_h, prefs.normal_width, prefs.normal_height, prev_scale, scale);
         set_hud_target_logical_size(win_w.round() as i32, win_h.round() as i32);
         #[cfg(target_os = "windows")]
         {
@@ -337,6 +343,12 @@ impl HudShellHost for NativeShellHost {
         set_hud_target_logical_size(logical_w.round() as i32, logical_h.round() as i32);
     }
 
+    fn record_applied_scale_pct(&self, pct: u8) {
+        let norm = qollect_presenter::normalize_ui_scale_pct(pct);
+        self.applied_scale_pct.store(norm, Ordering::SeqCst);
+        sync_hud_resize_bounds_for_scale(norm);
+    }
+
     fn on_prepare_foreground_auto_paste(&self) {
         qollect_host::prepare_foreground_auto_paste();
     }
@@ -392,8 +404,9 @@ impl HudShellHost for NativeShellHost {
         self.exit_requested.load(Ordering::SeqCst)
     }
 
-    fn request_exit(&self) {
-        self.exit_requested.store(true, Ordering::SeqCst);
+    fn request_exit(&self) { self.exit_requested.store(true, Ordering::SeqCst); }
+    fn transparent_shadow_pad_dip(&self) -> f32 {
+        if cfg!(target_os = "windows") { qollect_host::HUD_SHADOW_PAD_DIP } else { 0.0 }
     }
 }
 
@@ -415,8 +428,9 @@ pub fn attach_resident_daemon_coordinator(
     let _ = hotkey_label;
     if let Some(ref native_host) = native_host_opt {
         let vp = window.viewport_size();
-        let (def_w, def_h) = window_size_for_density(hud.read(cx).snapshot().density);
-        let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+        let (def_w, def_h) = (DEFAULT_HUD_WIDTH_PX, DEFAULT_HUD_HEIGHT_PX);
+        let pad2 = native_host.transparent_shadow_pad_dip() * 2.0;
+        let (w, h) = ((f32::from(vp.width) - pad2).max(0.0), (f32::from(vp.height) - pad2).max(0.0));
         native_host.bind_gpui_window(
             window,
             if w >= 200.0 { w } else { def_w },
@@ -554,11 +568,12 @@ fn show_hud_on_ui_thread(
     window: &mut Window, cx: &mut App,
 ) {
     if let Some(handles) = settings_handles { handles.trigger_deferred_update_check_once(cx); }
-    let density = hud.read(cx).snapshot().density;
     hud.update(cx, |v, cx| { v.mark_shown_now(); v.focus_search_box_for_wake(window, cx); });
-    if let Some(nh) = native_host_opt { nh.show_window(window, density, cx); } else {
+    if let Some(nh) = native_host_opt { nh.show_window(window, cx); } else {
         shell_host.on_show_window();
-        let (w, h) = window_size_for_density(density);
+        let scale = crate::theme::ui_scale_factor(hud.read(cx).snapshot().ui_scale_pct);
+        let prefs = hud.read(cx).presenter().load_ui_prefs();
+        let (w, h) = resolve_hud_window_size_scaled(prefs.normal_width, prefs.normal_height, scale);
         window.resize(size(px(w), px(h)));
     }
     hud.update(cx, |v, cx| v.dispatch_intent(PresenterAction::SetPanelVisible(true), window, cx));

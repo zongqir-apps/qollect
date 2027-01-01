@@ -8,8 +8,12 @@ use std::time::Duration;
 use qollect_core::email::EmailRelayConfig;
 
 pub const DEFAULT_TOGGLE_SHORTCUT: &str = "alt+x";
-pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(120);
-pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(600);
+/// Tiered idle memory reclamation offsets after the HUD hides:
+/// - `15s`: compact process heap without evicting hot working-set pages;
+/// - `60s`: shrink SQLite page cache + passive WAL checkpoint + compact heap;
+/// - `3600s`: deep unattended idle working-set trim (kept at 1h to avoid wakeup page-fault stutter).
+pub const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(15);
+pub const DEEP_IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(60);
 pub const WORKING_SET_EMPTY_IDLE_DELAY: Duration = Duration::from_secs(3600);
 
 /// Platform side-effect boundary injected into `QollectPresenter` by desktop shells.

@@ -43,7 +43,9 @@ actions!(
         HudDeleteCard,
         HudQuickNote,
         HudQuickTag,
-        HudToggleDensity,
+        HudZoomIn,
+        HudZoomOut,
+        HudZoomReset,
         HudOpenSettings,
         HudToggleShortcutHelp,
         HudJumpToday,
@@ -69,11 +71,14 @@ pub fn register_hud_keybindings(cx: &mut App) {
     let copy_chord = if is_mac { "cmd-c" } else { "ctrl-c" };
     let focus_search_chord = if is_mac { "cmd-f" } else { "ctrl-f" };
     let toggle_preview_chord = if is_mac { "cmd-o" } else { "ctrl-o" };
-    let toggle_mini_chord = if is_mac { "cmd-m" } else { "ctrl-m" };
     let merge_paste_chord = if is_mac { "cmd-shift-m" } else { "ctrl-shift-m" };
     let open_settings_chord = if is_mac { "cmd-," } else { "ctrl-," };
     let quick_tag_chord = if is_mac { "cmd-t" } else { "ctrl-t" };
     let save_note_chord = if is_mac { "cmd-enter" } else { "ctrl-enter" };
+    let zoom_in_eq_chord = if is_mac { "cmd-=" } else { "ctrl-=" };
+    let zoom_in_plus_chord = if is_mac { "cmd-+" } else { "ctrl-+" };
+    let zoom_out_chord = if is_mac { "cmd--" } else { "ctrl--" };
+    let zoom_reset_chord = if is_mac { "cmd-0" } else { "ctrl-0" };
 
     let mut bindings = vec![
         // Quick Note / Modal bindings (`Ctrl+Enter` save/send, `Esc` dismiss)
@@ -139,7 +144,6 @@ pub fn register_hud_keybindings(cx: &mut App) {
         "alt-q" => HudCycleQueueMode, "alt-f" => HudToggleFavorite,
         merge_paste_chord => HudConfirmMergePaste,
         "alt-t" => HudQuickTag, quick_tag_chord => HudQuickTag,
-        toggle_mini_chord => HudToggleDensity, "alt-d" => HudToggleDensity,
         open_settings_chord => HudOpenSettings,
         "alt-1" => HudJumpToday, "alt-2" => HudJumpYesterday,
         "alt-3" => HudJumpLast7Days, "alt-4" => HudJumpOlder,
@@ -147,6 +151,10 @@ pub fn register_hud_keybindings(cx: &mut App) {
     bind_hud_search_and_preview!(
         focus_search_chord => HudFocusSearch,
         toggle_preview_chord => HudTogglePreview,
+        zoom_in_eq_chord => HudZoomIn,
+        zoom_in_plus_chord => HudZoomIn,
+        zoom_out_chord => HudZoomOut,
+        zoom_reset_chord => HudZoomReset,
         "escape" => HudSmartEscape,
         "f1" => HudToggleShortcutHelp,
     );

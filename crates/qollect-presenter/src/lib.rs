@@ -15,27 +15,34 @@ pub use actions::{PresenterAction, ShellEffect, UndoAction};
 pub use app_runtime::{AppRuntime, StartupConfigSnapshot};
 pub use error::{PresenterError, PresenterResult};
 pub use facade::{wait_either, wait_event_or_watch};
-pub use qollect_core::core::safe_open::{FileEntryPreview, inspect_file_entries};
+pub use qollect_core::core::safe_open::{
+    FileEntryPreview, ImageFileMeta, inspect_file_entries, probe_image_file_meta,
+};
 pub use format::{
-    CardPeekContent, ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind,
-    TimelineBucket, TimelineTone, build_card_peek_content, file_icon_for_ext,
-    split_search_highlight_spans,
+    ColorSwatch, FileSummary, LinkSummary, QuickEntity, QuickEntityKind,
+    TimelineBucket, TimelineTone, TimestampPreviewDetail, TimestampSourceKind, UrlPreviewDetail,
+    UrlQueryParam, file_icon_for_ext, parse_timestamp_preview_detail,
+    parse_url_preview_detail, split_search_highlight_spans,
 };
 pub use i18n::email::{
     EmailText, email_text, load_failed as email_load_failed, save_failed as email_save_failed,
     sent_to as email_sent_to, test_failed as email_test_failed,
 };
 pub use i18n::hud::{HudText, hud_text};
+pub use i18n::preview::{
+    PreviewCardText, link_clean_copy_label, link_expand_params_label, preview_card_text,
+};
 pub use i18n::settings::{SettingsText, settings_text};
 pub use i18n::time::timeline_bucket_label;
 pub use i18n::{Locale, patterns as i18n_patterns};
 pub use qollect_core::core::models::TagFacet;
 pub use qollect_core::email::{EmailRelayConfig, MASKED_EMAIL_PASSWORD};
 pub use model::{
-    CardViewModel, ContentTypeFilter, PasteQueueMode, PreviewViewModel, StreamFilterState,
-    SurfaceMode, TimelineGroupOffsets, UiLayoutPrefs, ViewSnapshot, WindowDensity,
-    extract_trailing_tag_prefix, extract_trailing_tag_prefix_with_known_tags,
-    parse_inline_tag_query, UI_PREFS_CONFIG_KEY,
+    CardViewModel, ContentTypeFilter, DEFAULT_UI_SCALE_PCT, PasteQueueMode, PreviewViewModel,
+    StreamFilterState, SurfaceMode, TimelineGroupOffsets, UI_SCALE_PRESETS, UiLayoutPrefs,
+    ViewSnapshot, extract_trailing_tag_prefix,
+    extract_trailing_tag_prefix_with_known_tags, normalize_ui_scale_pct, parse_inline_tag_query,
+    step_ui_scale_pct, UI_PREFS_CONFIG_KEY,
 };
 pub use ports::{
     DEEP_IDLE_MEMORY_TRIM_DELAY, DEFAULT_TOGGLE_SHORTCUT, IDLE_MEMORY_TRIM_DELAY,

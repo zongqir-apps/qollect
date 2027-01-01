@@ -7,7 +7,6 @@ mod panels;
 
 pub use handles::SettingsRuntimeHandles;
 
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     input::{InputEvent, InputState},
@@ -16,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, KeyDownEvent, SharedString,
-    Subscription, Window, WindowControlArea, div, px,
+    Subscription, Window, div, px,
 };
 use qollect_presenter::{
     AiProviderKind, AiSettingsDto, CollectorSettingsDto, EmailRelayConfig, GeneralSettingsDto,
@@ -24,7 +23,7 @@ use qollect_presenter::{
     StorageSummaryDto, settings_text,
 };
 
-use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_MICRO, lucide_icon, text_tooltip};
+use crate::theme::{DEFAULT_GLASS_OPACITY, MacHudPalette, RADIUS_MD, RADIUS_PILL, TEXT_META, TEXT_MICRO, TEXT_SUBTITLE, lucide_icon, spx, text_tooltip};
 
 pub const SETTINGS_WINDOW_WIDTH: f32 = 720.0;
 pub const SETTINGS_WINDOW_HEIGHT: f32 = 560.0;
@@ -73,6 +72,7 @@ pub(crate) struct SettingsWindowView {
     pub(super) email: EmailRelayConfig,
     pub(super) autostart_actual: bool,
     pub(super) glass_opacity_pct: u8,
+    pub(super) ui_scale_pct: u8,
     pub(super) ai: AiSettingsDto,
     pub(super) ocr: OcrSettingsDto,
     pub(super) collector: CollectorSettingsDto,
@@ -175,6 +175,7 @@ impl SettingsWindowView {
         let general = snap.general;
         let autostart_actual = snap.autostart_actual;
         let glass_opacity_pct = snap.glass_opacity_pct;
+        let ui_scale_pct = crate::theme::apply_ui_scale(snap.ui_scale_pct, cx);
         let email = snap.email;
         let ai = snap.ai;
         let ocr = snap.ocr;
@@ -199,6 +200,20 @@ impl SettingsWindowView {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let mut scale_rx = handles.presenter.subscribe();
+        let _ = scale_rx.borrow_and_update();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let (next_rx, next_pct) = cx.background_executor().spawn(async move {
+                    let ok = scale_rx.changed().await.is_ok();
+                    let pct = ok.then(|| scale_rx.borrow_and_update().ui_scale_pct);
+                    (scale_rx, pct)
+                }).await;
+                scale_rx = next_rx;
+                let Some(pct) = next_pct else { break; };
+                if this.update_in(cx, |v, w, cx| v.sync_external_ui_scale(pct, w, cx)).is_err() { break; }
+            }
+        }).detach();
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() && this.recording_shortcut {
                 this.cancel_shortcut_recording();
@@ -255,6 +270,7 @@ impl SettingsWindowView {
             email,
             autostart_actual,
             glass_opacity_pct,
+            ui_scale_pct,
             ai,
             ocr,
             collector,
@@ -351,8 +367,8 @@ impl Render for SettingsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MacHudPalette::resolve(cx.theme().is_dark(), DEFAULT_GLASS_OPACITY);
         let loc = self.locale();
-        let s = settings_text(loc);
-        let compact_sidebar = f32::from(window.viewport_size().width) < 620.0;
+        let scale = crate::theme::ui_scale_factor(self.ui_scale_pct);
+        let compact_sidebar = (f32::from(window.viewport_size().width) / scale) < 620.0;
 
         v_flex().id("qollect-settings-root").track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -385,6 +401,17 @@ impl Render for SettingsWindowView {
                     }
                     return;
                 }
+                let m = &ev.keystroke.modifiers;
+                let zoom_mod = if cx.platform_info().is_mac() { m.platform && !m.control && !m.alt } else { m.control && !m.alt && !m.platform };
+                if zoom_mod {
+                    let delta = match ev.keystroke.key.as_str() { "=" | "+" => Some(1), "-" => Some(-1), "0" => Some(0), _ => None };
+                    if let Some(d) = delta {
+                        cx.stop_propagation();
+                        let target = if d == 0 { qollect_presenter::DEFAULT_UI_SCALE_PCT } else { qollect_presenter::step_ui_scale_pct(this.ui_scale_pct, d) };
+                        this.apply_ui_scale_pct(target, window, cx);
+                        return;
+                    }
+                }
                 if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt {
                     if let Some(composing) = this.focused_input_composing(window, cx) {
                         if !composing { cx.stop_propagation(); this.focus_handle.focus(window, cx); cx.notify(); }
@@ -394,50 +421,40 @@ impl Render for SettingsWindowView {
                     }
                 }
             }))
-            .relative().size_full().rounded(px(self.handles.settings().window_corner_radius_px()))
-            .border_1().border_color(palette.window_border).overflow_hidden().bg(palette.window_bg)
-            .shadow(palette.window_rim_shadows()).text_color(palette.text_primary)
-            .child(
-                h_flex().w_full().h(px(40.)).px(px(12.)).items_center().justify_between().border_b_1().border_color(palette.hairline)
-                    .child(h_flex().items_center().gap(px(8.)).child(lucide_icon("settings", 14.0, palette.accent)).child(div().text_size(px(13.)).font_medium().child(s.window_title)))
-                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-                    .child(div().id("btn-settings-close").w(px(26.)).h(px(26.)).rounded(px(RADIUS_SM)).flex().items_center().justify_center().cursor_pointer()
-                        .hover(|s| s.bg(palette.hover_pill_bg))
-                        .on_click(cx.listener(|this, _, window, cx| this.close_and_return_to_hud(window, cx)))
-                        .child(lucide_icon("x", 14.0, palette.text_secondary))),
-            )
+            .relative().size_full().overflow_hidden().bg(palette.window_bg)
+            .text_color(palette.text_primary)
             .child(
                 h_flex().flex_1().min_w_0().w_full().overflow_hidden()
                     .child(
-                        v_flex().flex_shrink_0().w(px(if compact_sidebar { 48.0 } else { 164.0 })).h_full()
-                            .p(px(if compact_sidebar { 6.0 } else { 10.0 })).gap(px(4.)).bg(palette.input_bg).border_r_1().border_color(palette.hairline)
+                        v_flex().flex_shrink_0().w(spx(if compact_sidebar { 48.0 } else { 164.0 })).h_full()
+                            .p(spx(if compact_sidebar { 6.0 } else { 10.0 })).gap(spx(4.)).bg(palette.input_bg).border_r_1().border_color(palette.hairline)
                             .children(SettingsTab::ALL.into_iter().map(|(tab, icon)| {
                                 let active = self.active_tab == tab;
-                                h_flex().id(("settings-tab", tab as usize)).relative().w_full().h(px(34.))
+                                h_flex().id(("settings-tab", tab as usize)).relative().w_full().h(spx(34.))
                                     .when(compact_sidebar, |r| r.justify_center().px(px(0.)).tooltip(text_tooltip(tab.label(loc))))
-                                    .when(!compact_sidebar, |r| r.px(px(10.)).gap(px(8.)).items_center())
-                                    .items_center().rounded(px(RADIUS_MD)).cursor_pointer()
+                                    .when(!compact_sidebar, |r| r.px(spx(10.)).gap(spx(8.)).items_center())
+                                    .items_center().rounded(spx(RADIUS_MD)).cursor_pointer()
                                     .bg(if active { palette.accent_soft_bg } else { palette.transparent_bg() })
                                     .hover(|s| s.bg(if active { palette.accent_soft_bg } else { palette.hover_pill_bg }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.active_tab != tab { this.cancel_shortcut_recording(); this.active_tab = tab; cx.notify(); }
                                     }))
                                     .child(lucide_icon(icon, 14.0, if active { palette.accent } else { palette.text_secondary }))
-                                    .when(!compact_sidebar, |r| r.child(div().flex_1().truncate().text_size(px(12.5)).text_color(if active { palette.accent } else { palette.text_primary }).child(tab.label(loc))))
+                                    .when(!compact_sidebar, |r| r.child(div().flex_1().truncate().text_size(spx(TEXT_SUBTITLE)).text_color(if active { palette.accent } else { palette.text_primary }).child(tab.label(loc))))
                                     .when(tab == SettingsTab::About && self.handles.available_update().is_some(), |r| {
-                                        r.child(div().when(compact_sidebar, |d| d.absolute().top(px(6.)).right(px(6.))).w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.accent))
+                                        r.child(div().when(compact_sidebar, |d| d.absolute().top(spx(6.)).right(spx(6.))).w(spx(6.)).h(spx(6.)).rounded(spx(RADIUS_PILL)).bg(palette.accent))
                                     })
                                     .when(self.is_tab_dirty(tab, cx), |r| {
-                                        r.child(div().when(compact_sidebar, |d| d.absolute().top(px(6.)).right(px(6.))).w(px(6.)).h(px(6.)).rounded(px(RADIUS_PILL)).bg(palette.favorite_gold))
+                                        r.child(div().when(compact_sidebar, |d| d.absolute().top(spx(6.)).right(spx(6.))).w(spx(6.)).h(spx(6.)).rounded(spx(RADIUS_PILL)).bg(palette.favorite_gold))
                                     })
                             }))
                             .child(div().flex_1())
-                            .when(!compact_sidebar, |col| col.child(div().px(px(8.)).py(px(4.)).font_family(cx.theme().mono_font_family.clone()).text_size(px(TEXT_MICRO)).text_color(palette.text_tertiary).child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))))),
+                            .when(!compact_sidebar, |col| col.child(div().px(spx(8.)).py(spx(4.)).font_family(cx.theme().mono_font_family.clone()).text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(format!("Qollect v{}", env!("QOLLECT_APP_VERSION"))))),
                     )
                     .child(
-                        div().id("settings-scroll-body").flex_1().min_w_0().h_full().overflow_hidden().overflow_y_scroll().p(px(18.))
+                        div().id("settings-scroll-body").flex_1().min_w_0().h_full().overflow_hidden().overflow_y_scroll().p(spx(18.))
                             .child(match self.active_tab {
-                                SettingsTab::General => self.render_general_tab(&palette, cx),
+                                SettingsTab::General => self.render_general_tab(compact_sidebar, &palette, cx),
                                 SettingsTab::Capture => self.render_capture_tab(&palette, cx),
                                 SettingsTab::Shortcuts => self.render_shortcuts_tab(&palette, cx),
                                 SettingsTab::Integrations => self.render_integrations_tab(&palette, cx),
@@ -448,8 +465,8 @@ impl Render for SettingsWindowView {
             )
             .when_some(self.toast.clone(), |root, (msg, is_error)| {
                 let toast_bg = palette.toast_bg(is_error);
-                root.child(div().absolute().bottom(px(14.)).left(px(if compact_sidebar { 62.0 } else { 180.0 })).right(px(18.)).flex().justify_center()
-                    .child(div().px(px(14.)).py(px(6.)).rounded(px(RADIUS_PILL)).bg(toast_bg).border_1().border_color(palette.toast_border()).text_size(px(11.5)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows()).child(msg)))
+                root.child(div().absolute().bottom(spx(14.)).left(spx(if compact_sidebar { 62.0 } else { 180.0 })).right(spx(18.)).flex().justify_center()
+                    .child(div().px(spx(14.)).py(spx(6.)).rounded(spx(RADIUS_PILL)).bg(toast_bg).border_1().border_color(palette.toast_border()).text_size(spx(TEXT_META)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows()).child(msg)))
             })
     }
 }

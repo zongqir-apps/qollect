@@ -105,9 +105,10 @@ impl QollectHudView {
             return;
         }
         let was_visible = self.snapshot.is_panel_visible;
+        let prev_scale_pct = self.snapshot.ui_scale_pct;
         let language_changed = next_snapshot.language != self.snapshot.language;
         let surface_changed = next_snapshot.surface_mode != self.snapshot.surface_mode;
-        let density_changed = next_snapshot.density != self.snapshot.density;
+        let ui_scale_changed = next_snapshot.ui_scale_pct != self.snapshot.ui_scale_pct;
         let expected_input = next_snapshot.active_filter.input_query.clone();
         if Some(next_snapshot.cards.len()) != self.stream.auto_load_pending_for_len {
             self.stream.auto_load_pending_for_len = None;
@@ -117,53 +118,51 @@ impl QollectHudView {
         }
         self.snapshot = next_snapshot;
 
-        if density_changed {
-            let (win_w, win_h) = crate::host::resolve_hud_window_size(self.snapshot.density, None, None);
-            if self.snapshot.density == WindowDensity::Normal {
-                self.presenter.update_ui_prefs_async(|prefs| {
-                    prefs.normal_width = None;
-                    prefs.normal_height = None;
-                });
-            }
+        if ui_scale_changed {
+            crate::theme::apply_ui_scale(self.snapshot.ui_scale_pct, cx);
+        }
+
+        if ui_scale_changed {
+            let scale = crate::theme::ui_scale_factor(self.snapshot.ui_scale_pct);
+            let prefs = self.presenter.load_ui_prefs();
+            let (win_w, win_h) = crate::host::resolve_hud_window_size_scaled(
+                prefs.normal_width,
+                prefs.normal_height,
+                scale,
+            );
             self.shell_host.update_target_logical_size(win_w, win_h);
-            let resize_seq = self.ephemeral.native_resize_seq.bump();
-            if self.shell_host.supports_native_resize() {
-                // Defer Win32 SetWindowPos outside GPUI's active App::borrow_mut() scope:
-                // synchronous SetWindowPos dispatches WM_SIZE re-entrantly, which causes GPUI's
-                // on_resize -> handle.update -> app.try_borrow_mut() to fail with BorrowMutError
-                // and leaves Window.viewport_size permanently stuck at the previous density size.
-                let host = Arc::clone(&self.shell_host);
-                cx.spawn_in(window, async move |this, cx| {
-                    let is_latest = this
-                        .update(cx, |v, _| v.ephemeral.native_resize_seq.matches(resize_seq))
-                        .unwrap_or(false);
-                    if !is_latest {
-                        return;
-                    }
-                    let _ = host.resize_and_clamp_native(win_w, win_h);
-                    let _ = this.update_in(cx, |_, window, cx| {
-                        window.bounds_changed(cx);
-                    });
-                })
-                .detach();
-            } else {
-                window.resize(size(px(win_w), px(win_h)));
-                self.shell_host.clamp_to_work_area(win_w, win_h);
-            }
-            self.last_shown_at = Instant::now();
-            if self.snapshot.density == WindowDensity::Mini && self.preview.open {
-                self.preview.open = false;
-                self.dispatch_intent(PresenterAction::SetPreviewOpen(false), window, cx);
-            }
-            self.overlays.dismiss_popovers();
-            self.stream.auto_load_pending_for_len = None;
-            if self.snapshot.density == WindowDensity::Mini {
-                self.focus_root(window, cx);
+            if self.snapshot.is_panel_visible {
+                self.shell_host.record_applied_scale_pct(self.snapshot.ui_scale_pct);
+                let resize_seq = self.ephemeral.native_resize_seq.bump();
+                if self.shell_host.supports_native_resize() {
+                    // Defer Win32 SetWindowPos outside GPUI's active App::borrow_mut() scope:
+                    // synchronous SetWindowPos dispatches WM_SIZE re-entrantly, which causes GPUI's
+                    // on_resize -> handle.update -> app.try_borrow_mut() to fail with BorrowMutError
+                    // and leaves Window.viewport_size stuck at the previous size.
+                    let host = Arc::clone(&self.shell_host);
+                    cx.spawn_in(window, async move |this, cx| {
+                        let is_latest = this
+                            .update(cx, |v, _| v.ephemeral.native_resize_seq.matches(resize_seq))
+                            .unwrap_or(false);
+                        if !is_latest {
+                            return;
+                        }
+                        let _ = host.resize_and_clamp_native(win_w, win_h);
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            window.bounds_changed(cx);
+                        });
+                    })
+                    .detach();
+                } else {
+                    window.resize(size(px(win_w), px(win_h)));
+                    self.shell_host.clamp_to_work_area(win_w, win_h);
+                }
             }
         }
 
         if surface_changed {
             self.overlays.dismiss_popovers();
+            self.overlays.color_picker_item_id = None;
             self.stream.reset_on_surface_change();
         }
 
@@ -230,9 +229,7 @@ impl QollectHudView {
                     });
                 }
             }
-            if self.snapshot.density == WindowDensity::Normal {
-                self.save_normal_viewport_size(window);
-            }
+            self.save_hud_viewport_size(window, prev_scale_pct);
             self.stream.clear_pointer_state();
             let had_lightbox = self.overlays.dismiss_for_hide();
             self.search.reset_on_hide();
@@ -328,13 +325,14 @@ impl QollectHudView {
         cx.notify();
     }
 
-    fn save_normal_viewport_size(&self, window: &Window) {
-        let vp = window.viewport_size();
-        let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-        if w >= crate::host::MIN_NORMAL_WIDTH_PX && h >= crate::host::MIN_NORMAL_HEIGHT_PX {
-            let cw = w.clamp(crate::host::MIN_NORMAL_WIDTH_PX, crate::host::MAX_NORMAL_WIDTH_PX);
-            let ch = h.clamp(crate::host::MIN_NORMAL_HEIGHT_PX, crate::host::MAX_NORMAL_HEIGHT_PX);
-            self.shell_host.update_target_logical_size(cw, ch);
+    fn save_hud_viewport_size(&self, window: &Window, viewport_scale_pct: u8) {
+        let (vp, pad2, scale) = (window.viewport_size(), self.shell_host.transparent_shadow_pad_dip() * 2.0, crate::theme::ui_scale_factor(viewport_scale_pct));
+        let (base_w, base_h) = ((f32::from(vp.width) - pad2).max(0.0) / scale, (f32::from(vp.height) - pad2).max(0.0) / scale);
+        if base_w >= crate::host::MIN_HUD_WIDTH_PX - 2.0 && base_h >= crate::host::MIN_HUD_HEIGHT_PX - 2.0 {
+            let cw = base_w.clamp(crate::host::MIN_HUD_WIDTH_PX, crate::host::MAX_HUD_WIDTH_PX);
+            let ch = base_h.clamp(crate::host::MIN_HUD_HEIGHT_PX, crate::host::MAX_HUD_HEIGHT_PX);
+            let cur_scale = crate::theme::ui_scale_factor(self.snapshot.ui_scale_pct);
+            self.shell_host.update_target_logical_size((cw * cur_scale).round(), (ch * cur_scale).round());
             self.presenter.update_ui_prefs_async(move |prefs| {
                 prefs.normal_width = Some(cw);
                 prefs.normal_height = Some(ch);

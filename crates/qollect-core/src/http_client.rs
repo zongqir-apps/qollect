@@ -13,7 +13,12 @@ pub fn shared_client() -> &'static reqwest::Client {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("Qollect/", env!("CARGO_PKG_VERSION")))
             .build()
-            .expect("build shared reqwest client")
+            .unwrap_or_else(|err| {
+                eprintln!(
+                    "[qollect-core] failed to build configured HTTP client, falling back to default: {err}"
+                );
+                reqwest::Client::new()
+            })
     })
 }
 

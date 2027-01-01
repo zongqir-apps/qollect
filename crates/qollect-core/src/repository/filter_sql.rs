@@ -139,19 +139,15 @@ pub fn push_common_search_filters(
                 if idx > 0 {
                     qb.push(" OR ");
                 }
+                let cleaned = source.strip_suffix(".exe").unwrap_or(source.as_str()).trim();
+                let pattern = like_contains_pattern(if cleaned.is_empty() { source.as_str() } else { cleaned });
                 qb.push("(json_valid(");
                 qb.push(cols.metadata_col);
-                qb.push(") = 1 AND CASE WHEN LOWER(COALESCE(json_extract(");
+                qb.push(") = 1 AND LOWER(COALESCE(json_extract(");
                 qb.push(cols.metadata_col);
-                qb.push(", '$.source_app'), '')) LIKE '%.exe' THEN SUBSTR(LOWER(COALESCE(json_extract(");
-                qb.push(cols.metadata_col);
-                qb.push(", '$.source_app'), '')), 1, LENGTH(COALESCE(json_extract(");
-                qb.push(cols.metadata_col);
-                qb.push(", '$.source_app'), '')) - 4) ELSE LOWER(COALESCE(json_extract(");
-                qb.push(cols.metadata_col);
-                qb.push(", '$.source_app'), '')) END = ");
-                qb.push_bind(source);
-                qb.push(")");
+                qb.push(", '$.source_app'), '')) LIKE ");
+                qb.push_bind(pattern);
+                qb.push(" ESCAPE '\\')");
             }
             qb.push(")");
             pushed_group = true;
@@ -228,6 +224,7 @@ mod tests {
             }),
             is_favorite: Some(true),
             require_code_language: Some(true),
+            regex_query: None,
         };
 
         let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM clipboard_items WHERE is_deleted = 0");

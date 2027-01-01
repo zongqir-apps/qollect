@@ -2,13 +2,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use qollect_core::core::models::ClipboardItem;
-use qollect_core::core::safe_open::FileEntryPreview;
+use qollect_core::core::safe_open::{FileEntryPreview, ImageFileMeta};
 
 use crate::format::{
     build_card_snippet, classify_timeline_bucket, classify_timeline_tone, extract_quick_entities,
     format_card_time, format_exact_local_time, parse_color_swatch, parse_file_summary,
-    parse_link_summary, truncate_for_preview_render, TimelineBucket, CARD_SNIPPET_MAX_CHARS,
+    parse_link_summary, parse_timestamp_preview_detail, parse_url_preview_detail,
+    truncate_for_preview_render, TimelineBucket, CARD_SNIPPET_MAX_CHARS,
 };
+use crate::i18n::Locale;
 use crate::model::{
     CardViewModel, PasteQueueMode, PreviewViewModel, SurfaceMode, TimelineGroupOffsets,
     ViewSnapshot,
@@ -62,7 +64,6 @@ impl QollectPresenter {
             revision: state.revision,
             language: state.language.clone(),
             surface_mode: state.surface_mode,
-            density: state.density,
             is_panel_visible: state.is_panel_visible,
             active_filter: state.active_filter().clone(),
             available_tags: state.available_tags.clone(),
@@ -80,6 +81,7 @@ impl QollectPresenter {
             data_cleared_seq: state.data_cleared_seq,
             single_click_paste: state.single_click_paste,
             glass_opacity_pct: state.glass_opacity_pct,
+            ui_scale_pct: state.ui_scale_pct,
             last_error: state.last_error.clone(),
         });
 
@@ -94,7 +96,6 @@ impl QollectPresenter {
             || prev.cards.len() != state.raw_items.len()
             || prev.is_panel_visible != state.is_panel_visible
             || prev.surface_mode != state.surface_mode
-            || prev.density != state.density
         {
             self.publish_snapshot(state).await;
             return;
@@ -109,7 +110,6 @@ impl QollectPresenter {
             revision: state.revision,
             language: prev.language.clone(),
             surface_mode: prev.surface_mode,
-            density: prev.density,
             is_panel_visible: prev.is_panel_visible,
             active_filter: prev.active_filter.clone(),
             available_tags: prev.available_tags.clone(),
@@ -127,6 +127,7 @@ impl QollectPresenter {
             data_cleared_seq: state.data_cleared_seq,
             single_click_paste: state.single_click_paste,
             glass_opacity_pct: state.glass_opacity_pct,
+            ui_scale_pct: state.ui_scale_pct,
             last_error: state.last_error.clone(),
         });
         let _ = self.snapshot_tx.send_replace(snapshot);
@@ -414,6 +415,7 @@ pub(super) fn project_preview_model(
     now_secs: i64,
     requested_transform: Option<TransformRuleId>,
     file_entries: Vec<FileEntryPreview>,
+    probed_image_meta: Option<ImageFileMeta>,
 ) -> PreviewViewModel {
     let raw_body = item.content.as_deref().unwrap_or_default();
     let (body_text, is_render_truncated) = truncate_for_preview_render(raw_body);
@@ -427,8 +429,23 @@ pub(super) fn project_preview_model(
     let (raw_image_path, thumbnail_path) =
         extract_image_paths(item.image_paths.as_deref(), image_dir);
 
+    let image_meta = probed_image_meta.or_else(|| {
+        (item.type_ == "file" && file_entries.len() == 1)
+            .then(|| file_entries[0].image_meta.clone())
+            .flatten()
+    });
     let color_swatch = if item.type_ == "text" {
         parse_color_swatch(raw_body)
+    } else {
+        None
+    };
+    let url_detail = if item.type_ == "link" {
+        parse_url_preview_detail(raw_body, &window_title)
+    } else {
+        None
+    };
+    let timestamp_detail = if item.type_ == "text" && color_swatch.is_none() {
+        parse_timestamp_preview_detail(raw_body, now_secs, Locale::from_tag(language))
     } else {
         None
     };
@@ -482,7 +499,10 @@ pub(super) fn project_preview_model(
         source_url,
         raw_image_path,
         thumbnail_path,
+        image_meta,
         color_swatch,
+        url_detail,
+        timestamp_detail,
         quick_entities,
         available_transforms,
         active_transform_id,

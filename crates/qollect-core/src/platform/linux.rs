@@ -112,7 +112,9 @@ fn spawn_clipboard_worker() -> Result<mpsc::Sender<ClipboardOp>, ClipboardError>
                     }
                 }
 
-                let cb = clipboard.as_mut().expect("clipboard initialized");
+                let Some(cb) = clipboard.as_mut() else {
+                    continue;
+                };
                 match op {
                     ClipboardOp::Read(reply) => {
                         let res = read_from_clipboard(cb);
@@ -179,10 +181,13 @@ fn dispatch_op<T>(
 
     let sender = {
         let mut guard = worker_tx.lock();
-        if guard.is_none() {
-            *guard = Some(spawn_clipboard_worker()?);
+        if let Some(tx) = guard.as_ref() {
+            tx.clone()
+        } else {
+            let tx = spawn_clipboard_worker()?;
+            *guard = Some(tx.clone());
+            tx
         }
-        guard.as_ref().expect("worker sender initialized").clone()
     };
 
     if sender.send(op).is_err() {

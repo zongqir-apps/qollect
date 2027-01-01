@@ -20,7 +20,7 @@ use crate::error::PresenterResult;
 use crate::i18n::Locale;
 use crate::model::{
     PasteQueueMode, StreamFilterState, SurfaceMode, UiLayoutPrefs, ViewSnapshot,
-    WindowDensity, DEFAULT_PAGE_SIZE, UI_PREFS_CONFIG_KEY,
+    DEFAULT_PAGE_SIZE, UI_PREFS_CONFIG_KEY,
 };
 use crate::ports::{
     DEEP_IDLE_MEMORY_TRIM_DELAY, IDLE_MEMORY_TRIM_DELAY, NoopSystemIntegrationPort,
@@ -61,8 +61,8 @@ pub(super) struct PresenterState {
     pub(super) auto_paste_enabled: bool,
     pub(super) single_click_paste: bool,
     pub(super) glass_opacity_pct: Option<u8>,
+    pub(super) ui_scale_pct: u8,
     pub(super) surface_mode: SurfaceMode,
-    pub(super) density: WindowDensity,
     pub(super) is_panel_visible: bool,
     pub(super) preview_open: bool,
     pub(super) dirty_while_hidden: bool,
@@ -87,6 +87,7 @@ pub(super) struct PresenterState {
     pub(super) last_error: Option<String>,
     pub(super) cached_full_focused: Option<ClipboardItem>,
     pub(super) cached_file_entries: Option<(String, Vec<FileEntryPreview>)>,
+    pub(super) cached_image_meta: Option<(String, Option<qollect_core::core::safe_open::ImageFileMeta>)>,
     pub(super) active_preview_transform: Option<(String, TransformRuleId)>,
     pub(super) session_unfavorited_ids: Vec<(String, usize)>,
 }
@@ -99,8 +100,8 @@ impl Default for PresenterState {
             auto_paste_enabled: true,
             single_click_paste: false,
             glass_opacity_pct: None,
+            ui_scale_pct: crate::model::DEFAULT_UI_SCALE_PCT,
             surface_mode: SurfaceMode::History,
-            density: WindowDensity::Normal,
             is_panel_visible: false,
             preview_open: false,
             dirty_while_hidden: false,
@@ -125,6 +126,7 @@ impl Default for PresenterState {
             last_error: None,
             cached_full_focused: None,
             cached_file_entries: None,
+            cached_image_meta: None,
             active_preview_transform: None,
             session_unfavorited_ids: Vec::new(),
         }
@@ -152,6 +154,7 @@ pub(super) fn reset_on_panel_hidden(state: &mut PresenterState) {
     state.is_panel_visible = false;
     state.cached_full_focused = None;
     state.cached_file_entries = None;
+    state.cached_image_meta = None;
     state.active_preview_transform = None;
     state.session_unfavorited_ids.clear();
     if state.queue_mode == PasteQueueMode::Off {
@@ -326,6 +329,7 @@ impl QollectPresenter {
     pub(super) fn apply_hud_position_mode(&self, mode: &str) {
         let normalized = match mode.trim() {
             "cursor" => "cursor",
+            "caret" => "caret",
             "last" => "last",
             _ => "center",
         };
@@ -359,13 +363,27 @@ impl QollectPresenter {
         }
     }
 
+    pub async fn set_ui_scale_pct_live(&self, raw_pct: u8) -> u8 {
+        let pct = crate::model::normalize_ui_scale_pct(raw_pct);
+        let (prefs_snap, seq) = self.mutate_ui_prefs(|p| {
+            p.ui_scale_pct = Some(pct);
+        });
+        self.save_ui_prefs_now(&prefs_snap, seq).await;
+        let mut state = self.state.lock().await;
+        if state.ui_scale_pct != pct {
+            state.ui_scale_pct = pct;
+            self.publish_snapshot(&mut state).await;
+        }
+        pct
+    }
+
     /// Cancel any pending staged idle memory trim (invoked whenever HUD becomes visible).
     pub fn cancel_idle_memory_trim(&self) {
         self.idle_trim_generation.fetch_add(1, Ordering::SeqCst);
         self.idle_trim_visible.store(true, Ordering::SeqCst);
     }
 
-    /// Arm staged idle memory trim (`120s -> 600s -> 3600s`) using the injected [`SystemIntegrationPort`].
+    /// Arm staged idle memory trim (`15s -> 60s -> 3600s`) using the injected [`SystemIntegrationPort`].
     pub fn arm_idle_memory_trim(&self) {
         self.idle_trim_visible.store(false, Ordering::SeqCst);
         let target_gen = self.idle_trim_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -514,7 +532,6 @@ impl QollectPresenter {
             | PresenterAction::RefreshFromCore
             | PresenterAction::SetPanelVisible(_)
             | PresenterAction::SetPreviewOpen(_)
-            | PresenterAction::SetWindowDensity(_)
             | PresenterAction::ToggleSurfaceMode
             | PresenterAction::SetSurfaceMode(_)
             | PresenterAction::MoveFocusDown

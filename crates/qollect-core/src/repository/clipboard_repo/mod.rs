@@ -144,14 +144,14 @@ impl ClipboardRepository {
             .busy_timeout(Duration::from_secs(5))
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .pragma("cache_size", "-2000")
+            .pragma("cache_size", "-1500")
             .pragma("temp_store", "MEMORY")
-            .pragma("mmap_size", "4194304");
+            .pragma("mmap_size", "0");
 
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(2)
-            .idle_timeout(Some(Duration::from_secs(45)))
+            .idle_timeout(Some(Duration::from_secs(30)))
             .connect_with(options)
             .await?;
 

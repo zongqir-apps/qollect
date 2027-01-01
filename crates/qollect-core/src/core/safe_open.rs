@@ -347,6 +347,14 @@ pub fn reveal_path_in_explorer(path: &Path) -> Result<(), String> {
 }
 
 /// Safe metadata & bounded 4KB UTF-8 text preview for file clipboard items (blocks UNC paths).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImageFileMeta {
+    pub width: u32,
+    pub height: u32,
+    pub file_size_bytes: u64,
+    pub format_label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntryPreview {
     pub path: String,
@@ -356,6 +364,80 @@ pub struct FileEntryPreview {
     pub is_dir: bool,
     pub size_bytes: u64,
     pub text_snippet: Option<String>,
+    pub image_meta: Option<ImageFileMeta>,
+}
+
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 32_768;
+
+fn is_previewable_image_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+    )
+}
+
+fn image_format_label(fmt: Option<image::ImageFormat>, path: &Path) -> String {
+    if let Some(f) = fmt {
+        let label = match f {
+            image::ImageFormat::Png => "PNG",
+            image::ImageFormat::Jpeg => "JPEG",
+            image::ImageFormat::WebP => "WEBP",
+            image::ImageFormat::Gif => "GIF",
+            image::ImageFormat::Bmp => "BMP",
+            image::ImageFormat::Ico => "ICO",
+            image::ImageFormat::Tiff => "TIFF",
+            _ => "",
+        };
+        if !label.is_empty() {
+            return label.to_string();
+        }
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "IMG".to_string())
+}
+
+fn probe_canonical_image_meta(canonical: &Path, size_bytes: u64) -> Option<ImageFileMeta> {
+    if size_bytes == 0 || size_bytes > MAX_PREVIEW_IMAGE_BYTES {
+        return None;
+    }
+    let reader = image::ImageReader::open(canonical)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let format_label = image_format_label(reader.format(), canonical);
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_PREVIEW_IMAGE_DIMENSION
+        || height > MAX_PREVIEW_IMAGE_DIMENSION
+    {
+        return None;
+    }
+    Some(ImageFileMeta {
+        width,
+        height,
+        file_size_bytes: size_bytes,
+        format_label,
+    })
+}
+
+/// Header-only, zero-pixel-decode image metadata probe (dimensions, byte size, format).
+/// Rejects UNC/network paths to avoid UI/background stalls on unreachable shares.
+pub fn probe_image_file_meta(raw_path: &str) -> Option<ImageFileMeta> {
+    let clean = raw_path.trim().trim_matches('"');
+    if clean.is_empty() {
+        return None;
+    }
+    let canonical = canonicalize_non_unc_path(clean).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    probe_canonical_image_meta(&canonical, meta.len())
 }
 
 fn is_previewable_text_extension(ext: &str) -> bool {
@@ -557,6 +639,7 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                     is_dir: false,
                     size_bytes: 0,
                     text_snippet: None,
+                    image_meta: None,
                 };
             };
 
@@ -564,14 +647,11 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                 Ok(meta) => {
                     let is_dir = meta.is_dir();
                     let size_bytes = if is_dir { 0 } else { meta.len() };
-                    let text_snippet = if allow_text_snippet
-                        && !is_dir
-                        && size_bytes > 0
-                        && !is_sensitive_app_data_path(&canonical)
-                        && canonical
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(is_previewable_text_extension)
+                    let ext = canonical.extension().and_then(|e| e.to_str());
+                    let is_safe_single =
+                        allow_text_snippet && !is_dir && size_bytes > 0 && !is_sensitive_app_data_path(&canonical);
+                    let text_snippet = if is_safe_single
+                        && ext.is_some_and(is_previewable_text_extension)
                     {
                         std::fs::File::open(&canonical).ok().and_then(|mut f| {
                             let mut buf = vec![0u8; (size_bytes as usize).min(4096)];
@@ -579,6 +659,13 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                             buf.truncate(n);
                             decode_text_preview_snippet(&buf)
                         })
+                    } else {
+                        None
+                    };
+                    let image_meta = if is_safe_single
+                        && ext.is_some_and(is_previewable_image_extension)
+                    {
+                        probe_canonical_image_meta(&canonical, size_bytes)
                     } else {
                         None
                     };
@@ -590,6 +677,7 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                         is_dir,
                         size_bytes,
                         text_snippet,
+                        image_meta,
                     }
                 }
                 Err(_) => FileEntryPreview {
@@ -600,6 +688,7 @@ pub fn inspect_file_entries(raw_paths: &str) -> Vec<FileEntryPreview> {
                     is_dir: false,
                     size_bytes: 0,
                     text_snippet: None,
+                    image_meta: None,
                 },
             }
         })
@@ -744,5 +833,50 @@ mod tests {
             decode_text_preview_snippet(&utf8_split).as_deref(),
             Some("中文截断测试")
         );
+    }
+
+    #[test]
+    fn probe_image_file_meta_reads_png_header_and_single_file_preview_populates_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "qollect-img-probe-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("sample.png");
+        let img = image::RgbaImage::from_pixel(32, 18, image::Rgba([0x10, 0x80, 0xFF, 0xFF]));
+        img.save(&img_path).unwrap();
+
+        let meta = probe_image_file_meta(img_path.to_str().unwrap()).expect("png header meta");
+        assert_eq!(meta.width, 32);
+        assert_eq!(meta.height, 18);
+        assert_eq!(meta.format_label, "PNG");
+        assert!(meta.file_size_bytes > 0);
+
+        // Single image file entry carries image_meta without text_snippet.
+        let single = inspect_file_entries(img_path.to_str().unwrap());
+        assert_eq!(single.len(), 1);
+        assert!(single[0].exists);
+        assert_eq!(single[0].image_meta, Some(meta.clone()));
+        assert!(single[0].text_snippet.is_none());
+
+        // Multi-file selection skips single-file image probing to keep list fast.
+        let second_path = dir.join("second.png");
+        std::fs::copy(&img_path, &second_path).unwrap();
+        let multi = inspect_file_entries(&format!(
+            "{}\n{}",
+            img_path.display(),
+            second_path.display()
+        ));
+        assert_eq!(multi.len(), 2);
+        assert!(multi[0].image_meta.is_none());
+        assert!(multi[1].image_meta.is_none());
+
+        // Non-image / missing paths return None cleanly.
+        let txt_path = dir.join("note.txt");
+        std::fs::write(&txt_path, "hello").unwrap();
+        assert!(probe_image_file_meta(txt_path.to_str().unwrap()).is_none());
+        assert!(probe_image_file_meta(dir.join("missing.png").to_str().unwrap()).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

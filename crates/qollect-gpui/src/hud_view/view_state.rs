@@ -91,10 +91,8 @@ impl SearchBarState {
 pub(crate) struct StreamViewportState {
     pub(super) scroll_handle: VirtualListScrollHandle,
     pub(super) cached_item_sizes: Rc<Vec<Size<Pixels>>>,
-    pub(super) cached_sizes_key: (u64, Option<String>, bool, bool),
-    pub(super) hovered_card_id: Option<Arc<str>>,
-    pub(super) peek_card_id: Option<Arc<str>>,
-    pub(super) peek_anchor_top: bool,
+    pub(super) cached_sizes_key: (u64, Option<String>, bool, bool, u8),
+    pub(crate) hovered_card_id: Option<Arc<str>>,
     pub(super) middle_down: Option<(String, Point<Pixels>)>,
     pub(super) scrolled_past_top: bool,
     pub(super) auto_load_pending_for_len: Option<usize>,
@@ -105,10 +103,8 @@ impl StreamViewportState {
         Self {
             scroll_handle: VirtualListScrollHandle::new(),
             cached_item_sizes: Rc::new(Vec::new()),
-            cached_sizes_key: (u64::MAX, None, false, false),
+            cached_sizes_key: (u64::MAX, None, false, false, 0),
             hovered_card_id: None,
-            peek_card_id: None,
-            peek_anchor_top: false,
             middle_down: None,
             scrolled_past_top: false,
             auto_load_pending_for_len: None,
@@ -122,14 +118,12 @@ impl StreamViewportState {
 
     pub(super) fn reset_on_surface_change(&mut self) {
         self.hovered_card_id = None;
-        self.peek_card_id = None;
         self.auto_load_pending_for_len = None;
         self.scroll_to_top();
     }
 
     pub(super) fn clear_pointer_state(&mut self) {
         self.hovered_card_id = None;
-        self.peek_card_id = None;
         self.middle_down = None;
     }
 }

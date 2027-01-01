@@ -22,6 +22,7 @@ use crate::keymap::register_hud_keybindings;
 
 mod firewall;
 mod hud;
+mod preview_cards;
 mod theme_and_settings;
 
 pub(super) const REAL_32X32_PNG: &[u8] = &[
@@ -93,6 +94,7 @@ pub(super) struct RecordingShellHost {
     auto_paste_count: AtomicUsize,
     events: Mutex<Vec<&'static str>>,
     native_resizes: Mutex<Vec<(f32, f32)>>,
+    target_sizes: Mutex<Vec<(f32, f32)>>,
     native_resize_hook: Mutex<Option<Box<dyn Fn(f32, f32) + Send + Sync>>>,
 }
 
@@ -103,7 +105,8 @@ impl Default for RecordingShellHost {
             exit_requested: AtomicBool::new(false), native_resize_enabled: AtomicBool::new(false),
             show_count: AtomicUsize::new(0), hide_count: AtomicUsize::new(0),
             auto_paste_count: AtomicUsize::new(0), events: Mutex::new(Vec::new()),
-            native_resizes: Mutex::new(Vec::new()), native_resize_hook: Mutex::new(None),
+            native_resizes: Mutex::new(Vec::new()), target_sizes: Mutex::new(Vec::new()),
+            native_resize_hook: Mutex::new(None),
         }
     }
 }
@@ -120,6 +123,9 @@ impl RecordingShellHost {
     }
     pub(super) fn native_resizes(&self) -> Vec<(f32, f32)> {
         self.native_resizes.lock().clone()
+    }
+    pub(super) fn target_sizes(&self) -> Vec<(f32, f32)> {
+        self.target_sizes.lock().clone()
     }
     pub(super) fn show_count(&self) -> usize { self.show_count.load(Ordering::SeqCst) }
     pub(super) fn hide_count(&self) -> usize { self.hide_count.load(Ordering::SeqCst) }
@@ -145,6 +151,9 @@ impl HudShellHost for RecordingShellHost {
     }
     fn set_always_on_top(&self, on: bool) { self.always_on_top.store(on, Ordering::SeqCst); }
     fn is_always_on_top(&self) -> bool { self.always_on_top.load(Ordering::SeqCst) }
+    fn update_target_logical_size(&self, logical_w: f32, logical_h: f32) {
+        self.target_sizes.lock().push((logical_w, logical_h));
+    }
     fn supports_native_resize(&self) -> bool { self.native_resize_enabled.load(Ordering::SeqCst) }
     fn resize_and_clamp_native(&self, logical_w: f32, logical_h: f32) -> bool {
         if !self.native_resize_enabled.load(Ordering::SeqCst) {

@@ -1,32 +1,46 @@
 #[cfg(target_os = "windows")]
 use super::geometry::{
     choose_window_position_centered_upper, choose_window_position_clamped,
-    choose_window_position_near_cursor, compute_clamped_physical_popup_size, overlap_area,
-    HudPositionMode,
+    choose_window_position_near_caret, choose_window_position_near_cursor,
+    compute_clamped_physical_popup_size, hud_shadow_pad_phys, outer_to_visual_origin,
+    overlap_area, visual_to_outer_frame, HudPositionMode,
 };
 #[cfg(target_os = "windows")]
 use super::wndproc_guard::{cancel_and_detach_win32_ime, drain_pending_char_and_ime_messages};
 
-/// Convert desired physical client/viewport size to outer Win32 `WindowRect` size by adding
-/// the invisible `WS_THICKFRAME` border offset (`GetWindowRect - GetClientRect`, e.g. `16x8` at 96 DPI).
-/// Without this compensation, passing logical client sizes directly to `SetWindowPos` shrinks
-/// the viewport on every wake and ratchets persisted `normal_width`/`normal_height` down to minimum.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(super) fn client_to_outer_size(
-    client_w: i32,
-    client_h: i32,
-    border_w: i32,
-    border_h: i32,
-    work_w: i32,
-    work_h: i32,
-) -> (i32, i32) {
-    let bw = border_w.clamp(0, 64);
-    let bh = border_h.clamp(0, 64);
-    let outer_w = client_w.saturating_add(bw);
-    let outer_h = client_h.saturating_add(bh);
-    let max_w = if work_w > 0 { work_w.saturating_add(bw) } else { outer_w };
-    let max_h = if work_h > 0 { work_h.saturating_add(bh) } else { outer_h };
-    (outer_w.min(max_w).max(1), outer_h.min(max_h).max(1))
+/// Win32 extended styles controlling Taskbar / Alt+Tab visibility for the transient PopUp HUD.
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
+pub(super) const WIN32_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
+pub(super) const WIN32_WS_EX_APPWINDOW: u32 = 0x0004_0000;
+
+/// Compute the HUD extended window style for `WindowKind::PopUp` + `DWMNCRP_DISABLED`:
+/// sets `WS_EX_TOOLWINDOW` and clears `WS_EX_APPWINDOW` so the transient HUD stays out of
+/// Windows Taskbar and Alt+Tab without needing a hidden Owner window hack (DWM rounding is
+/// disabled so `WS_EX_TOOLWINDOW` causes zero 4px corner downgrade or `#C75050` close button).
+#[cfg_attr(all(not(target_os = "windows"), not(test)), allow(dead_code))]
+pub(super) fn compute_hud_popup_ex_style(current_ex_style: u32) -> u32 {
+    (current_ex_style | WIN32_WS_EX_TOOLWINDOW) & !WIN32_WS_EX_APPWINDOW
+}
+
+/// Ensure the transient PopUp HUD stays hidden from Taskbar & Alt+Tab (`WS_EX_TOOLWINDOW`,
+/// `!WS_EX_APPWINDOW`). Idempotent zero-cost early return once compliant.
+#[cfg(target_os = "windows")]
+pub(super) unsafe fn ensure_hud_popup_ex_style(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+
+    debug_assert_eq!(WIN32_WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW.0);
+    debug_assert_eq!(WIN32_WS_EX_APPWINDOW, WS_EX_APPWINDOW.0);
+
+    let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let target_ex = compute_hud_popup_ex_style(current_ex);
+    if current_ex == target_ex {
+        return false;
+    }
+    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex as isize);
+    true
 }
 
 /// Compute a resize origin that preserves the window's visual center while clamping inside work area.
@@ -50,24 +64,6 @@ pub(super) fn centered_resize_origin(
     (
         target_left.clamp(work_left, max_x),
         target_top.clamp(work_top, max_y),
-    )
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn measure_window_border_offset(hwnd: windows::Win32::Foundation::HWND) -> (i32, i32) {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
-
-    let (mut wr, mut cr) = (RECT::default(), RECT::default());
-    if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
-        return (0, 0);
-    }
-    if cr.right <= cr.left || cr.bottom <= cr.top {
-        return (0, 0);
-    }
-    (
-        ((wr.right - wr.left) - (cr.right - cr.left)).clamp(0, 64),
-        ((wr.bottom - wr.top) - (cr.bottom - cr.top)).clamp(0, 64),
     )
 }
 
@@ -239,6 +235,57 @@ unsafe fn resolve_target_monitor(
     MonitorFromWindow(hud_hwnd, MONITOR_DEFAULTTONEAREST)
 }
 
+/// Best-effort Win32 screen-space text caret probe (`GetGUIThreadInfo` + `ClientToScreen`).
+/// Returns `Some((left, top, bottom))` when the foreground window reports a valid native caret.
+#[cfg(target_os = "windows")]
+unsafe fn resolve_foreground_caret_screen_rect(
+    self_hwnd: windows::Win32::Foundation::HWND,
+) -> Option<(i32, i32, i32)> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || fg == self_hwnd {
+        return None;
+    }
+    let tid = GetWindowThreadProcessId(fg, None);
+    if tid == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if GetGUIThreadInfo(tid, &mut info).is_err() || info.hwndCaret.0.is_null() {
+        return None;
+    }
+    let rc = info.rcCaret;
+    if rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0 {
+        return None;
+    }
+    let mut top_left = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
+    let mut bottom_left = POINT {
+        x: rc.left,
+        y: rc.bottom.max(rc.top.saturating_add(16)),
+    };
+    if !ClientToScreen(info.hwndCaret, &mut top_left).as_bool()
+        || !ClientToScreen(info.hwndCaret, &mut bottom_left).as_bool()
+    {
+        return None;
+    }
+    if top_left.x <= -20_000 || top_left.y <= -20_000 {
+        return None;
+    }
+    Some((top_left.x, top_left.y, bottom_left.y))
+}
+
 /// Convert logical DIP dimensions to physical pixels for the resolved target monitor,
 /// position the HUD horizontally centered and slightly above center (32% of free height)
 /// within that monitor's work area, and bring it to foreground directly on the UI thread
@@ -262,8 +309,8 @@ pub fn show_win32_hwnd_centered_with_topmost(
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
         IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
-        HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_RESTORE,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_RESTORE,
     };
 
     if raw_hwnd == 0 {
@@ -271,14 +318,36 @@ pub fn show_win32_hwnd_centered_with_topmost(
     }
     let hwnd = HWND(raw_hwnd as *mut _);
     unsafe {
+        super::wndproc_guard::enforce_hud_window_chrome(hwnd, None);
         let was_visible = IsWindowVisible(hwnd).as_bool();
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
 
         let pos_mode = super::hud_position_mode();
+        let caret_rect = if pos_mode == HudPositionMode::Caret {
+            resolve_foreground_caret_screen_rect(hwnd)
+        } else {
+            None
+        };
         let target_monitor = match pos_mode {
             HudPositionMode::Cursor => resolve_target_monitor(hwnd, false),
+            HudPositionMode::Caret => {
+                if let Some((cx, cy, _)) = caret_rect {
+                    let pt = windows::Win32::Foundation::POINT { x: cx, y: cy };
+                    let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                        pt,
+                        MONITOR_DEFAULTTONEAREST,
+                    );
+                    if !mon.is_invalid() {
+                        mon
+                    } else {
+                        resolve_target_monitor(hwnd, false)
+                    }
+                } else {
+                    resolve_target_monitor(hwnd, false)
+                }
+            }
             HudPositionMode::Last => {
                 if let Some((lx, ly)) = super::last_hud_position() {
                     let pt = windows::Win32::Foundation::POINT { x: lx + 16, y: ly + 16 };
@@ -350,45 +419,65 @@ pub fn show_win32_hwnd_centered_with_topmost(
             );
         }
 
-        // Stage 2: Re-read settled target DPI, compute clamped physical popup size within
-        // the monitor work area, center horizontally and slightly above center vertically,
-        // and perform the single final show.
+        // Stage 2: Re-read settled target DPI, compute clamped physical visual card size within
+        // the monitor work area, place visual card according to `hud_position_mode`, then expand
+        // by `shadow_pad` on all 4 sides for the outer transparent PopUp HWND.
         let final_dpi = resolve_monitor_dpi(target_monitor)
             .unwrap_or_else(|| GetDpiForWindow(hwnd).max(96));
         let scale = (final_dpi as f32 / 96.0).clamp(1.0, 4.0);
-        let (client_w, client_h) =
+        let (vis_w, vis_h) =
             compute_clamped_physical_popup_size(logical_w, logical_h, scale, scr_w, scr_h);
-        let (border_w, border_h) = measure_window_border_offset(hwnd);
-        let (phys_w, phys_h) =
-            client_to_outer_size(client_w, client_h, border_w, border_h, scr_w, scr_h);
+        let shadow_pad = hud_shadow_pad_phys(scale);
 
-        let (x, y) = match pos_mode {
+        let (vis_x, vis_y) = match pos_mode {
             HudPositionMode::Cursor => {
                 let mut cursor = windows::Win32::Foundation::POINT { x: 0, y: 0 };
                 if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor).is_ok() {
                     choose_window_position_near_cursor(
-                        cursor.x, cursor.y, phys_w, phys_h, scr_x, scr_y, scr_w, scr_h,
+                        cursor.x, cursor.y, vis_w, vis_h, scr_x, scr_y, scr_w, scr_h,
                     )
                 } else {
-                    choose_window_position_centered_upper(phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                    choose_window_position_centered_upper(vis_w, vis_h, scr_x, scr_y, scr_w, scr_h)
+                }
+            }
+            HudPositionMode::Caret => {
+                if let Some((cx, ctop, cbottom)) = caret_rect {
+                    choose_window_position_near_caret(
+                        cx, ctop, cbottom, vis_w, vis_h, scr_x, scr_y, scr_w, scr_h,
+                    )
+                } else {
+                    let mut cursor = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor).is_ok() {
+                        choose_window_position_near_cursor(
+                            cursor.x, cursor.y, vis_w, vis_h, scr_x, scr_y, scr_w, scr_h,
+                        )
+                    } else {
+                        choose_window_position_centered_upper(
+                            vis_w, vis_h, scr_x, scr_y, scr_w, scr_h,
+                        )
+                    }
                 }
             }
             HudPositionMode::Last => {
                 if let Some((lx, ly)) = super::last_hud_position() {
-                    choose_window_position_clamped(lx, ly, phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                    choose_window_position_clamped(lx, ly, vis_w, vis_h, scr_x, scr_y, scr_w, scr_h)
                 } else {
-                    choose_window_position_centered_upper(phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                    choose_window_position_centered_upper(vis_w, vis_h, scr_x, scr_y, scr_w, scr_h)
                 }
             }
             HudPositionMode::Center => {
-                choose_window_position_centered_upper(phys_w, phys_h, scr_x, scr_y, scr_w, scr_h)
+                choose_window_position_centered_upper(vis_w, vis_h, scr_x, scr_y, scr_w, scr_h)
             }
         };
 
+        let (x, y, phys_w, phys_h) = visual_to_outer_frame(vis_x, vis_y, vis_w, vis_h, shadow_pad);
+
+        // `WindowKind::PopUp` starts with `WS_EX_TOPMOST`; pass `HWND_NOTOPMOST` when unpinned so
+        // the HUD cleanly drops topmost z-order instead of remaining stuck above normal apps.
         let z_order = if always_on_top {
             HWND_TOPMOST
         } else {
-            HWND_TOP
+            HWND_NOTOPMOST
         };
         let _ = SetWindowPos(
             hwnd,
@@ -482,25 +571,28 @@ pub fn clamp_win32_hwnd_to_work_area(raw_hwnd: usize, logical_w: i32, logical_h:
         let scale = (GetDpiForWindow(hwnd).max(96) as f32 / 96.0).clamp(1.0, 4.0);
         let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
         let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
-        let (client_w, client_h) =
+        let (vis_w, vis_h) =
             compute_clamped_physical_popup_size(logical_w, logical_h, scale, work_w, work_h);
-        let (border_w, border_h) = measure_window_border_offset(hwnd);
-        let (phys_w, phys_h) =
-            client_to_outer_size(client_w, client_h, border_w, border_h, work_w, work_h);
+        let shadow_pad = hud_shadow_pad_phys(scale);
         let cur_w = wr.right - wr.left;
         let cur_h = wr.bottom - wr.top;
-        let (clamped_x, clamped_y) = centered_resize_origin(
-            wr.left,
-            wr.top,
-            cur_w,
-            cur_h,
-            phys_w,
-            phys_h,
+        let (cur_vis_x, cur_vis_y) = outer_to_visual_origin(wr.left, wr.top, shadow_pad);
+        let cur_vis_w = cur_w.saturating_sub(shadow_pad.saturating_mul(2)).max(1);
+        let cur_vis_h = cur_h.saturating_sub(shadow_pad.saturating_mul(2)).max(1);
+        let (clamped_vis_x, clamped_vis_y) = centered_resize_origin(
+            cur_vis_x,
+            cur_vis_y,
+            cur_vis_w,
+            cur_vis_h,
+            vis_w,
+            vis_h,
             mi.rcWork.left,
             mi.rcWork.top,
             mi.rcWork.right,
             mi.rcWork.bottom,
         );
+        let (clamped_x, clamped_y, phys_w, phys_h) =
+            visual_to_outer_frame(clamped_vis_x, clamped_vis_y, vis_w, vis_h, shadow_pad);
         if clamped_x != wr.left || clamped_y != wr.top || cur_w != phys_w || cur_h != phys_h {
             let _ = SetWindowPos(
                 hwnd,
@@ -529,6 +621,7 @@ pub fn hide_win32_hwnd(raw_hwnd: usize, synchronous_on_ui_thread: bool) {
     let hwnd = HWND(raw_hwnd as *mut _);
     unsafe {
         if synchronous_on_ui_thread {
+            super::resize_drag::finish_drag(hwnd, true);
             cancel_and_detach_win32_ime(hwnd);
             drain_pending_char_and_ime_messages(hwnd);
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -576,13 +669,12 @@ pub fn set_win32_hwnd_always_on_top(raw_hwnd: usize, always_on_top: bool) {
 #[cfg(not(target_os = "windows"))]
 pub fn set_win32_hwnd_always_on_top(_raw_hwnd: usize, _always_on_top: bool) {}
 
-/// Reclaim unused allocator & process heap memory without evicting hot working-set pages.
+/// Reclaim unused process heap memory without evicting hot working-set pages.
 #[cfg(target_os = "windows")]
 pub fn trim_process_heap() {
     use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 
     unsafe {
-        libmimalloc_sys::mi_collect(true);
         if let Ok(heap) = GetProcessHeap() {
             let _ = HeapCompact(heap, HEAP_FLAGS(0));
         }
@@ -615,14 +707,20 @@ pub fn trim_win32_working_set() {
 
 #[cfg(test)]
 mod tests {
-    use super::{centered_resize_origin, client_to_outer_size};
+    use super::{
+        centered_resize_origin, compute_hud_popup_ex_style, WIN32_WS_EX_APPWINDOW,
+        WIN32_WS_EX_TOOLWINDOW,
+    };
 
     #[test]
-    fn client_to_outer_size_compensates_thickframe_borders_and_clamps_bounds() {
-        assert_eq!(client_to_outer_size(420, 540, 16, 8, 1920, 1080), (436, 548));
-        assert_eq!(client_to_outer_size(300, 390, 16, 8, 1920, 1080), (316, 398));
-        assert_eq!(client_to_outer_size(420, 540, -10, 999, 1920, 1080), (420, 604));
-        assert_eq!(client_to_outer_size(420, 540, 16, 8, 400, 500), (416, 508));
+    fn hud_popup_ex_style_sets_toolwindow_and_clears_appwindow_idempotently() {
+        let top_noredir = 0x0020_0008_u32; // WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST
+        let dirty = top_noredir | WIN32_WS_EX_APPWINDOW;
+        let next = compute_hud_popup_ex_style(dirty);
+        assert_eq!(next & WIN32_WS_EX_TOOLWINDOW, WIN32_WS_EX_TOOLWINDOW);
+        assert_eq!(next & WIN32_WS_EX_APPWINDOW, 0);
+        assert_eq!(next & top_noredir, top_noredir);
+        assert_eq!(compute_hud_popup_ex_style(next), next);
     }
 
     #[test]

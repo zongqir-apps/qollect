@@ -256,7 +256,8 @@ fn clear_all_data_scrubs_ui_state_plaintext_and_preserves_layout_prefs() {
     let rt = ensure_rt();
     let settings = rig.presenter.settings();
     rig.presenter.update_ui_prefs_async(|prefs| {
-        prefs.density = crate::model::WindowDensity::Mini;
+        prefs.normal_width = Some(320.0);
+        prefs.normal_height = Some(420.0);
         prefs.glass_opacity = Some(0.82);
         prefs.recent_searches = vec!["secret keyword".to_string()];
         prefs.collection_recent_searches = vec!["fav secret".to_string()];
@@ -269,7 +270,8 @@ fn clear_all_data_scrubs_ui_state_plaintext_and_preserves_layout_prefs() {
     });
 
     let after = rig.presenter.load_ui_prefs();
-    assert_eq!(after.density, crate::model::WindowDensity::Mini);
+    assert_eq!(after.normal_width, Some(320.0));
+    assert_eq!(after.normal_height, Some(420.0));
     assert_eq!(after.glass_opacity, Some(0.82));
     assert!(after.recent_searches.is_empty());
     assert!(after.collection_recent_searches.is_empty());
@@ -627,4 +629,44 @@ fn load_snapshot_async_and_nondisplay_general_save_skips_stream_reload() {
     rt.block_on(settings.save_general_async(lang_change)).unwrap();
     assert!(rig.presenter.snapshot().revision > rev_before);
     assert_eq!(rig.presenter.snapshot().language, "en-US");
+}
+
+#[test]
+fn ui_scale_pct_normalizes_steps_persists_and_survives_clear_all_data() {
+    use crate::{DEFAULT_UI_SCALE_PCT, UI_SCALE_PRESETS, normalize_ui_scale_pct, step_ui_scale_pct};
+
+    assert_eq!(UI_SCALE_PRESETS, [90, 100, 115, 125, 135]);
+    assert_eq!(normalize_ui_scale_pct(0), 90);
+    assert_eq!(normalize_ui_scale_pct(90), 90);
+    assert_eq!(normalize_ui_scale_pct(95), 100);
+    assert_eq!(normalize_ui_scale_pct(108), 115);
+    assert_eq!(normalize_ui_scale_pct(120), 125);
+    assert_eq!(normalize_ui_scale_pct(130), 135);
+    assert_eq!(normalize_ui_scale_pct(250), 135);
+
+    assert_eq!(step_ui_scale_pct(90, -1), 90);
+    assert_eq!(step_ui_scale_pct(90, 1), 100);
+    assert_eq!(step_ui_scale_pct(100, 1), 115);
+    assert_eq!(step_ui_scale_pct(115, 1), 125);
+    assert_eq!(step_ui_scale_pct(125, 1), 135);
+    assert_eq!(step_ui_scale_pct(135, 1), 135);
+    assert_eq!(step_ui_scale_pct(135, -1), 125);
+
+    let rig = build_rig();
+    let rt = ensure_rt();
+    let settings = rig.presenter.settings();
+
+    assert_eq!(rig.presenter.snapshot().ui_scale_pct, DEFAULT_UI_SCALE_PCT);
+    let saved = rt.block_on(settings.set_ui_scale_pct_async(122));
+    assert_eq!(saved, 125);
+    assert_eq!(rig.presenter.snapshot().ui_scale_pct, 125);
+    assert_eq!(rig.presenter.load_ui_prefs().ui_scale_pct, Some(125));
+    assert_eq!(rt.block_on(settings.load_snapshot_async()).ui_scale_pct, 125);
+
+    rt.block_on(settings.clear_all_data_async()).unwrap();
+    assert_eq!(
+        rig.presenter.load_ui_prefs().ui_scale_pct,
+        Some(125),
+        "clearing clipboard data must preserve persisted UI scale preference"
+    );
 }

@@ -32,6 +32,7 @@ impl SettingsPresenter {
         port: Arc<dyn SystemIntegrationPort>,
         data_dir_display: String,
         presenter_opacity_pct: u8,
+        presenter_ui_scale_pct: u8,
     ) -> SettingsSnapshot {
         let port_for_auto = Arc::clone(&port);
         let (
@@ -68,10 +69,12 @@ impl SettingsPresenter {
         let collector = collector_res.unwrap_or_default();
         let share_relay = share_relay_res.unwrap_or_default();
         let glass_opacity_pct = presenter_opacity_pct;
+        let ui_scale_pct = presenter_ui_scale_pct;
         SettingsSnapshot {
             general: GeneralSettingsDto::from(general),
             autostart_actual,
             glass_opacity_pct,
+            ui_scale_pct,
             email,
             ai: AiSettingsDto::from_core(&ai),
             ocr: OcrSettingsDto::from(ocr),
@@ -90,24 +93,29 @@ impl SettingsPresenter {
         let mgr = Arc::clone(self.presenter.manager());
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
         let port = self.presenter.system_port();
-        let opacity_pct = self
-            .presenter
-            .load_ui_prefs()
+        let prefs = self.presenter.load_ui_prefs();
+        let opacity_pct = prefs
             .glass_opacity
             .map(|v| (v.clamp(0.40, 1.00) * 100.0).round() as u8)
             .unwrap_or(98);
+        let ui_scale_pct = prefs
+            .ui_scale_pct
+            .map(crate::model::normalize_ui_scale_pct)
+            .unwrap_or(crate::model::DEFAULT_UI_SCALE_PCT);
         let fallback_dir = data_dir_display.clone();
         qollect_core::async_rt::run_on_tokio(Self::load_snapshot_inner(
             mgr,
             port,
             data_dir_display,
             opacity_pct,
+            ui_scale_pct,
         ))
             .await
             .unwrap_or_else(|_| SettingsSnapshot {
                 general: GeneralSettingsDto::from(GeneralConfig::default()),
                 autostart_actual: false,
                 glass_opacity_pct: opacity_pct,
+                ui_scale_pct,
                 email: EmailRelayConfig::default().masked_for_client(),
                 ai: AiSettingsDto::from_core(&qollect_core::ai::AIConfig::default()),
                 ocr: OcrSettingsDto::from(OcrConfig::default()),
@@ -128,17 +136,21 @@ impl SettingsPresenter {
         let mgr = Arc::clone(self.presenter.manager());
         let data_dir_display = mgr.data_dir().to_string_lossy().to_string();
         let port = self.presenter.system_port();
-        let opacity_pct = self
-            .presenter
-            .load_ui_prefs()
+        let prefs = self.presenter.load_ui_prefs();
+        let opacity_pct = prefs
             .glass_opacity
             .map(|v| (v.clamp(0.40, 1.00) * 100.0).round() as u8)
             .unwrap_or(98);
+        let ui_scale_pct = prefs
+            .ui_scale_pct
+            .map(crate::model::normalize_ui_scale_pct)
+            .unwrap_or(crate::model::DEFAULT_UI_SCALE_PCT);
         qollect_core::async_rt::block_on(Self::load_snapshot_inner(
             mgr,
             port,
             data_dir_display,
             opacity_pct,
+            ui_scale_pct,
         ))
     }
 
@@ -153,6 +165,16 @@ impl SettingsPresenter {
             presenter.set_glass_opacity_live(opacity).await;
         })
         .await;
+    }
+
+    pub async fn set_ui_scale_pct_async(&self, pct: u8) -> u8 {
+        let presenter = Arc::clone(&self.presenter);
+        let norm = crate::model::normalize_ui_scale_pct(pct);
+        qollect_core::async_rt::run_on_tokio(async move {
+            presenter.set_ui_scale_pct_live(norm).await
+        })
+        .await
+        .unwrap_or(norm)
     }
 
     pub fn window_corner_radius_px(&self) -> f32 {

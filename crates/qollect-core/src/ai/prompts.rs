@@ -21,7 +21,17 @@ struct PromptConfig {
 
 // Lazy load system prompts
 static SYSTEM_PROMPTS: LazyLock<SystemPrompts> = LazyLock::new(|| {
-    serde_json::from_str(SYSTEM_PROMPTS_JSON).expect("Failed to parse system prompts JSON")
+    serde_json::from_str(SYSTEM_PROMPTS_JSON).unwrap_or_else(|err| {
+        eprintln!("[qollect-core] failed to parse embedded system prompts JSON: {err}");
+        SystemPrompts {
+            zh_cn: PromptConfig {
+                system_prompt: String::new(),
+            },
+            en_us: PromptConfig {
+                system_prompt: String::new(),
+            },
+        }
+    })
 });
 
 /// Get system prompt (by language)

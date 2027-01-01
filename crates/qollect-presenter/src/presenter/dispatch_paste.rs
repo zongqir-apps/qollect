@@ -181,16 +181,12 @@ impl QollectPresenter {
             }
 
             PresenterAction::ConfirmPaste { plain_text_only } => {
-                if state.queue_mode != PasteQueueMode::Off && !state.selected_ids.is_empty() {
-                    let next_id = match state.queue_mode {
-                        PasteQueueMode::Fifo => state.selected_ids[0].clone(),
-                        PasteQueueMode::Lifo => state
-                            .selected_ids
-                            .last()
-                            .expect("non-empty selected_ids")
-                            .clone(),
-                        PasteQueueMode::Off => unreachable!(),
-                    };
+                let queued_next_id = match state.queue_mode {
+                    PasteQueueMode::Fifo => state.selected_ids.first().cloned(),
+                    PasteQueueMode::Lifo => state.selected_ids.last().cloned(),
+                    PasteQueueMode::Off => None,
+                };
+                if let Some(next_id) = queued_next_id {
                     let item = self.resolve_full_item_by_id(&state, &next_id).await?;
                     self.write_item_to_clipboard(&item, plain_text_only, true)
                         .await?;

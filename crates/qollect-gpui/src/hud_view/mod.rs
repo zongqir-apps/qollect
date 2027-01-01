@@ -2,14 +2,14 @@ use std::{ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant
 use gpui_kit::base::{StyledExt as _, input::TextareaState, v_virtual_list};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::{Input, InputEvent, InputState}, v_flex};
 use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Role, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
-use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, WindowDensity, build_card_peek_content, extract_trailing_tag_prefix_with_known_tags, hud_text};
+use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, extract_trailing_tag_prefix_with_known_tags, hud_text};
 use crate::context_menu::{CardContextMenuState, ContextMenuCommand, render_card_context_menu};
 use crate::host::HudShellHost;
-use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_EMPTY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudClosePreview, HudConfirmMergePaste, HudConfirmPaste, HudConfirmPlainPaste, HudCopyOnly, HudCycleQueueMode, HudDeleteCard, HudFocusSearch, HudJumpLast7Days, HudJumpOlder, HudJumpToday, HudJumpYesterday, HudMoveDown, HudMoveFirst, HudMoveLast, HudMovePageDown, HudMovePageUp, HudMoveUp, HudOpenPreview, HudOpenSettings, HudQuickNote, HudQuickPaste1, HudQuickPaste2, HudQuickPaste3, HudQuickPaste4, HudQuickPaste5, HudQuickPaste6, HudQuickPaste7, HudQuickPaste8, HudQuickPaste9, HudQuickPlainPaste1, HudQuickPlainPaste2, HudQuickPlainPaste3, HudQuickPlainPaste4, HudQuickPlainPaste5, HudQuickPlainPaste6, HudQuickPlainPaste7, HudQuickPlainPaste8, HudQuickPlainPaste9, HudQuickTag, HudSaveQuickNote, HudSelectAllCards, HudSelectDown, HudSelectUp, HudSmartEscape, HudToggleDensity, HudToggleFavorite, HudTogglePreview, HudToggleShortcutHelp, HudToggleSurface};
+use crate::keymap::{HUD_KEY_CONTEXT, HUD_SEARCH_EMPTY_CONTEXT, HUD_SEARCH_SCOPE_CONTEXT, HudClosePreview, HudConfirmMergePaste, HudConfirmPaste, HudConfirmPlainPaste, HudCopyOnly, HudCycleQueueMode, HudDeleteCard, HudFocusSearch, HudJumpLast7Days, HudJumpOlder, HudJumpToday, HudJumpYesterday, HudMoveDown, HudMoveFirst, HudMoveLast, HudMovePageDown, HudMovePageUp, HudMoveUp, HudOpenPreview, HudOpenSettings, HudQuickNote, HudQuickPaste1, HudQuickPaste2, HudQuickPaste3, HudQuickPaste4, HudQuickPaste5, HudQuickPaste6, HudQuickPaste7, HudQuickPaste8, HudQuickPaste9, HudQuickPlainPaste1, HudQuickPlainPaste2, HudQuickPlainPaste3, HudQuickPlainPaste4, HudQuickPlainPaste5, HudQuickPlainPaste6, HudQuickPlainPaste7, HudQuickPlainPaste8, HudQuickPlainPaste9, HudQuickTag, HudSaveQuickNote, HudSelectAllCards, HudSelectDown, HudSelectUp, HudSmartEscape, HudToggleFavorite, HudTogglePreview, HudToggleShortcutHelp, HudToggleSurface, HudZoomIn, HudZoomOut, HudZoomReset};
 use crate::modals::{AiModalEvent, AiModalState, EmailModalEvent, EmailModalState, LightboxEvent, LightboxLocalOutcome, LightboxState, MultiSelectBarEvent, ShareModalEvent, ShareModalPhase, ShareModalState, TagFilterEvent, TagPickerEvent, TagPickerState, parse_display_tag, render_multi_select_bar, render_tag_filter_panel};
-use crate::preview::overlays::{CARD_PEEK_DELAY_MS, quick_transforms_for_card, render_date_group_header, render_docked_card_peek, render_highlighted_text, render_rich_card_body, render_swatch_chip};
+use crate::preview::overlays::{quick_transforms_for_card, render_date_group_header, render_highlighted_text, render_rich_card_body, render_swatch_chip};
 use crate::settings::SettingsRuntimeHandles;
-use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_CONTROL, TEXT_MICRO, anim_duration, lucide_icon, text_tooltip};
+use crate::theme::{ANIM_DRAWER_MS, ANIM_FAST_MS, ANIM_FLASH_MS, ANIM_NEW_CARD_MS, DEFAULT_GLASS_OPACITY, MacHudPalette, QuickNoteThemeId, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, TEXT_BODY, TEXT_CONTROL, TEXT_META, TEXT_MICRO, TEXT_SUBTITLE, anim_duration, lucide_icon, spx, text_tooltip};
 
 mod actions;
 mod chrome;
@@ -53,6 +53,11 @@ const MAX_HUD_CACHED_IMAGES: usize = 12;
 const COMPACT_WIDTH_THRESHOLD_PX: f32 = 380.0;
 const WAKE_TYPE_TO_SEARCH_GRACE: Duration = Duration::from_millis(45);
 pub(crate) const HIDDEN_IMAGE_CACHE_GRACE: Duration = Duration::from_secs(30);
+
+#[inline]
+pub(crate) fn is_compact_hud_width(viewport_w: f32, ui_scale: f32) -> bool {
+    (viewport_w / ui_scale.max(0.5)) < COMPACT_WIDTH_THRESHOLD_PX
+}
 
 pub(super) struct HudToastState {
     pub(super) message: SharedString,
@@ -104,6 +109,7 @@ impl QollectHudView {
     ) -> Self {
         let initial_snapshot = presenter.snapshot();
         crate::theme::set_reduced_motion(presenter.prefers_reduced_motion());
+        crate::theme::apply_ui_scale(initial_snapshot.ui_scale_pct, cx);
         let initial_locale = Locale::from_tag(&initial_snapshot.language);
         let placeholder = search_placeholder(initial_snapshot.surface_mode, initial_locale);
         let initial_query = initial_snapshot.active_filter.input_query.clone();
@@ -279,6 +285,10 @@ impl QollectHudView {
                 find_input: preview_find_input,
                 _find_sub: preview_find_sub,
                 find_idx: 0,
+                image_backdrop: crate::preview::ImageBackdropMode::Auto,
+                inline_copied_key: None,
+                inline_copied_seq: 0,
+                url_params_expanded_id: None,
             },
             search: SearchBarState::new(
                 search_input,
@@ -306,6 +316,7 @@ impl QollectHudView {
 
     pub fn mark_shown_now(&mut self) {
         self.last_shown_at = Instant::now();
+        self.ephemeral.wake_seq.bump();
     }
 
     /// Install non-pinned blur-auto-hide observer on real desktop windows.
@@ -406,17 +417,30 @@ impl QollectHudView {
         }
     }
 
+    fn handle_ui_zoom(&mut self, delta: Option<i8>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlays.modal.lightbox().is_some() {
+            let ev = match delta { Some(d) if d > 0 => LightboxEvent::ZoomIn, Some(d) if d < 0 => LightboxEvent::ZoomOut, _ => LightboxEvent::ZoomReset };
+            self.handle_lightbox_event(ev, window, cx);
+            return;
+        }
+        if self.has_active_modal() { return; }
+        let target = delta.map_or(qollect_presenter::DEFAULT_UI_SCALE_PCT, |d| qollect_presenter::step_ui_scale_pct(self.snapshot.ui_scale_pct, d));
+        self.show_toast(qollect_presenter::i18n::hud::ui_scale_toast(self.locale(), target), window, cx);
+        if target == self.snapshot.ui_scale_pct { return; }
+        crate::theme::apply_ui_scale(target, cx);
+        let presenter = Arc::clone(&self.presenter);
+        self.run_tokio_bg(window, cx, async move { presenter.set_ui_scale_pct_async(target).await }, |_, _, _, _| {});
+    }
+
 }
 
 impl Render for QollectHudView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MacHudPalette::resolve(cx.theme().is_dark(), self.glass_opacity);
-        let vp_w = f32::from(window.viewport_size().width);
-        let is_compact = if vp_w > 0.0 {
-            vp_w < COMPACT_WIDTH_THRESHOLD_PX
-        } else {
-            self.snapshot.density == WindowDensity::Mini
-        };
+        let scale = crate::theme::ui_scale_factor(self.snapshot.ui_scale_pct);
+        let shadow_pad = self.shell_host.transparent_shadow_pad_dip();
+        let vp_w = (f32::from(window.viewport_size().width) - shadow_pad * 2.0).max(0.0);
+        let is_compact = vp_w > 0.0 && is_compact_hud_width(vp_w, scale);
         self.sync_item_sizes_cache(is_compact);
         let show_drawer = self.preview.open && self.snapshot.preview.is_some();
         let os_r = self.presenter.window_corner_radius_px();
@@ -503,14 +527,9 @@ impl Render for QollectHudView {
             }))
             .on_action(cx.listener(|t, _: &HudSaveQuickNote, w, cx| t.submit_quick_note_modal(w, cx)))
             .on_action(cx.listener(|t, _: &HudDeleteCard, w, cx| { if !t.has_active_modal() { t.arm_or_confirm_delete(None, false, w, cx); } }))
-            .on_action(cx.listener(|t, _: &HudToggleDensity, w, cx| {
-                if t.has_active_modal() { return; }
-                let next = match t.snapshot.density {
-                    WindowDensity::Normal => WindowDensity::Mini,
-                    WindowDensity::Mini => WindowDensity::Normal,
-                };
-                t.dispatch_intent(PresenterAction::SetWindowDensity(next), w, cx);
-            }));
+            .on_action(cx.listener(|t, _: &HudZoomIn, w, cx| t.handle_ui_zoom(Some(1), w, cx)))
+            .on_action(cx.listener(|t, _: &HudZoomOut, w, cx| t.handle_ui_zoom(Some(-1), w, cx)))
+            .on_action(cx.listener(|t, _: &HudZoomReset, w, cx| t.handle_ui_zoom(None, w, cx)));
         macro_rules! bind_hud_actions { ($($a:ty => $act:expr),+ $(,)?) => { $(
             root = root.on_action(cx.listener(|t, _: &$a, w, cx| t.dispatch_if_no_modal($act, w, cx)));
         )+ }; }
@@ -557,7 +576,9 @@ impl Render for QollectHudView {
             (HudQuickPlainPaste4, 3, true), (HudQuickPlainPaste5, 4, true), (HudQuickPlainPaste6, 5, true),
             (HudQuickPlainPaste7, 6, true), (HudQuickPlainPaste8, 7, true), (HudQuickPlainPaste9, 8, true),
         );
-        root
+        let (wake_seq, wake_active) = (self.ephemeral.wake_seq.get(), self.ephemeral.wake_seq.get() > 0 && !crate::theme::is_reduced_motion());
+        let wake_anim = Animation::new(if wake_active { anim_duration(160) } else { Duration::from_millis(1) }).with_easing(ease_out_quint());
+        let card = root
             .on_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
                 if t.handle_overlay_key_down(ev, w, cx) { return; }
                 if t.has_active_modal() || t.search.focused || t.preview.find_open || t.last_shown_at.elapsed() < WAKE_TYPE_TO_SEARCH_GRACE { return; }
@@ -573,7 +594,8 @@ impl Render for QollectHudView {
                 t.dispatch_intent(PresenterAction::UpdateSearchInput(next), w, cx);
             }))
             .child(self.render_top_bar(is_compact, &palette, cx))
-            .child(div().flex_1().w_full().overflow_hidden().child(self.render_virtual_stream(is_compact, corner_r, &palette, cx)))
+            .child(div().flex_1().w_full().overflow_hidden().child(self.render_virtual_stream(is_compact, corner_r, &palette, cx))
+                .with_animation(("hud-wake-stream-anim", wake_seq), wake_anim, move |el, d| if wake_active { el.opacity(0.75 + 0.25 * d).pt(spx((1.0 - d) * 12.0)) } else { el }))
             .when(!self.snapshot.selected_ids.is_empty(), |root| {
                 let batch_key = format!("__batch_{}", self.snapshot.selected_ids.len());
                 let armed = self.ephemeral.pending_delete_id.as_deref() == Some(batch_key.as_str());
@@ -596,19 +618,25 @@ impl Render for QollectHudView {
                 }),
                 |root, overlay| root.child(self.render_docked_note_bar(overlay, is_compact, corner_r, &palette, cx)),
             )
-            .when(show_drawer, |root| {
-                let preview = self.snapshot.preview.as_ref().unwrap();
-                root.when(!is_compact && drawer_indent > 0.0, |r| {
-                    r.child(
-                        div().id("hud-preview-backdrop-strip").absolute().top(px(drawer_top)).bottom_0().left_0().w(px(drawer_indent))
-                            .rounded_bl(px(corner_r)).bg(palette.drawer_strip_scrim()).cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_preview_drawer(window, cx);
-                            })),
-                    )
-                })
-                .child(self.render_indented_preview_drawer(preview, is_compact, corner_r, &palette, window, cx))
-            })
+            .when_some(
+                if show_drawer {
+                    self.snapshot.preview.as_ref()
+                } else {
+                    None
+                },
+                |root, preview| {
+                    root.when(!is_compact && drawer_indent > 0.0, |r| {
+                        r.child(
+                            div().id("hud-preview-backdrop-strip").absolute().top(spx(drawer_top)).bottom_0().left_0().w(spx(drawer_indent))
+                                .rounded_bl(px(corner_r)).bg(palette.drawer_strip_scrim()).cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_preview_drawer(window, cx);
+                                })),
+                        )
+                    })
+                    .child(self.render_indented_preview_drawer(preview, is_compact, corner_r, &palette, window, cx))
+                },
+            )
             .when_some(self.render_active_modal(corner_r, &palette, window, cx), |root, el| root.child(el))
             .when_some(self.overlays.context_menu.as_ref(), |root, menu| {
                 let effective_sel = if self.snapshot.selected_ids.contains(&menu.item_id) { self.snapshot.selected_ids.len() } else { 0 };
@@ -638,15 +666,14 @@ impl Render for QollectHudView {
             .when(
                 self.stream.scrolled_past_top
                     && self.ephemeral.toast.is_none()
-                    && !(self.stream.peek_card_id.is_some() && !self.stream.peek_anchor_top)
                     && !self.snapshot.cards.is_empty()
                     && !show_drawer
                     && !self.has_blocking_modal(),
                 |root| {
                     let bottom_px = if self.snapshot.selected_ids.is_empty() { 14.0 } else { 52.0 };
                     root.child(
-                        div().id("btn-scroll-to-top").test_support().occlude().absolute().bottom(px(bottom_px)).right(px(14.))
-                            .w(px(32.)).h(px(32.)).rounded(px(RADIUS_PILL)).bg(palette.drawer_bg).border_1().border_color(palette.input_border)
+                        div().id("btn-scroll-to-top").test_support().occlude().absolute().bottom(spx(bottom_px)).right(spx(14.))
+                            .w(spx(32.)).h(spx(32.)).rounded(spx(RADIUS_PILL)).bg(palette.drawer_bg).border_1().border_color(palette.input_border)
                             .shadow(palette.drawer_shadows()).flex().items_center().justify_center().cursor_pointer().hover(|s| s.bg(palette.hover_pill_bg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|t, _, _, cx| {
@@ -662,16 +689,16 @@ impl Render for QollectHudView {
                 let toast_bg = palette.toast_bg(false);
                 let bottom_offset = if self.snapshot.selected_ids.is_empty() { 16.0 } else { 52.0 };
                 root.child(
-                    div().id("hud-toast-banner").absolute().bottom(px(bottom_offset)).left(px(14.)).right(px(14.)).flex().justify_center()
+                    div().id("hud-toast-banner").absolute().bottom(spx(bottom_offset)).left(spx(14.)).right(spx(14.)).flex().justify_center()
                         .child(
-                            h_flex().px(px(12.)).py(px(5.)).gap(px(8.)).items_center().rounded(px(RADIUS_PILL))
+                            h_flex().px(spx(12.)).py(spx(5.)).gap(spx(8.)).items_center().rounded(spx(RADIUS_PILL))
                                 .bg(toast_bg).border_1().border_color(palette.input_border)
-                                .text_size(px(TEXT_CONTROL)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows())
+                                .text_size(spx(TEXT_CONTROL)).text_color(palette.text_on_accent).shadow(palette.drawer_shadows())
                                 .child(msg)
                                 .when_some(undo_opt, |row, undo| {
                                     row.child(
-                                        div().id("btn-toast-undo").test_support().px(px(7.)).py(px(1.5)).rounded(px(RADIUS_PILL))
-                                            .bg(palette.toast_action_bg(false)).text_size(px(11.5)).font_medium()
+                                        div().id("btn-toast-undo").test_support().px(spx(7.)).py(spx(1.5)).rounded(spx(RADIUS_PILL))
+                                            .bg(palette.toast_action_bg(false)).text_size(spx(TEXT_META)).font_medium()
                                             .text_color(palette.text_on_accent).cursor_pointer()
                                             .hover(|s| s.bg(palette.toast_action_bg(true)))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -689,11 +716,17 @@ impl Render for QollectHudView {
                                 }),
                         )
                         .with_animation(("hud-toast-anim", self.ephemeral.toast_seq.get()), Animation::new(anim_duration(ANIM_DRAWER_MS)).with_easing(ease_out_quint()), move |el, d| {
-                            el.opacity(0.35 + 0.65 * d).bottom(px((bottom_offset - 6.0) + 6.0 * d))
+                            el.opacity(0.35 + 0.65 * d).bottom(spx((bottom_offset - 6.0) + 6.0 * d))
                         }),
                 )
             })
-            .child(self.render_hidden_status_beacon())
+            .child(self.render_hidden_status_beacon());
+
+        if shadow_pad > 0.0 {
+            div().size_full().p(px(shadow_pad)).child(div().size_full().rounded(px(corner_r)).shadow(palette.window_drop_shadows()).child(card)).into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 }
 
@@ -745,7 +778,7 @@ fn search_placeholder(mode: SurfaceMode, locale: Locale) -> SharedString {
 }
 
 #[cfg(test)]
-pub(crate) use stream::estimate_row_height_px;
+pub(crate) use stream::{estimate_row_height_px, estimate_row_height_px_scaled};
 
 #[cfg(test)]
 impl QollectHudView {

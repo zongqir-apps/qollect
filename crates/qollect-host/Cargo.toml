@@ -12,10 +12,12 @@ name = "qollect_host"
 path = "src/lib.rs"
 
 [dependencies]
-mimalloc = { version = "0.1", default-features = false }
-libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 parking_lot = "0.12"
 tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -36,3 +38,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[lints]
+workspace = true

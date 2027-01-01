@@ -487,6 +487,8 @@ pub struct SearchFilters {
     pub date_range: Option<DateRange>,
     pub is_favorite: Option<bool>,
     pub require_code_language: Option<bool>,
+    #[serde(default)]
+    pub regex_query: Option<String>,
 }
 
 #[cfg(test)]
@@ -622,6 +624,7 @@ impl Default for SearchFilters {
             date_range: None,
             is_favorite: None,
             require_code_language: None,
+            regex_query: None,
         }
     }
 }

@@ -1,12 +1,18 @@
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
-use url::Url;
+use ::url::Url;
 
 mod color;
 mod entities;
+mod timestamp;
+mod url;
 
 pub use color::{ColorSwatch, parse_color_swatch};
 pub use entities::{QuickEntity, QuickEntityKind, extract_quick_entities, split_search_highlight_spans};
+pub use timestamp::{
+    TimestampPreviewDetail, TimestampSourceKind, parse_timestamp_preview_detail,
+};
+pub use url::{UrlPreviewDetail, UrlQueryParam, is_tracking_query_key, parse_url_preview_detail};
 
 pub const RENDER_TRUNCATE_BYTE_THRESHOLD: usize = 50 * 1024;
 pub const RENDER_TRUNCATE_MAX_CHARS: usize = 2_000;
@@ -265,105 +271,5 @@ pub fn parse_file_summary(raw: &str) -> Option<FileSummary> {
         primary_is_dir,
         total_count: paths.len(),
         paths,
-    })
-}
-
-const CARD_PEEK_MAX_LINES: usize = 6;
-const CARD_PEEK_MAX_CHARS: usize = 260;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CardPeekContent {
-    pub body: String,
-    pub is_mono: bool,
-    pub footer: Option<&'static str>,
-}
-
-fn visual_width_units(text: &str) -> usize {
-    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-}
-
-fn format_peek_multiline(raw: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
-    let (mut lines, mut used, mut cut) = (Vec::new(), 0usize, false);
-    for (idx, line) in raw.trim().trim_end_matches('…').lines().enumerate() {
-        let rem = max_chars.saturating_sub(used);
-        if idx >= max_lines || rem == 0 {
-            cut = true;
-            break;
-        }
-        let len = line.chars().count();
-        if len > rem {
-            lines.push(line.chars().take(rem).collect());
-            cut = true;
-            break;
-        }
-        lines.push(line.to_string());
-        used += len + 1;
-    }
-    (lines.join("\n").trim().to_string(), cut)
-}
-
-/// Build an in-window hover quick-peek payload only when a card hides extra lines/chars/paths.
-pub fn build_card_peek_content(
-    card: &crate::model::CardViewModel,
-    is_compact: bool,
-    locale: crate::i18n::Locale,
-) -> Option<CardPeekContent> {
-    let hint = crate::i18n::hud::hud_text(locale).tip_open_preview;
-    if let Some(ref f) = card.file_summary {
-        if f.paths.is_empty() {
-            return None;
-        }
-        let mut lines: Vec<String> = f.paths.iter().take(5).cloned().collect();
-        let more = f.total_count > lines.len();
-        if more {
-            lines.push(format!("+{}", f.total_count - lines.len()));
-        }
-        return Some(CardPeekContent {
-            body: lines.join("\n"),
-            is_mono: false,
-            footer: more.then_some(hint),
-        });
-    }
-    if card.item_type == "image" {
-        let (body, cut) = format_peek_multiline(
-            card.image_ocr_preview.as_deref()?,
-            CARD_PEEK_MAX_LINES,
-            CARD_PEEK_MAX_CHARS,
-        );
-        return (!body.is_empty()).then_some(CardPeekContent {
-            body,
-            is_mono: false,
-            footer: cut.then_some(hint),
-        });
-    }
-    let threshold = if is_compact { 30 } else { 52 };
-    let raw = card.snippet.trim().trim_end_matches('…');
-    if raw.is_empty() {
-        return None;
-    }
-    let raw_chars = raw.chars().count();
-    if card.link_summary.is_some() {
-        if card.ai_title.is_none() && visual_width_units(raw) <= threshold {
-            return None;
-        }
-        let (body, cut) = format_peek_multiline(raw, 4, CARD_PEEK_MAX_CHARS);
-        return Some(CardPeekContent {
-            body,
-            is_mono: false,
-            footer: (cut || card.char_count > raw_chars).then_some(hint),
-        });
-    }
-    if card.line_count <= 1 && card.char_count <= raw_chars && visual_width_units(raw) <= threshold {
-        return None;
-    }
-    let (body, cut) = format_peek_multiline(raw, CARD_PEEK_MAX_LINES, CARD_PEEK_MAX_CHARS);
-    if body.is_empty() {
-        return None;
-    }
-    let more = cut || card.char_count > raw_chars || card.line_count > CARD_PEEK_MAX_LINES;
-    Some(CardPeekContent {
-        body,
-        is_mono: card.code_language.is_some(),
-        footer: more.then_some(hint),
     })
 }

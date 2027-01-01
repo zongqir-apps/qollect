@@ -720,3 +720,108 @@
             let _ = std::fs::remove_file(PathBuf::from(p));
         }
     }
+
+    #[tokio::test]
+    async fn pinyin_fts_source_substring_and_regex_search_work_end_to_end() {
+        let db_path = std::env::temp_dir().join(format!(
+            "qollect_pinyin_regex_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repo = ClipboardRepository::new(db_path.clone()).await.unwrap();
+
+        let zh_item = ClipboardItem::new_text(
+            "今天下午去找财务报销差旅费，招商银行卡号 62258801".to_string(),
+            test_metadata("WeChatAppEx.exe"),
+        );
+        let code_item = ClipboardItem::new_text(
+            "release tag gpui-v1.5.2 deployed successfully".to_string(),
+            test_metadata("Code.exe"),
+        );
+        repo.insert(&zh_item).await.unwrap();
+        repo.insert(&code_item).await.unwrap();
+
+        // 1. Mid-sentence full-pinyin and initials FTS5 recall
+        let full_py = repo
+            .search("baoxiao", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(full_py.iter().any(|i| i.id == zh_item.id));
+
+        let initials_py = repo
+            .search("bx", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(initials_py.iter().any(|i| i.id == zh_item.id));
+
+        // Polyphonic 2-char bigram (`银行` -> `yinhang` / `yh`)
+        let bank_py = repo
+            .search("yinhang", &SearchFilters::default(), 20)
+            .await
+            .unwrap();
+        assert!(bank_py.iter().any(|i| i.id == zh_item.id));
+
+        // 2. Partial case-insensitive source_app filtering (`app:wechat` matches `WeChatAppEx.exe`)
+        let app_hits = repo
+            .search(
+                "",
+                &SearchFilters {
+                    source_filter: Some(vec!["wechat".to_string()]),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(app_hits.len(), 1);
+        assert_eq!(app_hits[0].id, zh_item.id);
+
+        // 3. Regex search (`/pattern/` and `/pattern/i`) + invalid regex fails gracefully
+        let regex_hits = repo
+            .search(
+                "",
+                &SearchFilters {
+                    regex_query: Some(r"/gpui-v\d+\.\d+\.\d+/".to_string()),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(regex_hits.len(), 1);
+        assert_eq!(regex_hits[0].id, code_item.id);
+
+        let ci_regex_hits = repo
+            .search(
+                "",
+                &SearchFilters {
+                    regex_query: Some(r"/GPUI-V\d+/i".to_string()),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci_regex_hits.len(), 1);
+        assert_eq!(ci_regex_hits[0].id, code_item.id);
+
+        let invalid_regex = repo
+            .search(
+                "",
+                &SearchFilters {
+                    regex_query: Some("/[unclosed/".to_string()),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(invalid_regex.is_empty());
+
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }

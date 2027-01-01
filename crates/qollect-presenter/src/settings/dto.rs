@@ -413,6 +413,7 @@ pub struct SettingsSnapshot {
     pub general: GeneralSettingsDto,
     pub autostart_actual: bool,
     pub glass_opacity_pct: u8,
+    pub ui_scale_pct: u8,
     pub email: EmailRelayConfig,
     pub ai: AiSettingsDto,
     pub ocr: OcrSettingsDto,

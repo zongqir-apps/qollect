@@ -1,10 +1,11 @@
 use qollect_core::core::models::{DateRange, SearchFilters, TagFacet};
 use serde::{Deserialize, Serialize};
 
-use qollect_core::core::safe_open::FileEntryPreview;
+use qollect_core::core::safe_open::{FileEntryPreview, ImageFileMeta};
 
 use crate::format::{
     ColorSwatch, FileSummary, LinkSummary, QuickEntity, TimelineBucket, TimelineTone,
+    TimestampPreviewDetail, UrlPreviewDetail,
 };
 use crate::transforms::{TransformOption, TransformRuleId};
 
@@ -15,8 +16,6 @@ use crate::transforms::{TransformOption, TransformRuleId};
 /// are scrubbed together with clipboard history in `SettingsPresenter::clear_all_data_async`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiLayoutPrefs {
-    #[serde(default)]
-    pub density: WindowDensity,
     #[serde(default)]
     pub normal_width: Option<f32>,
     #[serde(default)]
@@ -32,6 +31,8 @@ pub struct UiLayoutPrefs {
     #[serde(default)]
     pub glass_opacity: Option<f32>,
     #[serde(default)]
+    pub ui_scale_pct: Option<u8>,
+    #[serde(default)]
     pub last_hud_x: Option<i32>,
     #[serde(default)]
     pub last_hud_y: Option<i32>,
@@ -42,7 +43,6 @@ pub struct UiLayoutPrefs {
 impl Default for UiLayoutPrefs {
     fn default() -> Self {
         Self {
-            density: WindowDensity::Normal,
             normal_width: None,
             normal_height: None,
             recent_searches: Vec::new(),
@@ -50,6 +50,7 @@ impl Default for UiLayoutPrefs {
             quick_note_draft: String::new(),
             quick_note_bg: None,
             glass_opacity: None,
+            ui_scale_pct: None,
             last_hud_x: None,
             last_hud_y: None,
             tray_pin_hint_dismissed: false,
@@ -58,6 +59,46 @@ impl Default for UiLayoutPrefs {
 }
 
 pub const UI_PREFS_CONFIG_KEY: &str = "ui_prefs";
+
+pub const DEFAULT_UI_SCALE_PCT: u8 = 100;
+pub const UI_SCALE_PRESETS: [u8; 5] = [90, 100, 115, 125, 135];
+
+/// Snap any raw percentage to the nearest supported discrete UI scale preset.
+pub const fn normalize_ui_scale_pct(raw: u8) -> u8 {
+    let mut best = UI_SCALE_PRESETS[0];
+    let mut best_dist = raw.abs_diff(best);
+    let mut idx = 1;
+    while idx < UI_SCALE_PRESETS.len() {
+        let cand = UI_SCALE_PRESETS[idx];
+        let dist = raw.abs_diff(cand);
+        if dist <= best_dist {
+            best = cand;
+            best_dist = dist;
+        }
+        idx += 1;
+    }
+    best
+}
+
+/// Step to the adjacent discrete UI scale preset (`delta > 0` zooms in, `delta < 0` zooms out).
+pub const fn step_ui_scale_pct(current: u8, delta: i8) -> u8 {
+    let norm = normalize_ui_scale_pct(current);
+    let mut pos = 0usize;
+    while pos < UI_SCALE_PRESETS.len() && UI_SCALE_PRESETS[pos] != norm {
+        pos += 1;
+    }
+    if delta > 0 {
+        if pos + 1 < UI_SCALE_PRESETS.len() { UI_SCALE_PRESETS[pos + 1] } else { norm }
+    } else if delta < 0 {
+        if pos > 0 { UI_SCALE_PRESETS[pos - 1] } else { norm }
+    } else {
+        norm
+    }
+}
+
+const fn default_ui_scale_pct() -> u8 {
+    DEFAULT_UI_SCALE_PCT
+}
 
 pub const DEFAULT_PAGE_SIZE: usize = 60;
 pub const MAX_PAGE_LIMIT: usize = 1_000;
@@ -72,14 +113,6 @@ pub enum SurfaceMode {
     #[default]
     History,
     Collection,
-}
-
-/// Window layout density (`420x540` Normal HUD vs `300x390` Mini compact HUD).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum WindowDensity {
-    #[default]
-    Normal,
-    Mini,
 }
 
 /// Sequential multi-paste queue mode (inspired by native HUD workflows).
@@ -120,6 +153,172 @@ fn default_tag_match_all() -> bool {
 
 fn is_hex_color_literal(s: &str) -> bool {
     matches!(s.len(), 3 | 6 | 8) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parsed structured predicates extracted from the inline search input
+/// (`#tag`, `app:<name>`, `type:<kind>`, `/regex/` or `/regex/i`, plus remaining free text).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedInlineQuery {
+    pub tags: Vec<String>,
+    pub source_apps: Vec<String>,
+    pub type_tags: Vec<String>,
+    pub regex_query: Option<String>,
+    pub text_query: String,
+}
+
+fn normalize_inline_type_alias(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed == crate::i18n::patterns::FILTER_TYPE_IMAGE_CJK {
+        return Some("image");
+    }
+    if trimmed == crate::i18n::patterns::FILTER_TYPE_TEXT_CJK {
+        return Some("text");
+    }
+    if trimmed == crate::i18n::patterns::FILTER_TYPE_LINK_CJK {
+        return Some("link");
+    }
+    if trimmed == crate::i18n::patterns::FILTER_TYPE_FILE_CJK {
+        return Some("file");
+    }
+    if trimmed == crate::i18n::patterns::FILTER_TYPE_CODE_CJK {
+        return Some("code");
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "image" | "img" | "pic" | "photo" => Some("image"),
+        "text" | "txt" => Some("text"),
+        "link" | "url" => Some("link"),
+        "file" | "files" => Some("file"),
+        "code" => Some("code"),
+        _ => None,
+    }
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Extract a single balanced `/pattern/` or `/pattern/i` literal from `raw` at whitespace boundaries,
+/// respecting escaped `\/` and ignoring `//...`, URLs (`https://...`), and unclosed `/foo`.
+fn extract_inline_regex_literal(raw: &str) -> (Option<String>, String) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let at_boundary = i == 0 || raw[..i].chars().next_back().is_some_and(char::is_whitespace);
+        if at_boundary && bytes[i] == b'/' && bytes.get(i + 1) != Some(&b'/') {
+            let mut j = i + 1;
+            let mut escaped = false;
+            while j < len {
+                let b = bytes[j];
+                if escaped {
+                    escaped = false;
+                    j += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    j += 1;
+                    continue;
+                }
+                if b == b'/' {
+                    // Check optional trailing `i` flag followed by end-of-string or whitespace.
+                    let (end_idx, valid_close) = if bytes.get(j + 1) == Some(&b'i')
+                        && raw[j + 2..].chars().next().is_none_or(char::is_whitespace)
+                    {
+                        (j + 2, true)
+                    } else if raw[j + 1..].chars().next().is_none_or(char::is_whitespace) {
+                        (j + 1, true)
+                    } else {
+                        (j + 1, false)
+                    };
+                    if valid_close && j > i + 1 {
+                        let literal = raw[i..end_idx].to_string();
+                        let mut rest = String::with_capacity(len.saturating_sub(end_idx - i));
+                        rest.push_str(raw[..i].trim_end());
+                        let tail = raw[end_idx..].trim_start();
+                        if !rest.is_empty() && !tail.is_empty() {
+                            rest.push(' ');
+                        }
+                        rest.push_str(tail);
+                        return (Some(literal), rest);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (None, raw.to_string())
+}
+
+/// Split inline query operators (`#tag`, `app:<name>`, `type:<kind>`, `/regex/` or `/regex/i`)
+/// from free-text keywords without misclassifying CSS `#hex` colors, URLs, or file paths.
+pub fn parse_inline_search_query_with_known_tags(
+    raw: &str,
+    known_tags: &[String],
+) -> ParsedInlineQuery {
+    let (regex_query, remainder) = extract_inline_regex_literal(raw.trim());
+    let mut parsed = ParsedInlineQuery {
+        regex_query,
+        ..Default::default()
+    };
+    let mut text_parts = Vec::new();
+    for tok in remainder.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('#') {
+            let clean = rest.trim_matches(|c: char| matches!(c, ',' | '，' | ';' | '；'));
+            let is_known_tag = known_tags.iter().any(|t| t.eq_ignore_ascii_case(clean));
+            if !clean.is_empty() && (is_known_tag || !is_hex_color_literal(clean)) {
+                if !parsed.tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+                    parsed.tags.push(clean.to_string());
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(tok, "app:")
+            .or_else(|| strip_ascii_prefix_ci(tok, "source:"))
+            .or_else(|| tok.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_APP_CJK))
+            .or_else(|| tok.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_APP_CJK_FULL))
+            .or_else(|| tok.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_SOURCE_CJK))
+            .or_else(|| tok.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_SOURCE_CJK_FULL))
+        {
+            let clean = rest.trim_matches(|c: char| matches!(c, ',' | '，' | ';' | '；'));
+            if !clean.is_empty() {
+                if !parsed
+                    .source_apps
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(clean))
+                {
+                    parsed.source_apps.push(clean.to_string());
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = strip_ascii_prefix_ci(tok, "type:")
+            .or_else(|| tok.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_TYPE_CJK))
+            .or_else(|| tok.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_TYPE_CJK_FULL))
+        {
+            let clean = rest.trim_matches(|c: char| matches!(c, ',' | '，' | ';' | '；'));
+            if let Some(norm) = normalize_inline_type_alias(clean) {
+                if !parsed.type_tags.iter().any(|t| t == norm) {
+                    parsed.type_tags.push(norm.to_string());
+                }
+                continue;
+            }
+        }
+        text_parts.push(tok);
+    }
+    parsed.text_query = text_parts.join(" ");
+    parsed
 }
 
 /// Split `#tag` tokens (excluding CSS hex colors like `#34C759` unless matching a known tag) from free-text keywords.
@@ -240,11 +439,11 @@ impl StreamFilterState {
     }
 
     pub fn effective_text_query(&self) -> String {
-        parse_inline_tag_query(self.committed_query.trim()).1
+        parse_inline_search_query_with_known_tags(self.committed_query.trim(), &[]).text_query
     }
 
     pub fn effective_text_query_with_known_tags(&self, known_tags: &[String]) -> String {
-        parse_inline_tag_query_with_known_tags(self.committed_query.trim(), known_tags).1
+        parse_inline_search_query_with_known_tags(self.committed_query.trim(), known_tags).text_query
     }
 
     pub fn to_core_search_filters(&self, surface: SurfaceMode) -> SearchFilters {
@@ -263,9 +462,19 @@ impl StreamFilterState {
             source_filter.push(src.to_string());
         }
 
-        let (inline_tags, _) =
-            parse_inline_tag_query_with_known_tags(self.committed_query.trim(), known_tags);
-        for raw_tag in self.selected_tags.iter().chain(inline_tags.iter()) {
+        let parsed =
+            parse_inline_search_query_with_known_tags(self.committed_query.trim(), known_tags);
+        for src in parsed.source_apps {
+            if !source_filter.iter().any(|s| s.eq_ignore_ascii_case(&src)) {
+                source_filter.push(src);
+            }
+        }
+        for tp in parsed.type_tags {
+            if !type_tag_filter.iter().any(|t| t == &tp) {
+                type_tag_filter.push(tp);
+            }
+        }
+        for raw_tag in self.selected_tags.iter().chain(parsed.tags.iter()) {
             let trimmed = raw_tag.trim();
             if trimmed.is_empty() {
                 continue;
@@ -275,7 +484,7 @@ impl StreamFilterState {
                 .or_else(|| trimmed.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_SOURCE_CJK))
             {
                 let s = src.trim();
-                if !s.is_empty() {
+                if !s.is_empty() && !source_filter.iter().any(|existing| existing.eq_ignore_ascii_case(s)) {
                     source_filter.push(s.to_string());
                 }
             } else if let Some(tp) = trimmed
@@ -283,7 +492,7 @@ impl StreamFilterState {
                 .or_else(|| trimmed.strip_prefix(crate::i18n::patterns::FILTER_PREFIX_TYPE_CJK))
             {
                 let t = tp.trim().to_lowercase();
-                if !t.is_empty() {
+                if !t.is_empty() && !type_tag_filter.iter().any(|existing| existing == &t) {
                     type_tag_filter.push(t);
                 }
             } else if !tag_filter.iter().any(|t: &String| t.eq_ignore_ascii_case(trimmed)) {
@@ -300,6 +509,7 @@ impl StreamFilterState {
             date_range: self.date_range.map(|(start, end)| DateRange { start, end }),
             is_favorite: (surface == SurfaceMode::Collection).then_some(true),
             require_code_language: (self.type_filter == ContentTypeFilter::Code).then_some(true),
+            regex_query: parsed.regex_query,
         }
     }
 
@@ -415,7 +625,13 @@ pub struct PreviewViewModel {
     pub source_url: Option<String>,
     pub raw_image_path: Option<String>,
     pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub image_meta: Option<ImageFileMeta>,
     pub color_swatch: Option<ColorSwatch>,
+    #[serde(default)]
+    pub url_detail: Option<UrlPreviewDetail>,
+    #[serde(default)]
+    pub timestamp_detail: Option<TimestampPreviewDetail>,
     pub quick_entities: Vec<QuickEntity>,
     pub available_transforms: Vec<TransformOption>,
     pub active_transform_id: Option<TransformRuleId>,
@@ -429,7 +645,6 @@ pub struct ViewSnapshot {
     pub revision: u64,
     pub language: String,
     pub surface_mode: SurfaceMode,
-    pub density: WindowDensity,
     pub is_panel_visible: bool,
     pub active_filter: StreamFilterState,
     pub available_tags: Vec<String>,
@@ -450,6 +665,8 @@ pub struct ViewSnapshot {
     pub single_click_paste: bool,
     #[serde(default)]
     pub glass_opacity_pct: Option<u8>,
+    #[serde(default = "default_ui_scale_pct")]
+    pub ui_scale_pct: u8,
     pub last_error: Option<String>,
 }
 
@@ -459,7 +676,6 @@ impl Default for ViewSnapshot {
             revision: 0,
             language: "zh-CN".to_string(),
             surface_mode: SurfaceMode::History,
-            density: WindowDensity::Normal,
             is_panel_visible: false,
             active_filter: StreamFilterState::default(),
             available_tags: Vec::new(),
@@ -477,7 +693,59 @@ impl Default for ViewSnapshot {
             data_cleared_seq: 0,
             single_click_paste: false,
             glass_opacity_pct: None,
+            ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             last_error: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inline_app_type_tag_and_regex_operators_safely() {
+        let parsed = parse_inline_search_query_with_known_tags(
+            "app:chrome type:img #work /v\\d+\\.\\d+/i release",
+            &[],
+        );
+        assert_eq!(parsed.source_apps, vec!["chrome"]);
+        assert_eq!(parsed.type_tags, vec!["image"]);
+        assert_eq!(parsed.tags, vec!["work"]);
+        assert_eq!(parsed.regex_query.as_deref(), Some(r"/v\d+\.\d+/i"));
+        assert_eq!(parsed.text_query, "release");
+
+        // Multi-word regex with spaces works; URLs, file paths, hex colors, and unclosed `/` stay literal text.
+        let spaced = parse_inline_search_query_with_known_tags("/error code \\d+/ app:Code", &[]);
+        assert_eq!(spaced.regex_query.as_deref(), Some(r"/error code \d+/"));
+        assert_eq!(spaced.source_apps, vec!["Code"]);
+        assert_eq!(spaced.text_query, "");
+
+        let literal_url = parse_inline_search_query_with_known_tags(
+            "https://example.com/a/b/ /usr/local/bin #34C759 /unclosed",
+            &[],
+        );
+        assert_eq!(literal_url.regex_query, None);
+        assert!(literal_url.tags.is_empty());
+        assert_eq!(
+            literal_url.text_query,
+            "https://example.com/a/b/ /usr/local/bin #34C759 /unclosed"
+        );
+    }
+
+    #[test]
+    fn stream_filter_maps_inline_operators_to_core_search_filters() {
+        let mut filter = StreamFilterState::default();
+        filter.committed_query = format!(
+            "{}WeChat {}{} /1[3-9]\\d{{9}}/ invoice",
+            crate::i18n::patterns::FILTER_PREFIX_APP_CJK,
+            crate::i18n::patterns::FILTER_PREFIX_TYPE_CJK,
+            crate::i18n::patterns::FILTER_TYPE_LINK_CJK
+        );
+        let core = filter.to_core_search_filters(SurfaceMode::History);
+        assert_eq!(core.source_filter, Some(vec!["WeChat".to_string()]));
+        assert_eq!(core.type_tag_filter, Some(vec!["link".to_string()]));
+        assert_eq!(core.regex_query.as_deref(), Some(r"/1[3-9]\d{9}/"));
+        assert_eq!(filter.effective_text_query(), "invoice");
     }
 }

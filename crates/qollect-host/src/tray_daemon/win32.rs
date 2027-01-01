@@ -206,10 +206,12 @@ pub fn post_helper_command(shared: &SharedDaemonState, msg: u32) {
 }
 
 pub fn spawn_win32_daemon_thread(shared: Arc<SharedDaemonState>) {
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("qollect-win32-tray-hotkey".to_string())
         .spawn(move || run_daemon_loop(shared))
-        .expect("spawn qollect-win32-tray-hotkey thread");
+    {
+        eprintln!("[qollect-host] failed to spawn win32 tray-hotkey thread: {err}");
+    }
 }
 
 fn register_daemon_class() -> PCWSTR {

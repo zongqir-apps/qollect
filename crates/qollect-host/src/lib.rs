@@ -4,6 +4,7 @@ pub mod tray_daemon;
 pub mod win32_paste;
 pub mod window_ctl;
 
+#[cfg(not(target_os = "windows"))]
 pub use mimalloc::MiMalloc;
 
 pub use hotkey::{
@@ -32,23 +33,27 @@ pub use win32_paste::{
 pub use window_ctl::{
     acquire_single_instance, active_hud_hotkey, apply_win32_rounded_corners,
     arm_hotkey_suppression, bind_hud_event_sink, choose_window_position_centered_upper,
-    choose_window_position_clamped, choose_window_position_near_cursor,
-    clamp_win32_hwnd_to_work_area, compute_clamped_physical_popup_size,
+    choose_window_position_clamped, choose_window_position_near_caret,
+    choose_window_position_near_cursor, clamp_win32_hwnd_to_work_area,
+    compute_clamped_physical_popup_size, compute_resized_outer_rect,
     ensure_win32_user_font_installed, ensure_win32_user_fonts_installed, hide_win32_hwnd,
-    hud_lifecycle_epoch,
-    hud_lifecycle_explicit_hide, hud_lifecycle_explicit_show, hud_lifecycle_is_visible,
-    hud_lifecycle_try_blur_hide, hud_position_mode, hud_window_corner_radius_px,
-    init_hud_lifecycle, is_hud_always_on_top, is_win32_autostart_enabled,
+    hit_test_rounded_hud_frame, hud_lifecycle_epoch, hud_lifecycle_explicit_hide,
+    hud_lifecycle_explicit_show, hud_lifecycle_is_visible, hud_lifecycle_try_blur_hide,
+    hud_position_mode, hud_shadow_pad_phys, hud_window_corner_radius_px, init_hud_lifecycle,
+    is_hud_always_on_top, is_point_inside_rounded_card, is_win32_autostart_enabled,
     is_win32_hwnd_foreground, is_win32_hwnd_occluded_by_foreground,
     is_win32_hwnd_visible_not_iconic, is_win32_hwnd_visible_or_unbound, is_win32_vk_pressed,
-    last_hud_position, launch_silent_windows_installer, prefers_reduced_motion,
-    rebind_hud_hotkey, record_last_hud_position, register_hud_hwnd_and_install_guard,
-    register_hud_hwnd_and_install_guard_themed, registered_hud_hwnd,
-    resolve_default_app_data_dir, set_hud_position_mode, set_hud_target_logical_size,
-    set_win32_autostart, set_win32_hwnd_always_on_top, should_start_minimized_from_args,
-    show_win32_hwnd_centered, show_win32_hwnd_centered_with_topmost, trim_process_heap,
-    trim_win32_working_set, unregister_hud_hotkey, HudPositionMode, HudWindowCommand,
-    SingleInstanceGuard,
+    last_hud_position, launch_silent_windows_installer, outer_to_visual_origin,
+    prefers_reduced_motion, rebind_hud_hotkey, record_last_hud_position,
+    register_hud_hwnd_and_install_guard, register_hud_hwnd_and_install_guard_themed,
+    registered_hud_hwnd, resolve_default_app_data_dir, set_hud_position_mode,
+    set_hud_resize_bounds_logical, set_hud_target_logical_size, set_win32_autostart,
+    set_win32_hwnd_always_on_top, should_start_minimized_from_args, show_win32_hwnd_centered,
+    show_win32_hwnd_centered_with_topmost, trim_process_heap, trim_win32_working_set,
+    unregister_hud_hotkey, visual_to_outer_frame, HudHitFrame, HudHitZone, HudPositionMode,
+    HudResizeConstraints, HudResizeEdge, HudWindowCommand, PhysRect, SingleInstanceGuard,
+    HUD_CORNER_RADIUS_DIP, HUD_MINI_CORNER_RADIUS_DIP, HUD_RESIZE_CORNER_SPAN_DIP,
+    HUD_RESIZE_INNER_GRIP_DIP, HUD_RESIZE_OUTER_GRIP_DIP, HUD_SHADOW_PAD_DIP,
 };
 
 #[cfg(test)]
@@ -183,6 +188,70 @@ mod tests {
             }
         }
         check_loc_under_limit(&manifest_dir.join("src"));
+    }
+
+    /// Ratchet & safety firewall: `qollect-host` production code must stay completely free of
+    /// `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `dbg!()`, and
+    /// `#[allow(clippy::*)]`, and must not introduce new discarded thread spawn calls.
+    #[test]
+    fn enforces_host_panic_free_and_zero_clippy_allow_firewall() {
+        const MAX_DISCARDED_THREAD_SPAWNS: usize = 1;
+
+        fn walk_rs(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read qollect-host src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    walk_rs(&path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        walk_rs(&manifest_dir.join("src"), &mut files);
+
+        let banned_calls = [
+            ".unwrap()",
+            ".expect(",
+            "panic!(",
+            "todo!(",
+            "unimplemented!(",
+            "dbg!(",
+            "#[allow(clippy::",
+        ];
+        let mut discarded_spawns = 0usize;
+
+        for path in files {
+            let content = std::fs::read_to_string(&path).expect("read host source");
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed == "#[cfg(test)]" {
+                    break;
+                }
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for needle in &banned_calls {
+                    assert!(
+                        !trimmed.contains(needle),
+                        "Host safety/lint violation ('{needle}') in {}:{}",
+                        path.display(),
+                        idx + 1
+                    );
+                }
+                if trimmed.contains("let _ = std::thread::Builder::new()")
+                    || trimmed.contains("let _ = std::thread::spawn(")
+                {
+                    discarded_spawns += 1;
+                }
+            }
+        }
+        assert!(
+            discarded_spawns <= MAX_DISCARDED_THREAD_SPAWNS,
+            "qollect-host discarded thread spawn ratchet exceeded: {discarded_spawns} > {MAX_DISCARDED_THREAD_SPAWNS}"
+        );
     }
 
     #[test]
