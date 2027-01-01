@@ -285,7 +285,21 @@ impl ClipboardManager {
                 return Err(ClipboardError::UnsupportedType);
             }
         } else if let Some(text) = &item.content {
-            ClipboardContent::Text(text.clone())
+            let rich = self
+                .repository
+                .get_rich_format(&item.id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|p| !p.is_empty());
+            if let Some(rich) = rich {
+                ClipboardContent::RichText {
+                    plain: text.clone(),
+                    rich,
+                }
+            } else {
+                ClipboardContent::Text(text.clone())
+            }
         } else {
             return Err(ClipboardError::UnsupportedType);
         };

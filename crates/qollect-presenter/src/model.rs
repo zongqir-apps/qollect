@@ -602,6 +602,8 @@ pub struct CardViewModel {
     pub quick_entities: Vec<QuickEntity>,
     pub link_summary: Option<LinkSummary>,
     pub file_summary: Option<FileSummary>,
+    #[serde(default)]
+    pub has_rich_format: bool,
 }
 
 /// Hydrated detail preview for the focused card (used in `Normal` split-pane mode or hover preview).
@@ -637,6 +639,8 @@ pub struct PreviewViewModel {
     pub active_transform_id: Option<TransformRuleId>,
     pub transformed_preview_text: Option<String>,
     pub is_collection_favorite: bool,
+    #[serde(default)]
+    pub has_rich_format: bool,
 }
 
 /// Immutable, atomic UI snapshot projected by `QollectPresenter` and consumed via `Arc<ViewSnapshot>`.

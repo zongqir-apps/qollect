@@ -308,9 +308,10 @@ impl ClipboardManager {
             .await
             .map_err(|e| format!("Failed to clear user tags: {}", e))?;
 
-        let _ = sqlx::query("DELETE FROM clipboard_raw_formats")
+        sqlx::query("DELETE FROM clipboard_rich_formats")
             .execute(&mut *tx)
-            .await;
+            .await
+            .map_err(|e| format!("Failed to delete rich formats: {}", e))?;
 
         sqlx::query("DELETE FROM collector_uploads")
             .execute(&mut *tx)

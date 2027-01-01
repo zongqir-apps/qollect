@@ -314,8 +314,10 @@ impl ClipboardManager {
             return Ok(());
         }
 
+        let incoming_rich = content.rich_payload().cloned();
+
         let mut item = match &content {
-            ClipboardContent::Text(text) => {
+            ClipboardContent::Text(text) | ClipboardContent::RichText { plain: text, .. } => {
                 // Handle whitespace-only text carefully.
                 if text.trim().is_empty() {
                     // Count newline characters.
@@ -346,7 +348,14 @@ impl ClipboardManager {
                 }
 
                 println!("Creating clipboard item for text: {} chars", text.len());
-                ClipboardItem::new_text(text.clone(), metadata)
+                let mut text_item = ClipboardItem::new_text(text.clone(), metadata);
+                if incoming_rich.is_some() {
+                    text_item.metadata = crate::core::item_metadata::metadata_with_rich_format(
+                        text_item.metadata.as_deref(),
+                        true,
+                    );
+                }
+                text_item
             }
             ClipboardContent::Image(data) => {
                 println!("Image clipboard content detected, checking dedupe...");
@@ -618,14 +627,35 @@ impl ClipboardManager {
             }
             println!("Duplicate detected, moving to top: {}", existing.id);
 
+            let mut current_meta = existing.metadata.clone();
             if let Some(merged_meta) =
-                Self::merge_duplicate_metadata(existing.metadata.as_deref(), &incoming_metadata)
+                Self::merge_duplicate_metadata(current_meta.as_deref(), &incoming_metadata)
             {
                 let _ = repo_lock.update_metadata_only(&existing.id, &merged_meta).await;
+                current_meta = Some(merged_meta);
+            }
+
+            // Upgrade duplicate with incoming rich formatting (never erase existing rich format
+            // when a subsequent plain-text copy collides on the same content hash).
+            if let Some(ref rich) = incoming_rich {
+                if repo_lock
+                    .save_rich_format(&existing.id, rich)
+                    .await
+                    .unwrap_or(false)
+                {
+                    if let Some(rich_meta) = crate::core::item_metadata::metadata_with_rich_format(
+                        current_meta.as_deref(),
+                        true,
+                    ) {
+                        if current_meta.as_deref() != Some(rich_meta.as_str()) {
+                            let _ = repo_lock.update_metadata_only(&existing.id, &rich_meta).await;
+                        }
+                    }
+                }
             }
 
             let mut content_cleaned = false;
-            if let ClipboardContent::Text(plain) = &content {
+            if let Some(plain) = content.as_text() {
                 if let Some(old_content) = &existing.content {
                     if Self::is_cleaner_text_variant(old_content, plain) {
                         if let Err(e) = repo_lock
@@ -651,7 +681,7 @@ impl ClipboardManager {
         } else {
             // Only clean up preceding truncated fragments when coming from a remote desktop / VDI client,
             // never deleting intentional local partial copies made within 120s.
-            if let ClipboardContent::Text(plain) = &content {
+            if let Some(plain) = content.as_text() {
                 if plain.len() >= 1000 && content_policy::is_remote_desktop_source(&source_app) {
                     if let Err(e) = repo_lock.cleanup_truncated_prefix(plain, 120).await {
                         eprintln!("[ChunkProtocol] Failed to clean up truncated prefix: {}", e);
@@ -665,6 +695,14 @@ impl ClipboardManager {
                     Self::cleanup_image_files(&image_dir, &item.type_, item.image_paths.as_deref());
                 }
                 return Err(err.into());
+            }
+            if let Some(ref rich) = incoming_rich {
+                if let Err(err) = repo_lock.save_rich_format(&item.id, rich).await {
+                    eprintln!(
+                        "[Clipboard] Failed to persist rich formats for {}: {}",
+                        item.id, err
+                    );
+                }
             }
             inserted_new_item = true;
         }

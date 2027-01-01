@@ -2,6 +2,7 @@ mod cleanup;
 mod collector_sync;
 mod fts;
 mod migrations;
+mod rich_formats;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -418,6 +419,13 @@ impl ClipboardRepository {
         } else {
             None
         };
+        // Editing plain text invalidates any persisted HTML/RTF payload so stale formatting
+        // can never be pasted over the user's edited text.
+        let effective_metadata = if should_update_content {
+            crate::core::item_metadata::metadata_with_rich_format(item.metadata.as_deref(), false)
+        } else {
+            item.metadata.clone()
+        };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             r#"
@@ -435,12 +443,16 @@ impl ClipboardRepository {
         .bind(&item.tags)
         .bind(&item.user_note)
         .bind(&item.code_language)
-        .bind(&item.metadata)
+        .bind(&effective_metadata)
         .bind(item.is_favorite)
         .bind(item.updated_at)
         .bind(&item.id)
         .execute(&mut *tx)
         .await?;
+
+        if should_update_content {
+            Self::delete_rich_format_in_tx(&mut tx, &item.id).await?;
+        }
 
         tx.commit().await?;
 
@@ -496,10 +508,7 @@ impl ClipboardRepository {
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::delete_fts_entry_in_tx(&mut tx, id).await?;
-        let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await;
+        Self::delete_rich_format_in_tx(&mut tx, id).await?;
         sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -572,7 +581,7 @@ impl ClipboardRepository {
         for (dup_id, dup_ts) in dup_rows {
             newest_ts = Some(newest_ts.map_or(dup_ts, |cur| cur.max(dup_ts)));
             Self::delete_fts_entry_in_tx(&mut tx, &dup_id).await?;
-            let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?").bind(&dup_id).execute(&mut *tx).await;
+            Self::delete_rich_format_in_tx(&mut tx, &dup_id).await?;
             let _ = sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?").bind(&dup_id).execute(&mut *tx).await;
             let _ = sqlx::query("DELETE FROM clipboard_items WHERE id = ?").bind(&dup_id).execute(&mut *tx).await;
         }
@@ -615,10 +624,7 @@ impl ClipboardRepository {
                 continue;
             }
             Self::delete_fts_entry_in_tx(&mut tx, &id).await?;
-            let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
-                .bind(&id)
-                .execute(&mut *tx)
-                .await;
+            Self::delete_rich_format_in_tx(&mut tx, &id).await?;
             sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
                 .bind(&id)
                 .execute(&mut *tx)

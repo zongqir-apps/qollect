@@ -26,10 +26,7 @@ impl ClipboardRepository {
                 continue;
             }
             Self::delete_fts_entry_in_tx(tx, &id).await?;
-            let _ = sqlx::query("DELETE FROM clipboard_raw_formats WHERE item_id = ?")
-                .bind(&id)
-                .execute(&mut **tx)
-                .await;
+            Self::delete_rich_format_in_tx(tx, &id).await?;
             sqlx::query("DELETE FROM collector_uploads WHERE item_id = ?")
                 .bind(&id)
                 .execute(&mut **tx)

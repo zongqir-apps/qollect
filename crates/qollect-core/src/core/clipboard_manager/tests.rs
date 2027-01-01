@@ -326,3 +326,113 @@
         assert!(!ClipboardManager::are_image_files_intact(&img_dir, Some(&paths_json)));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn copy_to_clipboard_restores_rich_formats_and_plain_copy_or_edit_strips_them() {
+        use crate::core::models::RichClipboardPayload;
+
+        struct RecordingClipboard {
+            writes: Arc<Mutex<Vec<ClipboardContent>>>,
+        }
+        #[async_trait::async_trait]
+        impl PlatformClipboard for RecordingClipboard {
+            fn register_listener(&self, _callback: ClipboardCallback) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+            async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
+                Ok(ClipboardContent::Text(String::new()))
+            }
+            async fn set_content(&self, content: ClipboardContent) -> Result<(), ClipboardError> {
+                self.writes.lock().push(content);
+                Ok(())
+            }
+            fn get_active_window_info(&self) -> Result<WindowMetadata, ClipboardError> {
+                Ok(WindowMetadata {
+                    source_app: "Test".to_string(),
+                    window_title: "Test".to_string(),
+                    source_url: None,
+                    is_self: false,
+                })
+            }
+            async fn clear(&self) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("qollect_rich_mgr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let repo = ClipboardRepository::new(root.join("qollect.db")).await.unwrap();
+        let config_repo = Arc::new(ConfigRepository::new(repo.pool().clone()));
+
+        let mut item = ClipboardItem::new_text(
+            "Bold Heading".to_string(),
+            WindowMetadata {
+                source_app: "WINWORD.EXE".to_string(),
+                window_title: "Doc1".to_string(),
+                source_url: None,
+                is_self: false,
+            },
+        );
+        item.metadata = crate::core::item_metadata::metadata_with_rich_format(
+            item.metadata.as_deref(),
+            true,
+        );
+        repo.insert(&item).await.unwrap();
+        let rich = RichClipboardPayload {
+            html: Some(
+                b"Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00000160\r\n<b>Bold Heading</b>"
+                    .to_vec(),
+            ),
+            rtf: Some(b"{\\rtf1\\ansi \\b Bold Heading\\b0}".to_vec()),
+        };
+        assert!(repo.save_rich_format(&item.id, &rich).await.unwrap());
+
+        let manager = ClipboardManager::new(
+            Arc::new(RecordingClipboard {
+                writes: Arc::clone(&writes),
+            }),
+            repo,
+            config_repo,
+            root.clone(),
+            Arc::new(Mutex::new(AIConfig::default())),
+            Arc::new(Mutex::new(None)),
+            crate::events::noop_event_sink(),
+        );
+
+        // 1) Normal paste writes RichText with exact HTML & RTF bytes.
+        manager.copy_to_clipboard_ext(&item, true).await.unwrap();
+        {
+            let recorded = writes.lock();
+            assert_eq!(recorded.len(), 1);
+            match &recorded[0] {
+                ClipboardContent::RichText { plain, rich: out } => {
+                    assert_eq!(plain, "Bold Heading");
+                    assert_eq!(out, &rich);
+                }
+                other => panic!("expected RichText write, got {:?}", other),
+            }
+        }
+
+        // 2) Shift+Enter plain-text copy writes pure Text.
+        manager.copy_plain_text("Bold Heading").await.unwrap();
+        {
+            let recorded = writes.lock();
+            assert!(matches!(&recorded[1], ClipboardContent::Text(t) if t == "Bold Heading"));
+        }
+
+        // 3) After editing plain text, normal paste MUST fall back to edited plain text only.
+        let mut edited = item.clone();
+        edited.content = Some("Plain Edited".to_string());
+        edited.content_updated = true;
+        manager.update_item(&edited).await.unwrap();
+        let latest = manager.get_item_by_id(&item.id).await.unwrap().unwrap();
+        manager.copy_to_clipboard_ext(&latest, true).await.unwrap();
+        {
+            let recorded = writes.lock();
+            assert!(matches!(&recorded[2], ClipboardContent::Text(t) if t == "Plain Edited"));
+        }
+
+        manager.prepare_shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }

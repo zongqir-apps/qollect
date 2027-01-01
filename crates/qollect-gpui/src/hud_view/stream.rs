@@ -202,7 +202,6 @@ impl QollectHudView {
                 t.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_fav.to_string()) }, w, cx);
             })));
 
-        let is_plain_text = card.item_type == "text" && card.code_language.is_none();
         let (badge_bg, badge_fg) = palette.type_badge_colors(&card.item_type, card.code_language.as_deref());
         let redundant_source = self.snapshot.active_filter.source_app.as_deref()
             .is_some_and(|f| f.eq_ignore_ascii_case(&card.source_app));
@@ -224,10 +223,20 @@ impl QollectHudView {
                     .child(
                         h_flex().flex_1().min_w_0().items_center().gap(spx(5.)).overflow_hidden()
                             .when(!self.snapshot.selected_ids.is_empty(), |row| row.child(self.render_select_checkbox("card-select-chk", ix, card, palette, cx)))
-                            .child(if is_plain_text {
-                                div().flex_shrink_0().w(spx(14.)).h(spx(14.)).flex().items_center().justify_center().child(lucide_icon(type_icon, 10.5, palette.icon_muted))
-                            } else {
-                                div().flex_shrink_0().w(spx(17.)).h(spx(17.)).rounded(spx(RADIUS_PILL)).bg(badge_bg).flex().items_center().justify_center().child(lucide_icon(type_icon, 10.0, badge_fg))
+                            .child({
+                                let is_plain_rich = card.has_rich_format && card.item_type == "text" && card.code_language.is_none();
+                                let (pill_bg, icon_fg) = if is_plain_rich {
+                                    palette.rich_text_badge_colors()
+                                } else {
+                                    (badge_bg, badge_fg)
+                                };
+                                div().id(("hud-card-type-icon", ix)).flex_shrink_0()
+                                    .w(spx(17.)).h(spx(17.)).rounded(spx(RADIUS_PILL))
+                                    .bg(pill_bg).flex().items_center().justify_center()
+                                    .when(card.has_rich_format, |el| {
+                                        el.tooltip(text_tooltip(h.tip_rich_format_badge))
+                                    })
+                                    .child(lucide_icon(type_icon, 10.0, icon_fg))
                             })
                             .child(div().flex_shrink_0().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(card.time_label.clone()))
                             .when(!redundant_source && !card.source_app.is_empty() && !card.source_app.eq_ignore_ascii_case("unknown"), |row| {
@@ -535,7 +544,19 @@ impl QollectHudView {
                                     .when(!self.snapshot.selected_ids.is_empty(), |row| {
                                         row.child(self.render_select_checkbox("coll-select-chk", ix, card, palette, cx))
                                     })
-                                    .child(lucide_icon(type_icon, 11.0, palette.text_tertiary))
+                                    .child({
+                                        let icon_fg = if card.has_rich_format {
+                                            palette.rich_text_badge_colors().1
+                                        } else {
+                                            palette.text_tertiary
+                                        };
+                                        div().id(("coll-card-type-icon", ix)).flex_shrink_0()
+                                            .flex().items_center().justify_center()
+                                            .when(card.has_rich_format, |el| {
+                                                el.tooltip(text_tooltip(h.tip_rich_format_badge))
+                                            })
+                                            .child(lucide_icon(type_icon, 11.0, icon_fg))
+                                    })
                                     .child(div().flex_shrink_0().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(card.time_label.clone()))
                                     .when(!redundant_source && !card.source_app.is_empty() && !card.source_app.eq_ignore_ascii_case("unknown"), |r| {
                                         r.child(self.render_source_app_chip(("coll-card-source-app", ix), &card.source_app, Some(96.0), palette, cx))

@@ -389,17 +389,21 @@ impl PlatformClipboard for WindowsClipboard {
                         continue;
                     }
 
-                    // Capture window info immediately in polling thread (plus lightweight CF_HTML SourceURL)
+                    // Capture window info immediately in polling thread.
                     let mut metadata = Self::get_active_window_info_static();
-                    if metadata.source_url.is_none() {
-                        metadata.source_url = Self::get_cf_html_source_url();
-                    }
 
                     match Self::get_clipboard_content_with_retry(
                         CLIPBOARD_READ_RETRIES,
                         CLIPBOARD_READ_RETRY_DELAY_MS,
                     ) {
                         Ok(content) => {
+                            if metadata.source_url.is_none() {
+                                metadata.source_url = content
+                                    .rich_payload()
+                                    .and_then(|r| r.html.as_deref())
+                                    .and_then(crate::platform::parse_cf_html_source_url)
+                                    .or_else(Self::get_cf_html_source_url);
+                            }
                             advance_last_sequence(sequence);
 
                             // Spawn async callback on shared Tokio runtime so listener thread is not blocked
@@ -472,6 +476,11 @@ impl PlatformClipboard for WindowsClipboard {
             // so slow PNG decoding (50-300ms) never suppresses concurrent external copies.
             enum PreparedWrite {
                 PlainText(String),
+                RichText {
+                    plain: String,
+                    html: Option<Vec<u8>>,
+                    rtf: Option<Vec<u8>>,
+                },
                 Image {
                     png_bytes: Vec<u8>,
                     width: u32,
@@ -483,6 +492,11 @@ impl PlatformClipboard for WindowsClipboard {
 
             let prepared = match content {
                 ClipboardContent::Text(plain) => PreparedWrite::PlainText(plain),
+                ClipboardContent::RichText { plain, rich } => PreparedWrite::RichText {
+                    plain,
+                    html: rich.html,
+                    rtf: rich.rtf,
+                },
                 ClipboardContent::Image(data) => {
                     let img = image::load_from_memory(&data)
                         .map_err(|e| ClipboardError::PlatformError(e.to_string()))?;
@@ -520,6 +534,14 @@ impl PlatformClipboard for WindowsClipboard {
             match prepared {
                 PreparedWrite::PlainText(plain) => {
                     Self::set_unicode_text(Some(owner_hwnd.as_hwnd()), &plain)?;
+                }
+                PreparedWrite::RichText { plain, html, rtf } => {
+                    Self::set_rich_text(
+                        Some(owner_hwnd.as_hwnd()),
+                        &plain,
+                        html.as_deref(),
+                        rtf.as_deref(),
+                    )?;
                 }
                 PreparedWrite::Image {
                     png_bytes,

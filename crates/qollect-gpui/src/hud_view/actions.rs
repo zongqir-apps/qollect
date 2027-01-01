@@ -546,6 +546,7 @@ impl QollectHudView {
             ContextMenuCommand::Copy => self.dispatch_intent(PresenterAction::CopyItemOnly { item_id, plain_text_only: false }, window, cx),
             ContextMenuCommand::ToggleMultiSelect => self.dispatch_intent(PresenterAction::ToggleSelectItem(item_id), window, cx),
             ContextMenuCommand::QuickPaste => self.dispatch_intent(PresenterAction::QuickPasteById { item_id, plain_text_only: false }, window, cx),
+            ContextMenuCommand::QuickPastePlain => self.dispatch_intent(PresenterAction::QuickPasteById { item_id, plain_text_only: true }, window, cx),
             ContextMenuCommand::PinFavoriteToTop => self.dispatch_intent(PresenterAction::PinFavoriteToTop { item_id }, window, cx),
             ContextMenuCommand::ApplyTransform(rule_id) => self.dispatch_intent(PresenterAction::ApplyTransformAndPaste { item_id: Some(item_id), rule_id, paste_immediately: false }, window, cx),
             ContextMenuCommand::MergeSelectedPaste => self.dispatch_intent(PresenterAction::CopyMergedSelected { separator: None }, window, cx),

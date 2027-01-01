@@ -217,20 +217,22 @@ pub(super) fn with_card_background_in_metadata(metadata_json: Option<&str>, bg_i
     serde_json::Value::Object(map).to_string()
 }
 
-fn extract_metadata_fields(
-    metadata_json: Option<&str>,
-) -> (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+#[derive(Default)]
+struct ExtractedMetadata {
+    source_app: String,
+    window_title: String,
+    source_url: Option<String>,
+    ai_title: Option<String>,
+    card_background: Option<String>,
+    has_rich_format: bool,
+}
+
+fn extract_metadata_fields(metadata_json: Option<&str>) -> ExtractedMetadata {
     let Some(raw) = metadata_json else {
-        return (String::new(), String::new(), None, None, None);
+        return ExtractedMetadata::default();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return (String::new(), String::new(), None, None, None);
+        return ExtractedMetadata::default();
     };
     let source_app = val
         .get("source_app")
@@ -260,14 +262,19 @@ fn extract_metadata_fields(
         .and_then(|v| v.as_str())
         .and_then(normalize_card_bg_id)
         .map(ToString::to_string);
+    let has_rich_format = val
+        .get("has_rich_format")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
-    (
+    ExtractedMetadata {
         source_app,
         window_title,
         source_url,
         ai_title,
         card_background,
-    )
+        has_rich_format,
+    }
 }
 
 fn resolve_managed_image_path(raw_path: &str, image_dir: &Path) -> Option<String> {
@@ -331,8 +338,15 @@ fn project_card_model(
     };
 
     let ts = effective_item_timestamp(item);
-    let (source_app, window_title, _source_url, ai_title, card_background) =
-        extract_metadata_fields(item.metadata.as_deref());
+    let ExtractedMetadata {
+        source_app,
+        window_title,
+        source_url: _source_url,
+        ai_title,
+        card_background,
+        has_rich_format,
+    } = extract_metadata_fields(item.metadata.as_deref());
+    let has_rich_format = has_rich_format && item.type_ != "image" && item.type_ != "file";
     let (raw_image_path, thumbnail_path) =
         extract_image_paths(item.image_paths.as_deref(), image_dir);
 
@@ -405,6 +419,7 @@ fn project_card_model(
         quick_entities,
         link_summary,
         file_summary,
+        has_rich_format,
     }
 }
 
@@ -424,8 +439,15 @@ pub(super) fn project_preview_model(
     } else {
         (raw_body.chars().count(), raw_body.lines().count().max(1))
     };
-    let (source_app, window_title, source_url, _ai_title, _card_bg) =
-        extract_metadata_fields(item.metadata.as_deref());
+    let ExtractedMetadata {
+        source_app,
+        window_title,
+        source_url,
+        ai_title: _ai_title,
+        card_background: _card_bg,
+        has_rich_format,
+    } = extract_metadata_fields(item.metadata.as_deref());
+    let has_rich_format = has_rich_format && item.type_ != "image" && item.type_ != "file";
     let (raw_image_path, thumbnail_path) =
         extract_image_paths(item.image_paths.as_deref(), image_dir);
 
@@ -508,6 +530,7 @@ pub(super) fn project_preview_model(
         active_transform_id,
         transformed_preview_text,
         is_collection_favorite: item.is_favorite,
+        has_rich_format,
     }
 }
 
@@ -538,5 +561,33 @@ mod tests {
         assert_eq!(normalize_display_code_language(None), None);
         assert_eq!(normalize_display_code_language(Some("rust")), Some("rust".to_string()));
         assert_eq!(normalize_display_code_language(Some(" json ")), Some("json".to_string()));
+    }
+
+    #[test]
+    fn projects_has_rich_format_flag_for_text_only() {
+        use super::{project_card_model, project_preview_model};
+        use qollect_core::core::models::{ClipboardItem, WindowMetadata};
+        use std::path::Path;
+
+        let mut text_item = ClipboardItem::new_text(
+            "Formatted table".to_string(),
+            WindowMetadata {
+                source_app: "EXCEL.EXE".to_string(),
+                window_title: "Sheet1".to_string(),
+                source_url: None,
+                is_self: false,
+            },
+        );
+        text_item.metadata = Some(r#"{"source_app":"EXCEL.EXE","has_rich_format":true}"#.to_string());
+
+        let card = project_card_model(&text_item, 0, true, false, None, 1_700_000_000, "zh-CN", Path::new("."));
+        assert!(card.has_rich_format);
+        let preview = project_preview_model(&text_item, Path::new("."), "zh-CN", 1_700_000_000, None, vec![], None);
+        assert!(preview.has_rich_format);
+
+        let mut image_item = text_item.clone();
+        image_item.type_ = "image".to_string();
+        let img_card = project_card_model(&image_item, 0, false, false, None, 1_700_000_000, "zh-CN", Path::new("."));
+        assert!(!img_card.has_rich_format);
     }
 }

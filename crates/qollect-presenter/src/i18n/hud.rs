@@ -194,6 +194,10 @@ pub struct HudText {
     pub lb_next_img: &'static str,
     pub lb_actual_size: &'static str,
     pub loading_more: &'static str,
+    pub badge_rich_format: &'static str,
+    pub tip_rich_format_badge: &'static str,
+    pub ctx_quick_paste_plain: &'static str,
+    pub tip_preview_paste_rich: &'static str,
 }
 
 pub static HUD_ZH: HudText = HudText {
@@ -376,6 +380,10 @@ pub static HUD_ZH: HudText = HudText {
     lb_next_img: "下一张 (→)",
     lb_actual_size: "1:1 原尺寸",
     loading_more: "正在加载更多...",
+    badge_rich_format: "富文本",
+    tip_rich_format_badge: "含原格式（Enter 保留格式粘贴 · Shift+Enter 纯文本粘贴）",
+    ctx_quick_paste_plain: "纯文本粘贴",
+    tip_preview_paste_rich: "保留格式粘贴到上一窗口 (Enter · Shift+Enter 纯文本)",
 };
 
 pub static HUD_EN: HudText = HudText {
@@ -558,6 +566,10 @@ pub static HUD_EN: HudText = HudText {
     lb_next_img: "Next (→)",
     lb_actual_size: "1:1 Actual",
     loading_more: "Loading more...",
+    badge_rich_format: "Rich",
+    tip_rich_format_badge: "Formatted content (Enter preserves style · Shift+Enter plain text)",
+    ctx_quick_paste_plain: "Paste as Plain Text",
+    tip_preview_paste_rich: "Paste with formatting (Enter · Shift+Enter plain)",
 };
 
 pub const fn hud_text(locale: Locale) -> &'static HudText {
@@ -999,6 +1011,10 @@ impl HudText {
             ("lb_next_img", self.lb_next_img),
             ("lb_actual_size", self.lb_actual_size),
             ("loading_more", self.loading_more),
+            ("badge_rich_format", self.badge_rich_format),
+            ("tip_rich_format_badge", self.tip_rich_format_badge),
+            ("ctx_quick_paste_plain", self.ctx_quick_paste_plain),
+            ("tip_preview_paste_rich", self.tip_preview_paste_rich),
         ]
     }
 }

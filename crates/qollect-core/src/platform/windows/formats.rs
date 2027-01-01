@@ -87,20 +87,24 @@ impl WindowsClipboard {
         let has_explicit_png = Self::has_explicit_png_format_available();
         let has_dib_or_bitmap = Self::has_dib_or_bitmap_format_available();
         let has_rich_doc = Self::has_rich_document_format_available();
-        let unicode_text = Self::get_unicode_text();
+        let unicode_and_rich = Self::get_unicode_text_and_rich();
+        let unicode_text_ref = unicode_and_rich.as_ref().map(|(t, _)| t.as_str());
 
         if crate::platform::should_prefer_image_over_text(
             has_explicit_png,
             has_dib_or_bitmap,
             has_rich_doc,
-            unicode_text.as_deref(),
+            unicode_text_ref,
         ) {
             if let Some(buffer) = Self::read_clipboard_image_native_fallback() {
                 return Ok(ClipboardContent::Image(buffer));
             }
         }
 
-        if let Some(text) = unicode_text {
+        if let Some((text, rich_opt)) = unicode_and_rich {
+            if let Some(rich) = rich_opt {
+                return Ok(ClipboardContent::RichText { plain: text, rich });
+            }
             return Ok(ClipboardContent::Text(text));
         }
 
@@ -248,22 +252,42 @@ impl WindowsClipboard {
         }
     }
 
-    /// Lightweight `SourceURL:` sniff from Windows `CF_HTML` (`HTML Format`) header (zero UIA).
-    /// Reads at most 4096 leading bytes while holding the clipboard lock briefly.
-    pub(super) fn get_cf_html_source_url() -> Option<String> {
+    fn html_clipboard_format_id() -> u32 {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::sync::OnceLock;
-        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
         static FMT_HTML: OnceLock<u32> = OnceLock::new();
-        let html_fmt = *FMT_HTML.get_or_init(|| {
+        *FMT_HTML.get_or_init(|| {
             let wide: Vec<u16> = OsStr::new("HTML Format")
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
             unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr())) }
-        });
+        })
+    }
+
+    fn rtf_clipboard_format_id() -> u32 {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::OnceLock;
+
+        static FMT_RTF: OnceLock<u32> = OnceLock::new();
+        *FMT_RTF.get_or_init(|| {
+            let wide: Vec<u16> = OsStr::new("Rich Text Format")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr())) }
+        })
+    }
+
+    /// Lightweight `SourceURL:` sniff from Windows `CF_HTML` (`HTML Format`) header (zero UIA).
+    /// Reads at most 4096 leading bytes while holding the clipboard lock briefly.
+    pub(super) fn get_cf_html_source_url() -> Option<String> {
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        let html_fmt = Self::html_clipboard_format_id();
         if html_fmt == 0 {
             return None;
         }
@@ -293,7 +317,36 @@ impl WindowsClipboard {
         }
     }
 
-    fn get_unicode_text() -> Option<String> {
+    /// Read a registered format while the caller already holds `ClipboardGuard`, rejecting
+    /// oversized allocations before `GlobalLock` to keep multi-megabyte Office blobs zero-copy.
+    unsafe fn read_bounded_format_locked(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        if fmt == 0 || IsClipboardFormatAvailable(fmt).is_err() {
+            return None;
+        }
+        let handle = GetClipboardData(fmt).ok()?;
+        if handle.is_invalid() {
+            return None;
+        }
+        let hglobal = HGLOBAL(handle.0);
+        let total_size = GlobalSize(hglobal);
+        // Allow small trailing heap alignment/NUL slack before exact NUL-trimmed limit validation.
+        if total_size == 0 || total_size > max_bytes.saturating_add(4096) {
+            return None;
+        }
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, total_size).to_vec();
+        let _ = GlobalUnlock(hglobal);
+        Some(bytes)
+    }
+
+    /// Single-lock read of `CF_UNICODETEXT` alongside optional bounded `CF_HTML` and `RTF`.
+    fn get_unicode_text_and_rich() -> Option<(String, Option<crate::core::models::RichClipboardPayload>)>
+    {
         use windows::Win32::System::Memory::*;
 
         const CF_UNICODETEXT: u32 = 13;
@@ -317,13 +370,46 @@ impl WindowsClipboard {
             let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
             let text = String::from_utf16_lossy(&slice[..nul_pos]);
             let _ = GlobalUnlock(hglobal);
-            Some(text)
+
+            let (raw_html, raw_rtf) = if !text.trim().is_empty() {
+                let max_bytes = crate::core::models::MAX_RICH_FORMAT_BYTES;
+                let html = Self::read_bounded_format_locked(
+                    Self::html_clipboard_format_id(),
+                    max_bytes,
+                );
+                let rtf = Self::read_bounded_format_locked(
+                    Self::rtf_clipboard_format_id(),
+                    max_bytes,
+                );
+                (html, rtf)
+            } else {
+                (None, None)
+            };
+
+            drop(_clip_guard);
+
+            let rich = crate::platform::build_bounded_rich_payload(
+                raw_html.as_deref(),
+                raw_rtf.as_deref(),
+            );
+            Some((text, rich))
         }
     }
 
     pub(super) fn set_unicode_text(
         owner: Option<HWND>,
         plain: &str,
+    ) -> Result<(), ClipboardError> {
+        Self::set_rich_text(owner, plain, None, None)
+    }
+
+    /// Atomically write `CF_UNICODETEXT` and optional NUL-terminated `CF_HTML` / `RTF` formats
+    /// in a single `OpenClipboard` + `EmptyClipboard` transaction.
+    pub(super) fn set_rich_text(
+        owner: Option<HWND>,
+        plain: &str,
+        html: Option<&[u8]>,
+        rtf: Option<&[u8]>,
     ) -> Result<(), ClipboardError> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
@@ -332,6 +418,32 @@ impl WindowsClipboard {
         const CF_UNICODETEXT: u32 = 13;
         let wide: Vec<u16> = OsStr::new(plain).encode_wide().chain(Some(0)).collect();
         let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        let put_nul_terminated = |fmt: u32, data: &[u8]| -> Result<(), ClipboardError> {
+            unsafe {
+                let alloc_len = data.len().saturating_add(1);
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, alloc_len).map_err(|e| {
+                    ClipboardError::AccessError(format!("GlobalAlloc failed: {}", e))
+                })?;
+                let ptr = GlobalLock(hmem);
+                if ptr.is_null() {
+                    let _ = GlobalFree(Some(hmem));
+                    return Err(ClipboardError::AccessError("GlobalLock failed".to_string()));
+                }
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+                *(ptr as *mut u8).add(data.len()) = 0;
+                let _ = GlobalUnlock(hmem);
+                let handle = HANDLE(hmem.0 as isize as *mut _);
+                if let Err(e) = SetClipboardData(fmt, Some(handle)) {
+                    let _ = GlobalFree(Some(hmem));
+                    return Err(ClipboardError::AccessError(format!(
+                        "SetClipboardData({}) failed: {}",
+                        fmt, e
+                    )));
+                }
+            }
+            Ok(())
+        };
 
         unsafe {
             let _clip_guard =
@@ -356,6 +468,19 @@ impl WindowsClipboard {
                     "SetClipboardData(CF_UNICODETEXT) failed: {}",
                     e
                 )));
+            }
+
+            if let Some(html_bytes) = html.filter(|b| !b.is_empty()) {
+                let html_fmt = Self::html_clipboard_format_id();
+                if html_fmt != 0 {
+                    let _ = put_nul_terminated(html_fmt, html_bytes);
+                }
+            }
+            if let Some(rtf_bytes) = rtf.filter(|b| !b.is_empty()) {
+                let rtf_fmt = Self::rtf_clipboard_format_id();
+                if rtf_fmt != 0 {
+                    let _ = put_nul_terminated(rtf_fmt, rtf_bytes);
+                }
             }
         }
         Ok(())

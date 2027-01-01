@@ -25,6 +25,7 @@ pub struct CardContextMenuState {
     pub snippet: String,
     pub is_selected: bool,
     pub is_collection_card: bool,
+    pub has_rich_format: bool,
     pub transforms: Vec<(TransformRuleId, String)>,
     pub position: Point<Pixels>,
     pub selected_row: Option<usize>,
@@ -39,7 +40,8 @@ impl CardContextMenuState {
         Self {
             seq: CONTEXT_MENU_SEQ.fetch_add(1, Ordering::Relaxed),
             card_index, item_id: card.id.to_string(), item_type: card.item_type.clone(),
-            snippet: card.snippet.clone(), is_selected, is_collection_card, transforms, position,
+            snippet: card.snippet.clone(), is_selected, is_collection_card,
+            has_rich_format: card.has_rich_format, transforms, position,
             selected_row: None, scroll_handle: ScrollHandle::new(),
         }
     }
@@ -54,6 +56,7 @@ impl CardContextMenuState {
             return vec![C::MergeSelectedPaste, C::CycleQueueMode, C::BatchFavorite, C::EditTags, C::MergeAsNote, C::ClearSelection, C::Delete];
         }
         let mut cmds = vec![C::Copy, C::ToggleMultiSelect, C::QuickPaste];
+        if self.has_rich_format { cmds.push(C::QuickPastePlain); }
         if self.is_collection_card && self.card_index > 0 { cmds.push(C::PinFavoriteToTop); }
         cmds.extend(self.transforms.iter().take(4).map(|(id, _)| C::ApplyTransform(*id)));
         cmds.extend([C::EditTags, C::EditNote]);
@@ -68,7 +71,7 @@ impl CardContextMenuState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuCommand {
-    Copy, ToggleMultiSelect, QuickPaste, PinFavoriteToTop, ApplyTransform(TransformRuleId),
+    Copy, ToggleMultiSelect, QuickPaste, QuickPastePlain, PinFavoriteToTop, ApplyTransform(TransformRuleId),
     MergeSelectedPaste, CycleQueueMode, BatchFavorite, MergeAsNote, ClearSelection,
     EditTags, EditNote, EditContent,
     SendEmail, // [CORE MANDATORY FEATURE — DO NOT REMOVE]
@@ -145,6 +148,9 @@ where
         rows.push(make_row("ctx-copy".into(), "copy", h.ctx_copy.into(), Some(sc_copy), false, ContextMenuCommand::Copy, cx));
         rows.push(make_row("ctx-multi".into(), "square-check", if menu.is_selected { h.ctx_exit_multi } else { h.ctx_enter_multi }.into(), Some(sc_multi), false, ContextMenuCommand::ToggleMultiSelect, cx));
         rows.push(make_row("ctx-paste".into(), "clipboard-paste", h.ctx_quick_paste.into(), Some("Enter"), false, ContextMenuCommand::QuickPaste, cx));
+        if menu.has_rich_format {
+            rows.push(make_row("ctx-paste-plain".into(), "file-text", h.ctx_quick_paste_plain.into(), Some("Shift+Enter"), false, ContextMenuCommand::QuickPastePlain, cx));
+        }
         if menu.is_collection_card && menu.card_index > 0 {
             rows.push(make_row("ctx-pin-fav".into(), "arrow-up-to-line", h.ctx_pin_fav_top.into(), None, false, ContextMenuCommand::PinFavoriteToTop, cx));
         }
@@ -201,12 +207,14 @@ mod tests {
         let m = CardContextMenuState {
             seq: 1, card_index: 1, item_id: "id-1".into(), item_type: "link".into(),
             snippet: "https://example.com".into(), is_selected: false, is_collection_card: true,
+            has_rich_format: true,
             transforms: vec![(TransformRuleId::UrlDecode, "URL".into())],
             position: point(px(10.), px(10.)), selected_row: None, scroll_handle: ScrollHandle::new(),
         };
         let multi = m.selectable_commands(2);
         assert_eq!(multi.len(), 7);
         let single = m.selectable_commands(0);
+        assert!(single.contains(&ContextMenuCommand::QuickPastePlain));
         assert!(single.contains(&ContextMenuCommand::PinFavoriteToTop));
         assert!(single.contains(&ContextMenuCommand::ApplyTransform(TransformRuleId::UrlDecode)));
     }

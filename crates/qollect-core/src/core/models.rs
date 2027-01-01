@@ -444,9 +444,36 @@ pub struct WindowMetadata {
     pub is_self: bool,
 }
 
+/// Maximum raw byte size retained for a single rich clipboard format (`CF_HTML` or `RTF`).
+pub const MAX_RICH_FORMAT_BYTES: usize = 512 * 1024;
+/// Maximum combined byte size (`html + rtf`) retained for one clipboard item.
+pub const MAX_RICH_FORMAT_TOTAL_BYTES: usize = 768 * 1024;
+
+/// Bounded rich-format representations captured alongside plain text on Windows.
+/// Never joined into list projections; fetched on demand only on non-plain-text paste.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RichClipboardPayload {
+    pub html: Option<Vec<u8>>,
+    pub rtf: Option<Vec<u8>>,
+}
+
+impl RichClipboardPayload {
+    pub fn is_empty(&self) -> bool {
+        self.html.as_ref().is_none_or(Vec::is_empty) && self.rtf.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.html.as_ref().map_or(0, Vec::len) + self.rtf.as_ref().map_or(0, Vec::len)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
     Text(String),
+    RichText {
+        plain: String,
+        rich: RichClipboardPayload,
+    },
     Image(Vec<u8>),
     File(String),
 }
@@ -454,15 +481,29 @@ pub enum ClipboardContent {
 impl ClipboardContent {
     pub fn get_type(&self) -> &str {
         match self {
-            Self::Text(_) => "text",
+            Self::Text(_) | Self::RichText { .. } => "text",
             Self::Image(_) => "image",
             Self::File(_) => "file",
         }
     }
 
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(plain) | Self::RichText { plain, .. } => Some(plain.as_str()),
+            Self::Image(_) | Self::File(_) => None,
+        }
+    }
+
+    pub fn rich_payload(&self) -> Option<&RichClipboardPayload> {
+        match self {
+            Self::RichText { rich, .. } if !rich.is_empty() => Some(rich),
+            _ => None,
+        }
+    }
+
     pub fn to_string(&self) -> String {
         match self {
-            Self::Text(plain) => plain.clone(),
+            Self::Text(plain) | Self::RichText { plain, .. } => plain.clone(),
             Self::Image(_) => "[Image]".to_string(),
             Self::File(path) => path.clone(),
         }

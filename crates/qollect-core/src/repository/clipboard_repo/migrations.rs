@@ -49,7 +49,7 @@ pub(super) fn backup_database_before_migration(
 
 impl ClipboardRepository {
     /// Current schema version. Bump this when adding new migrations.
-    const CURRENT_SCHEMA_VERSION: i64 = 14;
+    const CURRENT_SCHEMA_VERSION: i64 = 15;
 
     pub(super) async fn init_database(&self) -> Result<(), sqlx::Error> {
         // Schema version table (always created first)
@@ -183,9 +183,38 @@ impl ClipboardRepository {
             self.set_schema_version(14).await?;
             println!("[Schema] migrated to version 14: added partial covering index for non-empty tags");
         }
+        if db_version < 15 {
+            self.migrate_v14_to_v15().await?;
+            self.set_schema_version(15).await?;
+            println!("[Schema] migrated to version 15: added bounded clipboard_rich_formats table and dropped legacy clipboard_raw_formats");
+        }
 
         // Always check FTS version and build/upgrade index when needed
         self.migrate_fts_data().await?;
+
+        Ok(())
+    }
+
+    /// V14 -> V15: Add dedicated bounded rich-format storage (`CF_HTML` / `RTF` only, <= 512 KiB each)
+    /// and drop any leftover legacy `clipboard_raw_formats` table from pre-v1.0 databases.
+    async fn migrate_v14_to_v15(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS clipboard_rich_formats (
+                item_id TEXT PRIMARY KEY,
+                html_bytes BLOB,
+                rtf_bytes BLOB,
+                byte_size INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let _ = sqlx::query("DROP TABLE IF EXISTS clipboard_raw_formats")
+            .execute(&self.pool)
+            .await;
 
         Ok(())
     }

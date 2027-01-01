@@ -414,7 +414,7 @@ impl MacHudPalette {
                 input_bg: rgba_alpha(0xFFFFFF, (0.94 + g * 0.06).clamp(0.96, 1.0)),
                 input_border: rgba_alpha(0x000000, 0.065),
                 hairline: rgba_alpha(0x000000, 0.065),
-                icon_circle_bg: rgba_alpha(0x000000, 0.036),
+                icon_circle_bg: rgba_alpha(0x000000, 0.072),
                 icon_muted: rgba_alpha(0x74747E, 1.0),
                 row_hover_bg: rgba_alpha(0x000000, 0.028),
                 row_focused_bg: rgba_alpha(0x007AFF, 0.06),
@@ -568,6 +568,16 @@ impl MacHudPalette {
             }
         };
         (rgba_alpha(hex, bg_a), rgba_alpha(hex, 1.0))
+    }
+
+    /// Restrained mineral slate-teal pair for rich-text (`CF_HTML` / `RTF`) `T` badges:
+    /// distinct from plain neutral gray and link blue without triggering "unread dot" clutter.
+    pub fn rich_text_badge_colors(&self) -> (Hsla, Hsla) {
+        if self.is_dark {
+            (rgba_alpha(0x2DD4BF, 0.13), rgba_alpha(0x2DD4BF, 0.92))
+        } else {
+            (rgba_alpha(0x0F766E, 0.085), rgba_alpha(0x0F766E, 0.92))
+        }
     }
 
     pub fn collection_card_shadows(&self) -> Vec<BoxShadow> {

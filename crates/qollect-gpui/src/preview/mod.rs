@@ -127,13 +127,28 @@ impl QollectHudView {
                                     this.close_preview_drawer(window, cx);
                                 }),
                             ))
-                            .child(
+                            .child({
+                                let rich_replaces_plain_text = preview.has_rich_format
+                                    && preview.item_type == "text"
+                                    && preview.code_language.is_none();
                                 h_flex().min_w_0().items_center().gap(spx(6.)).overflow_hidden()
-                                    .child(
-                                        div().flex_shrink_0().px(spx(6.5)).py(spx(1.5)).rounded(spx(RADIUS_SM))
-                                            .bg(palette.chip_bg).text_size(spx(TEXT_MICRO)).font_medium().text_color(palette.text_secondary)
-                                            .child(header_type_badge),
-                                    )
+                                    .when(!rich_replaces_plain_text, |row| {
+                                        row.child(
+                                            div().flex_shrink_0().px(spx(6.5)).py(spx(1.5)).rounded(spx(RADIUS_SM))
+                                                .bg(palette.chip_bg).text_size(spx(TEXT_MICRO)).font_medium().text_color(palette.text_secondary)
+                                                .child(header_type_badge),
+                                        )
+                                    })
+                                    .when(preview.has_rich_format, |row| {
+                                        let (rich_bg, rich_fg) = palette.rich_text_badge_colors();
+                                        row.child(
+                                            div().id("preview-rich-badge").flex_shrink_0()
+                                                .px(spx(6.5)).py(spx(1.5)).rounded(spx(RADIUS_SM))
+                                                .bg(rich_bg).text_size(spx(TEXT_MICRO)).font_medium().text_color(rich_fg)
+                                                .tooltip(text_tooltip(h.tip_rich_format_badge))
+                                                .child(h.badge_rich_format),
+                                        )
+                                    })
                                     .child(
                                         div().min_w_0().truncate().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(
                                             if preview.source_app.is_empty() {
@@ -142,8 +157,8 @@ impl QollectHudView {
                                                 format!("{} · {}", preview.source_app, preview.time_label)
                                             },
                                         ),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .child(
                         h_flex().flex_shrink_0().items_center().gap(spx(3.))
@@ -173,7 +188,9 @@ impl QollectHudView {
                                 ))
                             })
                             .child(self.render_icon_btn_tip(
-                                "btn-preview-quick-paste", "clipboard-paste", h.tip_preview_paste_now, false, palette.accent, palette,
+                                "btn-preview-quick-paste", "clipboard-paste",
+                                if preview.has_rich_format { h.tip_preview_paste_rich } else { h.tip_preview_paste_now },
+                                false, palette.accent, palette,
                                 cx.listener(move |this, _, window, cx| {
                                     this.dispatch_intent(PresenterAction::QuickPasteById { item_id: paste_id.clone(), plain_text_only: false }, window, cx);
                                 }),

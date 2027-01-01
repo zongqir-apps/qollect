@@ -322,7 +322,7 @@ impl PlatformClipboard for LinuxClipboard {
         let worker_tx = self.worker_tx.clone();
         let last_written_hash = self.last_written_hash.clone();
         tokio::task::spawn_blocking(move || match content {
-            ClipboardContent::Text(plain) => {
+            ClipboardContent::Text(plain) | ClipboardContent::RichText { plain, .. } => {
                 let hash = hash_text(&plain);
                 *last_written_hash.lock() = Some(hash.clone());
                 let res = dispatch_op(&worker_tx, |reply| ClipboardOp::SetText {

@@ -825,3 +825,88 @@
             let _ = std::fs::remove_file(PathBuf::from(p));
         }
     }
+
+    #[tokio::test]
+    async fn rich_formats_lifecycle_enforces_bounds_edit_purge_undo_and_cleanup() {
+        use crate::core::models::{RichClipboardPayload, MAX_RICH_FORMAT_BYTES};
+
+        let db_path = std::env::temp_dir()
+            .join(format!("qollect_rich_repo_{}.db", uuid::Uuid::new_v4()));
+        let repo = ClipboardRepository::new(db_path.clone()).await.unwrap();
+
+        let mut item = ClipboardItem::new_text(
+            "Quarterly Table\t100".to_string(),
+            test_metadata("EXCEL.EXE"),
+        );
+        item.metadata = crate::core::item_metadata::metadata_with_rich_format(
+            item.metadata.as_deref(),
+            true,
+        );
+        repo.insert(&item).await.unwrap();
+
+        let payload = RichClipboardPayload {
+            html: Some(
+                b"Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00000180\r\n<table><tr><td>100</td></tr></table>"
+                    .to_vec(),
+            ),
+            rtf: Some(b"{\\rtf1\\ansi Quarterly Table}".to_vec()),
+        };
+        assert!(repo.save_rich_format(&item.id, &payload).await.unwrap());
+        assert_eq!(repo.get_rich_format(&item.id).await.unwrap(), Some(payload.clone()));
+        assert_eq!(repo.count_rich_formats().await.unwrap(), 1);
+
+        // Oversized payload is rejected silently without overwriting existing valid row.
+        let oversized = RichClipboardPayload {
+            html: Some(vec![b'a'; MAX_RICH_FORMAT_BYTES + 1]),
+            rtf: None,
+        };
+        assert!(!repo.save_rich_format(&item.id, &oversized).await.unwrap());
+        assert_eq!(repo.get_rich_format(&item.id).await.unwrap(), Some(payload.clone()));
+
+        // Metadata/note update (content_updated = false) preserves rich format.
+        let mut note_edit = repo.find_by_id(&item.id).await.unwrap().unwrap();
+        note_edit.user_note = Some("Q1 report".to_string());
+        note_edit.content_updated = false;
+        repo.update(&note_edit).await.unwrap();
+        assert_eq!(repo.get_rich_format(&item.id).await.unwrap(), Some(payload.clone()));
+
+        // Soft-delete preserves rich format across Undo restore.
+        assert!(repo.soft_delete(&item.id).await.unwrap());
+        assert_eq!(repo.get_rich_format(&item.id).await.unwrap(), Some(payload.clone()));
+        assert!(repo.restore_deleted(&item.id).await.unwrap());
+        assert_eq!(repo.get_rich_format(&item.id).await.unwrap(), Some(payload.clone()));
+
+        // Plain-text content edit (content_updated = true) MUST purge stale HTML/RTF & badge flag.
+        let mut content_edit = repo.find_by_id(&item.id).await.unwrap().unwrap();
+        content_edit.content = Some("Edited plain text".to_string());
+        content_edit.content_updated = true;
+        repo.update(&content_edit).await.unwrap();
+        assert_eq!(repo.get_rich_format(&item.id).await.unwrap(), None);
+        let reloaded = repo.find_by_id(&item.id).await.unwrap().unwrap();
+        assert!(!crate::core::item_metadata::metadata_has_rich_format(
+            reloaded.metadata.as_deref()
+        ));
+
+        // Hard delete & retention cleanup leave zero orphan rows.
+        assert!(repo.save_rich_format(&item.id, &payload).await.unwrap());
+        repo.delete(&item.id).await.unwrap();
+        assert_eq!(repo.count_rich_formats().await.unwrap(), 0);
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut expired = ClipboardItem::new_text("old rich item".to_string(), test_metadata("Word.exe"));
+        expired.created_at = now_ts - 90 * 86400;
+        expired.updated_at = now_ts - 90 * 86400;
+        repo.insert(&expired).await.unwrap();
+        assert!(repo.save_rich_format(&expired.id, &payload).await.unwrap());
+        let cleaned = repo.cleanup_expired_items(50000, 7).await.unwrap();
+        assert!(cleaned.iter().any(|t| t.id == expired.id));
+        assert_eq!(repo.count_rich_formats().await.unwrap(), 0);
+
+        repo.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }

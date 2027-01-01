@@ -129,6 +129,41 @@ pub fn merge_ai_retrieval_metadata(
     Some(value.to_string())
 }
 
+/// Read the lightweight `has_rich_format` badge flag from an item's `metadata` JSON.
+pub fn metadata_has_rich_format(metadata_json: Option<&str>) -> bool {
+    metadata_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("has_rich_format").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Set or clear `"has_rich_format": true` inside an item's `metadata` JSON while preserving
+/// all existing user/AI/window fields.
+pub fn metadata_with_rich_format(metadata_json: Option<&str>, has_rich: bool) -> Option<String> {
+    if !has_rich {
+        let raw = metadata_json?;
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Some(raw.to_string());
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("has_rich_format");
+            return Some(value.to_string());
+        }
+        return Some(raw.to_string());
+    }
+
+    let mut value = metadata_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("has_rich_format".to_string(), serde_json::Value::Bool(true));
+        Some(value.to_string())
+    } else {
+        metadata_json.map(str::to_string)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
