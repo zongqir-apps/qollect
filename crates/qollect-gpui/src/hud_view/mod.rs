@@ -30,11 +30,7 @@ pub(crate) const NORMAL_TITLE_BAR_HEIGHT_PX: f32 = 34.0;
 pub(crate) const PREVIEW_DRAWER_INDENT_PX: f32 = 58.0;
 
 pub(crate) fn preview_drawer_geometry(is_compact: bool) -> (f32, f32) {
-    if is_compact {
-        (0.0, 0.0)
-    } else {
-        (NORMAL_TITLE_BAR_HEIGHT_PX, PREVIEW_DRAWER_INDENT_PX)
-    }
+    if is_compact { (0.0, 0.0) } else { (NORMAL_TITLE_BAR_HEIGHT_PX, PREVIEW_DRAWER_INDENT_PX) }
 }
 
 pub(super) const HISTORY_ROW_COMPACT_PX: f32 = 60.0;
@@ -306,18 +302,9 @@ impl QollectHudView {
         }
     }
 
-    pub fn presenter(&self) -> &Arc<QollectPresenter> {
-        &self.presenter
-    }
-
-    pub fn snapshot(&self) -> Arc<ViewSnapshot> {
-        Arc::clone(&self.snapshot)
-    }
-
-    pub fn mark_shown_now(&mut self) {
-        self.last_shown_at = Instant::now();
-        self.ephemeral.wake_seq.bump();
-    }
+    pub fn presenter(&self) -> &Arc<QollectPresenter> { &self.presenter }
+    pub fn snapshot(&self) -> Arc<ViewSnapshot> { Arc::clone(&self.snapshot) }
+    pub fn mark_shown_now(&mut self) { self.last_shown_at = Instant::now(); self.ephemeral.wake_seq.bump(); }
 
     /// Install non-pinned blur-auto-hide observer on real desktop windows.
     /// Exempts pinned HUD, active Settings window, blocking modals, active paste queue, and 260ms grace period.
@@ -343,26 +330,11 @@ impl QollectHudView {
         self._blur_subscription = Some(sub);
     }
 
-    pub(crate) fn has_blocking_modal(&self) -> bool {
-        self.overlays.has_blocking_modal()
-    }
-
-    pub(crate) fn has_active_modal(&self) -> bool {
-        self.overlays.has_active_modal()
-    }
-
-    pub fn set_settings_handles(&mut self, handles: SettingsRuntimeHandles) {
-        self.settings_handles = Some(handles);
-    }
-
-    pub fn cached_image_count(&self, cx: &App) -> usize {
-        self.image_cache.read(cx).len(cx)
-    }
-
-    #[inline]
-    pub(crate) fn should_render_thumbnails(&self) -> bool {
-        self.snapshot.is_panel_visible || self.shell_host.is_native_hud_visible()
-    }
+    pub(crate) fn has_blocking_modal(&self) -> bool { self.overlays.has_blocking_modal() }
+    pub(crate) fn has_active_modal(&self) -> bool { self.overlays.has_active_modal() }
+    pub fn set_settings_handles(&mut self, handles: SettingsRuntimeHandles) { self.settings_handles = Some(handles); }
+    pub fn cached_image_count(&self, cx: &App) -> usize { self.image_cache.read(cx).len(cx) }
+    #[inline] pub(crate) fn should_render_thumbnails(&self) -> bool { self.snapshot.is_panel_visible || self.shell_host.is_native_hud_visible() }
 
     fn focus_search_box_inner(&mut self, reveal_recent: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.open {
@@ -374,24 +346,16 @@ impl QollectHudView {
         cx.notify();
     }
 
-    pub fn focus_search_box_for_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_search_box_inner(false, window, cx);
-    }
-
-    pub fn focus_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_search_box_inner(true, window, cx);
-    }
+    pub fn focus_search_box_for_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_search_box_inner(false, window, cx); }
+    pub fn focus_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_search_box_inner(true, window, cx); }
 
     pub(crate) fn flash_copied_item(&mut self, item_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let seq = self.ephemeral.copy_flash_seq.bump();
         self.ephemeral.copy_flash = Some((item_id, seq));
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(200)).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.ephemeral.copy_flash_seq.matches(seq) { view.ephemeral.copy_flash = None; cx.notify(); }
-            });
-        }).detach();
+        self.schedule_ui_timer(Duration::from_millis(200), window, cx, move |v, _, cx| {
+            if v.ephemeral.copy_flash_seq.matches(seq) { v.ephemeral.copy_flash = None; cx.notify(); }
+        });
     }
 
     pub(super) fn top_inline_tag_match(&self, raw_query: &str) -> Option<String> {
@@ -407,14 +371,9 @@ impl QollectHudView {
             .map(|f| f.tag.clone())
     }
 
-    pub fn focus_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_handle.focus(window, cx);
-    }
-
+    pub fn focus_root(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_handle.focus(window, cx); }
     fn dispatch_if_no_modal(&mut self, action: PresenterAction, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_active_modal() {
-            self.dispatch_intent(action, w, cx);
-        }
+        if !self.has_active_modal() { self.dispatch_intent(action, w, cx); }
     }
 
     fn handle_ui_zoom(&mut self, delta: Option<i8>, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,30 +703,17 @@ fn collapse_whitespace(raw: &str, max_chars: usize, append_ellipsis: bool) -> St
     out.trim().to_string()
 }
 
-pub(crate) fn collapse_whitespace_snippet(raw: &str, max_chars: usize) -> String {
-    collapse_whitespace(raw, max_chars, true)
-}
-
-pub(crate) fn collapse_whitespace_plain(raw: &str, max_chars: usize) -> String {
-    collapse_whitespace(raw, max_chars, false)
-}
+pub(crate) fn collapse_whitespace_snippet(raw: &str, max_chars: usize) -> String { collapse_whitespace(raw, max_chars, true) }
+pub(crate) fn collapse_whitespace_plain(raw: &str, max_chars: usize) -> String { collapse_whitespace(raw, max_chars, false) }
 
 pub(crate) fn resolve_preview_display_text(preview: &PreviewViewModel, locale: Locale) -> String {
     if let Some(ref transformed) = preview.transformed_preview_text {
         transformed.clone()
     } else if preview.item_type == "image" {
-        preview
-            .ocr_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
+        preview.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
             .unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string())
     } else if preview.body_text.is_empty() {
-        preview
-            .ocr_text
-            .clone()
-            .unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string())
+        preview.ocr_text.clone().unwrap_or_else(|| hud_text(locale).preview_binary_empty.to_string())
     } else {
         preview.body_text.clone()
     }

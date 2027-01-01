@@ -2,14 +2,25 @@ use super::*;
 
 impl QollectHudView {
     #[inline]
-    pub(crate) fn locale(&self) -> qollect_presenter::Locale {
-        qollect_presenter::Locale::from_tag(&self.snapshot.language)
-    }
+    pub(crate) fn locale(&self) -> qollect_presenter::Locale { qollect_presenter::Locale::from_tag(&self.snapshot.language) }
 
     #[inline]
     pub(crate) fn show_err(&mut self, err: qollect_presenter::PresenterError, window: &mut Window, cx: &mut Context<Self>) {
-        let msg = err.localized(self.locale());
-        self.show_toast(msg, window, cx);
+        self.show_toast(err.localized(self.locale()), window, cx);
+    }
+
+    pub(super) fn schedule_ui_timer(
+        &self, delay: Duration, window: &mut Window, cx: &mut Context<Self>,
+        on_fire: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update_in(cx, on_fire);
+        }).detach();
+    }
+
+    fn clear_image_cache_if_non_empty(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.image_cache.update(cx, |cache, cx| { if !cache.is_empty(cx) { cache.clear(window, cx); } });
     }
 
     pub fn dispatch_intent(
@@ -120,39 +131,22 @@ impl QollectHudView {
 
         if ui_scale_changed {
             crate::theme::apply_ui_scale(self.snapshot.ui_scale_pct, cx);
-        }
-
-        if ui_scale_changed {
             let scale = crate::theme::ui_scale_factor(self.snapshot.ui_scale_pct);
             let prefs = self.presenter.load_ui_prefs();
-            let (win_w, win_h) = crate::host::resolve_hud_window_size_scaled(
-                prefs.normal_width,
-                prefs.normal_height,
-                scale,
-            );
+            let (win_w, win_h) = crate::host::resolve_hud_window_size_scaled(prefs.normal_width, prefs.normal_height, scale);
             self.shell_host.update_target_logical_size(win_w, win_h);
             if self.snapshot.is_panel_visible {
                 self.shell_host.record_applied_scale_pct(self.snapshot.ui_scale_pct);
                 let resize_seq = self.ephemeral.native_resize_seq.bump();
                 if self.shell_host.supports_native_resize() {
-                    // Defer Win32 SetWindowPos outside GPUI's active App::borrow_mut() scope:
-                    // synchronous SetWindowPos dispatches WM_SIZE re-entrantly, which causes GPUI's
-                    // on_resize -> handle.update -> app.try_borrow_mut() to fail with BorrowMutError
-                    // and leaves Window.viewport_size stuck at the previous size.
+                    // Defer Win32 SetWindowPos outside GPUI's active App::borrow_mut() scope so
+                    // synchronous WM_SIZE doesn't fail try_borrow_mut() and stale Window.viewport_size.
                     let host = Arc::clone(&self.shell_host);
                     cx.spawn_in(window, async move |this, cx| {
-                        let is_latest = this
-                            .update(cx, |v, _| v.ephemeral.native_resize_seq.matches(resize_seq))
-                            .unwrap_or(false);
-                        if !is_latest {
-                            return;
-                        }
+                        if !this.update(cx, |v, _| v.ephemeral.native_resize_seq.matches(resize_seq)).unwrap_or(false) { return; }
                         let _ = host.resize_and_clamp_native(win_w, win_h);
-                        let _ = this.update_in(cx, |_, window, cx| {
-                            window.bounds_changed(cx);
-                        });
-                    })
-                    .detach();
+                        let _ = this.update_in(cx, |_, window, cx| window.bounds_changed(cx));
+                    }).detach();
                 } else {
                     window.resize(size(px(win_w), px(win_h)));
                     self.shell_host.clamp_to_work_area(win_w, win_h);
@@ -180,19 +174,14 @@ impl QollectHudView {
                 if let Some(top_id) = self.snapshot.cards.first().map(|c| c.id.to_string()) {
                     let seq = self.ephemeral.new_card_flash_seq.bump();
                     self.ephemeral.new_card_flash = Some((top_id, seq));
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_millis(ANIM_NEW_CARD_MS + 120)).await;
-                        let _ = this.update(cx, |v, cx| {
-                            if v.ephemeral.new_card_flash_seq.matches(seq) { v.ephemeral.new_card_flash = None; cx.notify(); }
-                        });
-                    }).detach();
+                    self.schedule_ui_timer(Duration::from_millis(ANIM_NEW_CARD_MS + 120), window, cx, move |v, _, cx| {
+                        if v.ephemeral.new_card_flash_seq.matches(seq) { v.ephemeral.new_card_flash = None; cx.notify(); }
+                    });
                 }
             }
         }
 
-        let queue_active = self.snapshot.is_panel_visible
-            && self.snapshot.queue_mode != PasteQueueMode::Off
-            && !self.snapshot.selected_ids.is_empty();
+        let queue_active = self.snapshot.is_panel_visible && self.snapshot.queue_mode != PasteQueueMode::Off && !self.snapshot.selected_ids.is_empty();
         if queue_active && !self.shell_host.is_always_on_top() {
             self.shell_host.set_always_on_top(true);
             self.queue_auto_pinned = true;
@@ -205,28 +194,19 @@ impl QollectHudView {
             self.ephemeral.last_data_cleared_seq = self.snapshot.data_cleared_seq;
             self.overlays.dismiss_for_data_clear();
             self.preview.open = false;
-            self.image_cache.update(cx, |cache, cx| {
-                if !cache.is_empty(cx) {
-                    cache.clear(window, cx);
-                }
-            });
+            self.clear_image_cache_if_non_empty(window, cx);
             self.search.tag_filter_input.update(cx, |inp, cx| inp.set_value("", window, cx));
         }
 
         if was_visible && !self.snapshot.is_panel_visible {
             if let Some(m) = self.overlays.modal.quick_note().filter(|m| m.editing_item_id.is_none()) {
                 let draft = m.textarea.read(cx).value().to_string();
-                self.presenter.update_ui_prefs_async(move |prefs| {
-                    prefs.quick_note_draft = draft;
-                });
+                self.presenter.update_ui_prefs_async(move |prefs| { prefs.quick_note_draft = draft; });
             }
             if let Some((x, y)) = self.presenter.system_port().last_hud_position() {
                 let prefs = self.presenter.load_ui_prefs();
                 if prefs.last_hud_x != Some(x) || prefs.last_hud_y != Some(y) {
-                    self.presenter.update_ui_prefs_async(move |p| {
-                        p.last_hud_x = Some(x);
-                        p.last_hud_y = Some(y);
-                    });
+                    self.presenter.update_ui_prefs_async(move |p| { p.last_hud_x = Some(x); p.last_hud_y = Some(y); });
                 }
             }
             self.save_hud_viewport_size(window, prev_scale_pct);
@@ -243,28 +223,13 @@ impl QollectHudView {
             let seq = self.ephemeral.image_cache_clear.bump();
             let delay = self.hidden_image_cache_grace;
             if had_lightbox || delay.is_zero() {
-                self.image_cache.update(cx, |cache, cx| {
-                    if !cache.is_empty(cx) {
-                        cache.clear(window, cx);
+                self.clear_image_cache_if_non_empty(window, cx);
+            } else {
+                self.schedule_ui_timer(delay, window, cx, move |view, window, cx| {
+                    if view.ephemeral.image_cache_clear.matches(seq) && !view.snapshot.is_panel_visible && !view.shell_host.is_native_hud_visible() {
+                        view.clear_image_cache_if_non_empty(window, cx);
                     }
                 });
-            } else {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(delay).await;
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        if view.ephemeral.image_cache_clear.matches(seq)
-                            && !view.snapshot.is_panel_visible
-                            && !view.shell_host.is_native_hud_visible()
-                        {
-                            view.image_cache.update(cx, |cache, cx| {
-                                if !cache.is_empty(cx) {
-                                    cache.clear(window, cx);
-                                }
-                            });
-                        }
-                    });
-                })
-                .detach();
             }
         } else if self.snapshot.is_panel_visible {
             self.ephemeral.image_cache_clear.bump();
@@ -311,14 +276,11 @@ impl QollectHudView {
                 let code_lang = self.snapshot.preview.as_ref().and_then(|p| p.code_language.as_deref());
                 self.preview.apply_editor_value(next_preview_id, next_preview_text, code_lang, window, cx);
             } else {
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(45)).await;
-                    let _ = this.update_in(cx, |v, w, cx| {
-                        if v.ephemeral.preview_sync.matches(seq) && v.preview.open && v.snapshot.is_panel_visible && v.preview.expanded_id.is_none() {
-                            v.sync_preview_textarea_now(w, cx);
-                        }
-                    });
-                }).detach();
+                self.schedule_ui_timer(Duration::from_millis(45), window, cx, move |v, w, cx| {
+                    if v.ephemeral.preview_sync.matches(seq) && v.preview.open && v.snapshot.is_panel_visible && v.preview.expanded_id.is_none() {
+                        v.sync_preview_textarea_now(w, cx);
+                    }
+                });
             }
         }
 
@@ -366,12 +328,9 @@ impl QollectHudView {
                 }
                 ShellEffect::FocusSearchInput => self.focus_search_box(window, cx),
                 ShellEffect::ScheduleSearchCommit { seq, delay_ms } => {
-                    cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
-                        let _ = this.update_in(cx, |view, window, cx| {
-                            view.dispatch_intent(PresenterAction::CommitDebouncedSearch { seq }, window, cx);
-                        });
-                    }).detach();
+                    self.schedule_ui_timer(Duration::from_millis(delay_ms), window, cx, move |v, w, cx| {
+                        v.dispatch_intent(PresenterAction::CommitDebouncedSearch { seq }, w, cx);
+                    });
                 }
                 ShellEffect::OpenQuickNoteOverlay { item_id } => {
                     let existing = self.snapshot.cards.iter().find(|c| c.id.as_ref() == item_id.as_str())
@@ -406,17 +365,11 @@ impl QollectHudView {
 
     fn set_toast_inner(&mut self, message: String, undo: Option<UndoAction>, duration_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         let seq = self.ephemeral.toast_seq.bump();
-        self.ephemeral.toast = Some(HudToastState {
-            message: SharedString::from(message),
-            undo,
-        });
+        self.ephemeral.toast = Some(HudToastState { message: SharedString::from(message), undo });
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(duration_ms)).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.ephemeral.toast_seq.matches(seq) { view.ephemeral.toast = None; cx.notify(); }
-            });
-        }).detach();
+        self.schedule_ui_timer(Duration::from_millis(duration_ms), window, cx, move |v, _, cx| {
+            if v.ephemeral.toast_seq.matches(seq) { v.ephemeral.toast = None; cx.notify(); }
+        });
     }
 
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {

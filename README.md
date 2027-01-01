@@ -6,11 +6,23 @@ A fast, native **Windows 10/11** clipboard manager built with **Rust + GPUI** (z
 
 > **Instant hotkey -> millisecond search -> paste & go -> low-memory resident.**
 
+<p align="center">
+  <img src="docs/screenshots/hero-banner.png" alt="Qollect — Native Rust + GPUI Clipboard Manager for Windows 10/11" width="840" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/qollect-promo.gif" alt="Qollect 12.5s feature reel: Alt+X summon, Light/Dark palettes, OKLCH Color & JSON preview, Favorites, and Mini mode" width="840" />
+  <br />
+  <sub><a href="docs/screenshots/qollect-promo.mp4">Watch 30fps HD MP4 (1.1 MB)</a></sub>
+</p>
+
 ## Screenshots
 
-| Light · Normal (`420×540`) | Dark · Normal (`420×540`) | Light · Mini (`300×390`) |
+| Light · History (`420×540`) | Dark · History (`420×540`) | Light · Favorites (`420×540`) |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/hud-light-normal.png" alt="Qollect Light Normal with JSON syntax highlighting" width="270" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect Dark Normal with JSON syntax highlighting" width="270" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect Light Mini compact stream" width="180" /> |
+| <img src="docs/screenshots/hud-light-normal.png" alt="Qollect Light Normal History stream" width="265" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect Dark Normal History stream" width="265" /> | <img src="docs/screenshots/hud-light-favorites.png" alt="Qollect Light Favorites view with mineral-tinted cards" width="265" /> |
+| **Color · OKLCH & WCAG Preview** | **Dark · JSON Syntax Preview** | **Light · Mini (`300×390`)** |
+| <img src="docs/screenshots/hud-preview-color.png" alt="Qollect Color preview stage with OKLCH, Tint/Shade, and WCAG contrast" width="265" /> | <img src="docs/screenshots/hud-preview-code-dark.png" alt="Qollect Dark JSON syntax-highlighted preview drawer" width="265" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect Light Mini compact stream" width="192" /> |
 
 ## Platform Focus
 
@@ -35,12 +47,13 @@ Qollect is designed for users who outgrow Windows' built-in clipboard history (`
 ## Key Features
 
 - **Zero-config core workflow**: Press `Alt+X`, type immediately to filter via SQLite FTS5, hit `Enter` to paste and hide back to the tray.
-- **Dual density modes & dual themes**: Switch between compact `Mini (300×390)` and `Normal (420×540)` layouts across History and Favorites views, with calibrated Light and Dark mineral palettes.
+- **Bounded rich-format fidelity (`CF_HTML` + `RTF`)**: Preserves tables and formatting when pasting back into Word, WPS, Feishu, or browsers (`Shift+Enter` always pastes clean plain text), with strict per-item size caps and on-demand loading.
+- **Dual density modes, dual themes & UI scale**: Switch between compact `Mini (300×390)` and `Normal (420×540)` layouts across History and Favorites views, calibrated Light and Dark mineral palettes, and live global UI scaling (`90%–135%`, `Ctrl+= / - / 0`).
 - **Fast retrieval & organization**: Inline `#tag` autocomplete, type filters, `AND/OR` tag facets, date buckets (`Alt+1..4`), quick inline notes (`F2`), multi-select, and FIFO/LIFO paste queues (`Alt+Q`).
 - **Smart preview & local transforms**: Syntax-aware previews, color swatches, URL decode, Base64 decode, JSON pretty/compact, timestamp conversion, mixed-text/OCR quick-entity pills (OTP codes, emails, meeting IDs, embedded links), and offline QR sharing.
 - **Strict cache discipline**: Thumbnails are capped at `640px`, full-resolution images decode only inside the Lightbox, and hiding the HUD clears image caches and trims the working set.
 - **Opt-in integrations (disabled by default, zero idle overhead)**:
-  - **Local / AI OCR**: Extract text from copied screenshots on demand or automatically.
+  - **Native WinRT / AI OCR**: Offline Windows `Windows.Media.Ocr` out of the box (zero resident model RAM), with optional AI Vision fallback.
   - **AI assistant & auto-tagging**: Bring your own API credentials; sensitive patterns are guarded locally.
   - **Intranet SMTP email relay**: Send clipboard items directly through a corporate/internal SMTP server (built-in core workflow, zero cloud dependency).
   - **Self-hosted E2EE Share Relay**: Optional Cloudflare Worker + KV relay under [`share-worker/`](share-worker/README.md) for >450B text, images, and files (empty & disabled by default, local AES-256-GCM, 10-minute TTL, optional Bearer token auth).
@@ -98,6 +111,7 @@ All shortcuts work out of the box; press `?` or `F1` inside the HUD anytime to o
 | `Alt+Q` | Cycle paste queue mode (`Off` / `FIFO` / `LIFO`) |
 | `Ctrl+Shift+M` | Merge-paste selected items |
 | `Ctrl+M` / `Alt+D` | Toggle `Mini` / `Normal` window density |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Adjust or reset global UI scale (`90%–135%`) |
 | `Ctrl+,` | Open Settings |
 | `?` / `F1` | Toggle shortcut cheatsheet |
 | `Esc` | Layered dismiss (modal -> filter/drawer -> selection -> hide) |

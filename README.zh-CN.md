@@ -6,11 +6,23 @@
 
 > **热键瞬开 -> 毫秒检索 -> 粘贴即走 -> 零打扰低占用。**
 
+<p align="center">
+  <img src="docs/screenshots/hero-banner.png" alt="Qollect — 原生 Rust + GPUI Windows 10/11 剪贴板管理器" width="840" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/qollect-promo.gif" alt="Qollect 12.5 秒演示动图：Alt+X 瞬开、明暗矿物主题、OKLCH 色板与 JSON 语法预览、收藏区与 Mini 模式" width="840" />
+  <br />
+  <sub><a href="docs/screenshots/qollect-promo.mp4">查看 30fps 高清 MP4（1.1 MB）</a></sub>
+</p>
+
 ## 界面预览
 
-| 浅色 · Normal (`420×540`) | 深色 · Normal (`420×540`) | 浅色 · Mini (`300×390`) |
+| 浅色 · 历史流 (`420×540`) | 深色 · 历史流 (`420×540`) | 浅色 · 收藏区 (`420×540`) |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/hud-light-normal.png" alt="Qollect 浅色 Normal 视图与 JSON 语法高亮" width="270" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect 深色 Normal 视图与 JSON 语法高亮" width="270" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect 浅色 Mini 紧凑视图" width="180" /> |
+| <img src="docs/screenshots/hud-light-normal.png" alt="Qollect 浅色 Normal 历史流" width="265" /> | <img src="docs/screenshots/hud-dark-normal.png" alt="Qollect 深色 Normal 历史流" width="265" /> | <img src="docs/screenshots/hud-light-favorites.png" alt="Qollect 浅色收藏区低饱和矿物着色卡片" width="265" /> |
+| **色板预览 · OKLCH 与对比度** | **深色预览 · JSON 语法高亮** | **浅色 · Mini** (`300×390`) |
+| <img src="docs/screenshots/hud-preview-color.png" alt="Qollect 色板智能预览：OKLCH、色阶与 WCAG 对比度" width="265" /> | <img src="docs/screenshots/hud-preview-code-dark.png" alt="Qollect 深色 JSON 语法高亮预览抽屉" width="265" /> | <img src="docs/screenshots/hud-light-mini.png" alt="Qollect 浅色 Mini 紧凑视图" width="192" /> |
 
 ## 平台聚焦
 
@@ -35,12 +47,13 @@ Qollect 面向觉得 Windows 自带剪贴板历史（`Win+V`）不够用、希�
 ## 核心特性
 
 - **零配置主链路**：按下 `Alt+X` 唤出即可直接键入检索（SQLite FTS5），按 `Enter` 粘贴并自动隐藏回托盘。
-- **双形态与双主题**：支持 `Mini (300×390)` 与 `Normal (420×540)` 两种窗口密度、历史流与收藏区双视图，以及校准过的浅/深双色矿物主题。
+- **有界富文本保真**（`CF_HTML` + `RTF`）：粘贴回 Word / WPS / 飞书 / 网页时保留表格与排版样式（`Shift+Enter` 始终粘贴纯净文本），严格限制单条体积且仅在粘贴时按需加载。
+- **双形态、双主题与全局缩放**：支持 `Mini (300×390)` 与 `Normal (420×540)` 两种窗口密度、历史流与收藏区双视图、校准过的浅/深双色矿物主题，以及 `90%–135%` 全局 UI 缩放（`Ctrl+= / - / 0`）。
 - **高速检索与整理**：行内 `#标签` 补全、类型筛选、`AND/OR` 标签组合、时间分段（`Alt+1..4`）、内联快捷备注（`F2`）、多选以及 FIFO/LIFO 粘贴队列（`Alt+Q`）。
 - **智能预览与本地转换**：支持色块预览、URL 解码、Base64 解码、JSON 美化/压缩、时间戳换算、混合文本与图片 OCR 快捷实体胶囊（验证码、邮箱、会议号、内嵌链接）及离线二维码分享。
 - **克制的缓存纪律**：入库缩略图封顶 `640px`，原图仅在打开灯箱时按需解码；隐藏回托盘立即清空图片缓存并触发工作集回收。
 - **默认关闭的可选增强**（零空闲开销）：
-  - **本地 / AI OCR**：按需或自动识别截图文字。
+  - **系统原生 WinRT / AI OCR**：默认调用 Windows 内置 `Windows.Media.Ocr` 离线识别（零模型常驻内存），并可选配 AI 视觉模型兜底。
   - **AI 助手与自动打标**：自带 API 凭据，本地敏感信息守卫默认生效。
   - **内网 SMTP 邮件中继**：直连企业/内网 SMTP 服务器发信，无需云端中转（项目保留的核心刚需能力）。
   - **自托管加密分享中继**：位于 [`share-worker/`](share-worker/README.md) 的可选 Cloudflare Worker + KV 模板，用于 >450 字节长文本、图片与文件跨端分享（默认留空关闭，本地 AES-256-GCM 加密，10 分钟自动销毁，支持可选 Bearer Token 鉴权）。
@@ -98,6 +111,7 @@ Get-FileHash -Algorithm SHA256 .\Qollect-Portable-<version>-x64.zip
 | `Alt+Q` | 循环切换粘贴队列模式（关闭 / `FIFO` / `LIFO`） |
 | `Ctrl+Shift+M` | 合并粘贴已选条目 |
 | `Ctrl+M` / `Alt+D` | 切换 `Mini` / `Normal` 窗口密度 |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 调整或重置全局 UI 缩放（`90%–135%`） |
 | `Ctrl+,` | 打开设置 |
 | `?` / `F1` | 开关快捷键速查表 |
 | `Esc` | 分层退出（弹窗 -> 筛选/抽屉 -> 多选 -> 隐藏） |

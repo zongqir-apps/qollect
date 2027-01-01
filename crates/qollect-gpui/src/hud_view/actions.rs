@@ -195,38 +195,23 @@ impl QollectHudView {
             self.show_toast(hud_text(self.locale()).toast_delete_confirm.to_string(), window, cx);
         }
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(2600)).await;
-            let _ = this.update(cx, |v, cx| {
-                if v.ephemeral.pending_delete.matches(seq) {
-                    v.ephemeral.pending_delete_id = None;
-                    cx.notify();
-                }
-            });
-        }).detach();
+        self.schedule_ui_timer(Duration::from_millis(2600), window, cx, move |v, _, cx| {
+            if v.ephemeral.pending_delete.matches(seq) { v.ephemeral.pending_delete_id = None; cx.notify(); }
+        });
     }
 
     pub(crate) fn open_ai_assistant_for_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.snapshot.preview.as_ref() else { return };
-        if p.item_type == "file" {
+        let target = if p.item_type == "file" {
             self.show_toast(hud_text(self.locale()).toast_ai_file_unsupported.to_string(), window, cx);
             return;
-        }
-        let source = if p.item_type == "image" {
-            p.ocr_text.clone().unwrap_or_default()
-        } else {
-            p.body_text.clone()
-        };
-        if source.trim().is_empty() {
+        } else if p.item_type == "image" { p.ocr_text.clone().unwrap_or_default() } else { p.body_text.clone() };
+        if target.trim().is_empty() {
             self.show_toast(hud_text(self.locale()).toast_ai_no_text.to_string(), window, cx);
             return;
         }
-        let seq = self.ephemeral.ai.bump();
-        let item_id = p.id.clone();
-        let loc = self.locale();
-        let modal = AiModalState::new(seq, item_id, source, loc, window, cx, |view, w, cx| {
-            view.handle_ai_modal_event(AiModalEvent::RunCustom, w, cx);
-        });
+        let (seq, item_id, loc) = (self.ephemeral.ai.bump(), p.id.clone(), self.locale());
+        let modal = AiModalState::new(seq, item_id, target, loc, window, cx, |view, w, cx| view.handle_ai_modal_event(AiModalEvent::RunCustom, w, cx));
         self.overlays.open_modal(ActiveModal::Ai(modal));
         cx.notify();
     }
@@ -490,21 +475,8 @@ impl QollectHudView {
             MultiSelectBarEvent::BatchFavorite => {
                 let ids = self.snapshot.selected_ids.clone();
                 if !ids.is_empty() {
-                    let all_fav = ids.iter().all(|id| {
-                        self.snapshot
-                            .cards
-                            .iter()
-                            .find(|c| c.id.as_ref() == id.as_str())
-                            .is_some_and(|c| c.is_collection_favorite)
-                    });
-                    self.dispatch_intent(
-                        PresenterAction::BatchSetFavorite {
-                            item_ids: ids,
-                            favorite: !all_fav,
-                        },
-                        window,
-                        cx,
-                    );
+                    let all_fav = ids.iter().all(|id| self.snapshot.cards.iter().find(|c| c.id.as_ref() == id.as_str()).is_some_and(|c| c.is_collection_favorite));
+                    self.dispatch_intent(PresenterAction::BatchSetFavorite { item_ids: ids, favorite: !all_fav }, window, cx);
                 }
             }
             MultiSelectBarEvent::BatchTag => self.dispatch_intent(PresenterAction::RequestQuickTag, window, cx),

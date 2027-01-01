@@ -223,24 +223,10 @@ impl QollectHudView {
                             .child(
                                 h_flex().flex_1().min_w_0().flex_wrap().items_center().gap(spx(4.))
                                     .when(has_type_filter, |r| {
-                                        r.child(
-                                            h_flex().id("active-type-chip").test_support().px(spx(6.)).py(spx(1.5)).gap(spx(3.)).items_center().rounded(spx(RADIUS_PILL))
-                                                .bg(palette.accent_soft_bg).text_size(spx(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
-                                                .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::SetTypeFilter(ContentTypeFilter::All), w, cx)))
-                                                .child(lucide_icon("layers", 9.0, palette.accent))
-                                                .child(type_lbl)
-                                                .child(lucide_icon("x", 9.0, palette.accent)),
-                                        )
+                                        r.child(self.render_dismissible_filter_chip("active-type-chip", Some("layers"), type_lbl, true, palette, cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::SetTypeFilter(ContentTypeFilter::All), w, cx))))
                                     })
                                     .when_some(af.source_app.clone(), |r, src| {
-                                        r.child(
-                                            h_flex().id("active-source-chip").test_support().px(spx(6.)).py(spx(1.5)).gap(spx(3.)).items_center().rounded(spx(RADIUS_PILL))
-                                                .bg(palette.accent_soft_bg).text_size(spx(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
-                                                .on_click(cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::SetSourceFilter(None), w, cx)))
-                                                .child(lucide_icon("app-window", 9.0, palette.accent))
-                                                .child(src)
-                                                .child(lucide_icon("x", 9.0, palette.accent)),
-                                        )
+                                        r.child(self.render_dismissible_filter_chip("active-source-chip", Some("app-window"), src, true, palette, cx.listener(|t, _, w, cx| t.dispatch_intent(PresenterAction::SetSourceFilter(None), w, cx))))
                                     })
                                     .when(show_tags && multi_tags, |r| r.child(
                                         div().id("btn-active-tag-mode").px(spx(5.)).py(spx(1.5)).rounded(spx(RADIUS_XS)).bg(palette.chip_bg)
@@ -251,11 +237,7 @@ impl QollectHudView {
                                     .when(show_tags, |r| {
                                         r.children(af.selected_tags.iter().enumerate().map(|(ix, tag)| {
                                             let rem = tag.clone();
-                                            h_flex().id(("active-tag-chip", ix)).px(spx(6.)).py(spx(1.5)).gap(spx(3.)).items_center().rounded(spx(RADIUS_PILL))
-                                                .bg(palette.accent_soft_bg).text_size(spx(TEXT_MICRO)).text_color(palette.accent).cursor_pointer()
-                                                .on_click(cx.listener(move |t, _, w, cx| t.dispatch_intent(PresenterAction::ToggleTagFilter(rem.clone()), w, cx)))
-                                                .child(tag.clone())
-                                                .child(lucide_icon("x", 9.0, palette.accent))
+                                            self.render_dismissible_filter_chip(("active-tag-chip", ix), None, tag.clone(), false, palette, cx.listener(move |t, _, w, cx| t.dispatch_intent(PresenterAction::ToggleTagFilter(rem.clone()), w, cx)))
                                         }))
                                     }),
                             )
@@ -327,6 +309,17 @@ impl QollectHudView {
     }
 
     // Note/QuickNote overlays live in `crate::preview::overlays`.
+
+    fn render_dismissible_filter_chip(
+        &self, id: impl Into<ElementId>, leading_icon: Option<&'static str>, label: impl Into<SharedString>,
+        with_test_support: bool, palette: &MacHudPalette, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui_kit::AnyElement {
+        let chip = h_flex().id(id).px(spx(6.)).py(spx(1.5)).gap(spx(3.)).items_center().rounded(spx(RADIUS_PILL))
+            .bg(palette.accent_soft_bg).text_size(spx(TEXT_MICRO)).text_color(palette.accent).cursor_pointer().on_click(on_click)
+            .when_some(leading_icon, |el, ic| el.child(lucide_icon(ic, 9.0, palette.accent)))
+            .child(label.into()).child(lucide_icon("x", 9.0, palette.accent));
+        if with_test_support { chip.test_support().into_any_element() } else { chip.into_any_element() }
+    }
 
     pub(super) fn render_hidden_status_beacon(&self) -> impl IntoElement {
         let status_label = SharedString::from(format!(

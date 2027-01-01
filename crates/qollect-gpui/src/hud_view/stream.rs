@@ -202,9 +202,8 @@ impl QollectHudView {
                 t.dispatch_intent(PresenterAction::ToggleCollectionFavorite { item_id: Some(id_fav.to_string()) }, w, cx);
             })));
 
+        let show_source = self.should_show_source_chip(card);
         let (badge_bg, badge_fg) = palette.type_badge_colors(&card.item_type, card.code_language.as_deref());
-        let redundant_source = self.snapshot.active_filter.source_app.as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case(&card.source_app));
         let flash_seq = self.ephemeral.copy_flash.as_ref().filter(|(id, _)| id.as_str() == card.id.as_ref()).map(|(_, s)| *s);
         let new_flash_seq = self.ephemeral.new_card_flash.as_ref().filter(|(id, _)| id.as_str() == card.id.as_ref()).map(|(_, s)| *s);
         let row_el = self.attach_card_pointer_handlers(
@@ -239,7 +238,7 @@ impl QollectHudView {
                                     .child(lucide_icon(type_icon, 10.0, icon_fg))
                             })
                             .child(div().flex_shrink_0().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(card.time_label.clone()))
-                            .when(!redundant_source && !card.source_app.is_empty() && !card.source_app.eq_ignore_ascii_case("unknown"), |row| {
+                            .when(show_source, |row| {
                                 row.child(self.render_source_app_chip(("hud-card-source-app", ix), &card.source_app, None, palette, cx))
                             })
                             .when(card.is_collection_favorite && !show_hover_pill, |row| {
@@ -521,8 +520,7 @@ impl QollectHudView {
         let show_hover_pill = color_picker_open || self.stream.hovered_card_id.as_deref() == Some(card.id.as_ref());
         let fav_color = if card.is_collection_favorite { palette.favorite_gold } else { palette.icon_muted };
         let h = hud_text(self.locale());
-        let redundant_source = self.snapshot.active_filter.source_app.as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case(&card.source_app));
+        let show_source = self.should_show_source_chip(card);
         let scale = crate::theme::ui_scale_factor(self.snapshot.ui_scale_pct);
         let card_height = estimate_row_height_px_scaled(card, true, color_picker_open, is_compact, scale);
         self.attach_card_pointer_handlers(
@@ -558,7 +556,7 @@ impl QollectHudView {
                                             .child(lucide_icon(type_icon, 11.0, icon_fg))
                                     })
                                     .child(div().flex_shrink_0().text_size(spx(TEXT_MICRO)).text_color(palette.text_tertiary).child(card.time_label.clone()))
-                                    .when(!redundant_source && !card.source_app.is_empty() && !card.source_app.eq_ignore_ascii_case("unknown"), |r| {
+                                    .when(show_source, |r| {
                                         r.child(self.render_source_app_chip(("coll-card-source-app", ix), &card.source_app, Some(96.0), palette, cx))
                                     })
                                     .when_some(card.user_note.clone(), |r, note| {
@@ -625,69 +623,40 @@ impl QollectHudView {
             .into_any_element()
     }
 
+    fn should_show_source_chip(&self, card: &CardViewModel) -> bool {
+        !card.source_app.is_empty()
+            && !card.source_app.eq_ignore_ascii_case("unknown")
+            && !self.snapshot.active_filter.source_app.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&card.source_app))
+    }
+
     pub(crate) fn render_quick_entity_button(
-        &self,
-        id: (&'static str, usize),
-        entity: &QuickEntity,
-        compact: bool,
-        palette: &MacHudPalette,
-        cx: &mut Context<Self>,
+        &self, id: (&'static str, usize), entity: &QuickEntity, compact: bool, palette: &MacHudPalette, cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let icon = match entity.kind {
-            QuickEntityKind::VerificationCode => "key-round",
-            QuickEntityKind::MeetingId => "video",
-            QuickEntityKind::Url => "link",
-            QuickEntityKind::Email => "mail",
+            QuickEntityKind::VerificationCode => "key-round", QuickEntityKind::MeetingId => "video",
+            QuickEntityKind::Url => "link", QuickEntityKind::Email => "mail",
         };
         let is_otp = entity.kind == QuickEntityKind::VerificationCode;
         let display_text = if !compact && entity.kind == QuickEntityKind::Url {
-            entity
-                .value
-                .strip_prefix("https://")
-                .or_else(|| entity.value.strip_prefix("http://"))
-                .unwrap_or(&entity.label)
-                .to_string()
-        } else {
-            entity.label.clone()
-        };
+            entity.value.strip_prefix("https://").or_else(|| entity.value.strip_prefix("http://")).unwrap_or(&entity.label).to_string()
+        } else { entity.label.clone() };
         let value_to_paste = entity.value.clone();
-        let pill_bg = if is_otp { palette.accent_soft_bg } else { palette.chip_bg };
-        let pill_fg = if is_otp { palette.accent } else { palette.text_secondary };
-        let icon_fg = if is_otp { palette.accent } else { palette.icon_muted };
-        let hover_bg = if is_otp { palette.hover_pill_bg } else { palette.accent_soft_bg };
-        h_flex()
-            .id(id)
-            .test_support()
-            .max_w(spx(if compact { 184. } else { 280. }))
-            .px(spx(7.))
-            .py(spx(1.))
-            .gap(spx(3.5))
-            .items_center()
-            .rounded(spx(RADIUS_PILL))
-            .bg(pill_bg)
-            .border_1()
-            .border_color(if is_otp { palette.accent_soft_bg } else { palette.hairline })
-            .text_size(spx(TEXT_MICRO))
-            .text_color(pill_fg)
-            .overflow_hidden()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
+        let (pill_bg, pill_fg, icon_fg, hover_bg) = if is_otp {
+            (palette.accent_soft_bg, palette.accent, palette.accent, palette.hover_pill_bg)
+        } else {
+            (palette.chip_bg, palette.text_secondary, palette.icon_muted, palette.accent_soft_bg)
+        };
+        h_flex().id(id).test_support().max_w(spx(if compact { 184. } else { 280. }))
+            .px(spx(7.)).py(spx(1.)).gap(spx(3.5)).items_center().rounded(spx(RADIUS_PILL))
+            .bg(pill_bg).border_1().border_color(if is_otp { palette.accent_soft_bg } else { palette.hairline })
+            .text_size(spx(TEXT_MICRO)).text_color(pill_fg).overflow_hidden().cursor_pointer().hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 let copy_only = ev.modifiers().shift || ev.modifiers().control || ev.modifiers().alt;
-                this.dispatch_intent(
-                    PresenterAction::PasteQuickEntity {
-                        value: value_to_paste.clone(),
-                        auto_paste: !copy_only,
-                    },
-                    window,
-                    cx,
-                );
+                this.dispatch_intent(PresenterAction::PasteQuickEntity { value: value_to_paste.clone(), auto_paste: !copy_only }, window, cx);
             }))
-            .child(lucide_icon(icon, 9.5, icon_fg))
-            .child(div().min_w_0().truncate().child(display_text))
-            .into_any_element()
+            .child(lucide_icon(icon, 9.5, icon_fg)).child(div().min_w_0().truncate().child(display_text)).into_any_element()
     }
 
     // 3. Indented Preview Drawer lives in `crate::preview` (`src/preview/mod.rs`).
