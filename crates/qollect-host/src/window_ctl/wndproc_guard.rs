@@ -106,6 +106,7 @@ mod hud_wndproc_guard {
     const HOTKEY_ID_TOGGLE_HUD: i32 = 0x514C_0001;
     const WM_APP_HUD_COMMAND: u32 = WM_APP + 41;
     const WM_APP_REBIND_HUD_HOTKEY: u32 = WM_APP + 42;
+    const WM_APP_START_NATIVE_DRAG: u32 = WM_APP + 43;
 
     /// Disable OS DWM non-client frame, shadow, system rounding, 1px border, and open/close
     /// transitions on the transparent `WindowKind::PopUp` HUD so GPUI renders smooth GPU-antialiased
@@ -304,6 +305,15 @@ mod hud_wndproc_guard {
         }
     }
 
+    pub(crate) fn post_native_drag_start(raw_hwnd: usize) {
+        if raw_hwnd != 0 {
+            let hwnd = HWND(raw_hwnd as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_START_NATIVE_DRAG, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub(crate) fn rebind_hud_hotkey(
         next: Option<ParsedGlobalHotkey>,
         is_zh: bool,
@@ -475,6 +485,10 @@ mod hud_wndproc_guard {
                 );
                 return LRESULT(0);
             }
+            WM_APP_START_NATIVE_DRAG => {
+                crate::win32_drag::execute_staged_ole_drag_on_ui_thread(hwnd.0 as usize);
+                return LRESULT(0);
+            }
             WM_APP_REBIND_HUD_HOTKEY => {
                 if let Some((next, is_zh)) = HOTKEY_REBIND.take_request() {
                     let res = apply_hud_hotkey_on_ui_thread(hwnd, next.clone(), is_zh);
@@ -571,7 +585,7 @@ mod hud_wndproc_guard {
 pub(super) use hud_wndproc_guard::enforce_hud_window_chrome;
 
 #[cfg(target_os = "windows")]
-pub(crate) use hud_wndproc_guard::post_hud_command;
+pub(crate) use hud_wndproc_guard::{post_hud_command, post_native_drag_start};
 #[cfg(not(target_os = "windows"))]
 #[allow(dead_code)]
 pub(crate) fn post_hud_command(_raw_hwnd: usize, _cmd: HudWindowCommand) {}

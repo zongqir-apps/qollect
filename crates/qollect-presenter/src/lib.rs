@@ -14,7 +14,7 @@ pub mod transforms;
 pub use actions::{PresenterAction, ShellEffect, UndoAction};
 pub use app_runtime::{AppRuntime, StartupConfigSnapshot};
 pub use error::{PresenterError, PresenterResult};
-pub use facade::{wait_either, wait_event_or_watch};
+pub use facade::{ResolvedDragData, wait_either, wait_event_or_watch};
 pub use qollect_core::core::safe_open::{
     FileEntryPreview, ImageFileMeta, inspect_file_entries, probe_image_file_meta,
 };

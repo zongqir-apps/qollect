@@ -1,27 +1,10 @@
 use super::*;
 
 impl QollectHudView {
-    fn render_quick_paste_badge(
-        &self,
-        id_prefix: &'static str,
-        ix: usize,
-        is_focused: bool,
-        palette: &MacHudPalette,
-    ) -> gpui_kit::AnyElement {
-        div()
-            .id((id_prefix, ix))
-            .test_support()
-            .flex_shrink_0()
-            .min_w(spx(12.))
-            .pr(spx(2.))
-            .flex()
-            .items_center()
-            .justify_end()
-            .opacity(if is_focused { 0.62 } else { 0.38 })
-            .text_size(spx(10.5))
-            .text_color(palette.text_tertiary)
-            .child((ix + 1).to_string())
-            .into_any_element()
+    fn render_quick_paste_badge(&self, id_prefix: &'static str, ix: usize, is_focused: bool, palette: &MacHudPalette) -> gpui_kit::AnyElement {
+        div().id((id_prefix, ix)).test_support().flex_shrink_0().min_w(spx(12.)).pr(spx(2.))
+            .flex().items_center().justify_end().opacity(if is_focused { 0.62 } else { 0.38 })
+            .text_size(spx(10.5)).text_color(palette.text_tertiary).child((ix + 1).to_string()).into_any_element()
     }
 
     fn render_source_app_chip(&self, id: (&'static str, usize), source_app: &str, max_w_px: Option<f32>, palette: &MacHudPalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -121,10 +104,21 @@ impl QollectHudView {
             .overflow_hidden()
             .on_scroll(cx.listener(|this, _, _, cx| {
                 this.stream.middle_down = None;
+                this.stream.left_drag_origin = None;
                 if this.stream.hovered_card_id.take().is_some() {
                     cx.notify();
                 }
             }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) { this.stream.left_drag_origin = None; return; }
+                let Some((id, origin, tone)) = this.stream.left_drag_origin.as_ref() else { return; };
+                if !crate::host::exceeded_drag_threshold(f32::from(ev.position.x - origin.x), f32::from(ev.position.y - origin.y)) { return; }
+                let (drag_id, drag_tone) = (id.clone(), *tone);
+                this.stream.left_drag_origin = None;
+                this.stream.suppress_next_card_click = true;
+                this.start_card_native_drag(drag_id, drag_tone, window, cx);
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| { this.stream.left_drag_origin = None; }))
             .child(
                 v_virtual_list(
                     entity,
@@ -215,7 +209,7 @@ impl QollectHudView {
                     el.child(div().absolute().left_0().top(spx(if is_compact { 5. } else { 6. })).bottom(spx(if is_compact { 5. } else { 6. })).w(px(2.5)).rounded_r(px(2.)).bg(palette.accent))
                 })
                 .hover(move |s| s.bg(custom_tint.unwrap_or(if card.is_collection_favorite { palette.favorite_row_bg } else { palette.row_hover_bg }))),
-            ix, card_id, cx,
+            ix, card_id, card_drag_badge_tone(card), cx,
         )
             .child(
                 h_flex().w_full().min_w_0().h(spx(if is_compact { 19. } else { 22. })).items_center().justify_between().gap(spx(4.))
@@ -290,9 +284,9 @@ impl QollectHudView {
     }
 
     fn attach_card_pointer_handlers<E: InteractiveElement + StatefulInteractiveElement>(
-        &self, el: E, ix: usize, card_id: &Arc<str>, cx: &mut Context<Self>,
+        &self, el: E, ix: usize, card_id: &Arc<str>, badge_tone: crate::host::NativeDragBadgeTone, cx: &mut Context<Self>,
     ) -> E {
-        let (hover_id, mid_down, mid_up, click_id) = (Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id));
+        let (hover_id, mid_down, mid_up, click_id, drag_down_id) = (Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id), Arc::clone(card_id));
         el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             let changed = if *hovered {
                 if this.stream.hovered_card_id.as_deref() != Some(hover_id.as_ref()) {
@@ -304,6 +298,15 @@ impl QollectHudView {
                 true
             } else { false };
             if changed { cx.notify(); }
+        }))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
+            let m = ev.modifiers;
+            if ev.click_count == 1 && !m.shift && !m.control && !m.alt && this.snapshot.selected_ids.is_empty() {
+                this.stream.left_drag_origin = Some((drag_down_id.to_string(), ev.position, badge_tone));
+                this.stream.suppress_next_card_click = false;
+            } else {
+                this.stream.left_drag_origin = None;
+            }
         }))
         .on_mouse_down(MouseButton::Middle, cx.listener(move |this, ev: &MouseDownEvent, _, _| {
             this.stream.middle_down = Some((mid_down.to_string(), ev.position));
@@ -332,6 +335,8 @@ impl QollectHudView {
             cx.notify();
         }))
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            this.stream.left_drag_origin = None;
+            if std::mem::take(&mut this.stream.suppress_next_card_click) { return; }
             this.overlays.dismiss_card_chrome();
             this.search.tag_filter_focused = false;
             this.focus_root(window, cx);
@@ -340,35 +345,16 @@ impl QollectHudView {
             } else if event.modifiers().control || event.modifiers().alt {
                 this.dispatch_intent(PresenterAction::ToggleSelectItem(click_id.to_string()), window, cx);
             } else if event.click_count() >= 2 {
-                if this.snapshot.queue_mode != PasteQueueMode::Off
-                    && !this.snapshot.selected_ids.is_empty()
-                {
-                    this.dispatch_intent(
-                        PresenterAction::ConfirmPaste { plain_text_only: false },
-                        window,
-                        cx,
-                    );
+                let act = if this.snapshot.queue_mode != PasteQueueMode::Off && !this.snapshot.selected_ids.is_empty() {
+                    PresenterAction::ConfirmPaste { plain_text_only: false }
                 } else {
-                    this.dispatch_intent(
-                        PresenterAction::QuickPasteById {
-                            item_id: click_id.to_string(),
-                            plain_text_only: false,
-                        },
-                        window,
-                        cx,
-                    );
-                }
+                    PresenterAction::QuickPasteById { item_id: click_id.to_string(), plain_text_only: false }
+                };
+                this.dispatch_intent(act, window, cx);
             } else if !this.snapshot.selected_ids.is_empty() {
                 this.dispatch_intent(PresenterAction::ToggleSelectItem(click_id.to_string()), window, cx);
             } else if this.snapshot.single_click_paste {
-                this.dispatch_intent(
-                    PresenterAction::QuickPasteById {
-                        item_id: click_id.to_string(),
-                        plain_text_only: false,
-                    },
-                    window,
-                    cx,
-                );
+                this.dispatch_intent(PresenterAction::QuickPasteById { item_id: click_id.to_string(), plain_text_only: false }, window, cx);
             } else {
                 this.dispatch_intent(PresenterAction::FocusIndex(ix), window, cx);
             }
@@ -528,7 +514,7 @@ impl QollectHudView {
                 .id(("hud-card", ix)).test_support()
                 .aria_label(SharedString::from(if two_line.is_empty() { h.placeholder_image.to_string() } else { two_line.clone() }))
                 .w_full().h(px(card_height)).px(spx(if is_compact { 8. } else { 10. })).py(spx(if is_compact { 3. } else { 4. })),
-            ix, card_id, cx,
+            ix, card_id, card_drag_badge_tone(card), cx,
         )
             .child(
                 v_flex().size_full().px(spx(if is_compact { 8. } else { 10. })).py(spx(if is_compact { 5. } else { 8. })).gap(spx(if is_compact { 3. } else { 5. })).rounded(spx(RADIUS_LG))
@@ -702,4 +688,23 @@ pub(crate) fn estimate_row_height_px(card: &CardViewModel, is_collection: bool, 
         return base;
     }
     if is_compact { HISTORY_ROW_MINI_PX } else { HISTORY_ROW_COMPACT_PX }
+}
+
+fn card_drag_badge_tone(card: &CardViewModel) -> crate::host::NativeDragBadgeTone {
+    use crate::host::NativeDragBadgeTone as T;
+    if card.code_language.is_some() { return T::Code; }
+    match card.item_type.as_str() {
+        "link" => T::Link, "image" => T::Image, "file" => T::File,
+        _ if card.has_rich_format => T::RichText, _ => T::PlainText,
+    }
+}
+
+impl QollectHudView {
+    pub(super) fn start_card_native_drag(&mut self, item_id: String, badge_tone: crate::host::NativeDragBadgeTone, window: &mut Window, cx: &mut Context<Self>) {
+        let (presenter, shell_host) = (Arc::clone(&self.presenter), Arc::clone(&self.shell_host));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Some(data)) = cx.background_executor().spawn(async move { presenter.load_drag_data_async(item_id).await }).await else { return; };
+            let _ = shell_host.request_native_drag(data, badge_tone);
+        }).detach();
+    }
 }

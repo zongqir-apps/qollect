@@ -436,3 +436,86 @@
         manager.prepare_shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn ingest_dropped_files_promotes_image_and_blocks_self_drop_and_unc() {
+        struct NoopDropClipboard;
+        #[async_trait::async_trait]
+        impl PlatformClipboard for NoopDropClipboard {
+            fn register_listener(&self, _callback: ClipboardCallback) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+            async fn get_content(&self) -> Result<ClipboardContent, ClipboardError> {
+                Ok(ClipboardContent::Text(String::new()))
+            }
+            async fn set_content(&self, _content: ClipboardContent) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+            fn get_active_window_info(&self) -> Result<WindowMetadata, ClipboardError> {
+                Ok(WindowMetadata {
+                    source_app: "Test".to_string(),
+                    window_title: "Test".to_string(),
+                    source_url: None,
+                    is_self: false,
+                })
+            }
+            async fn clear(&self) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "qollect_drop_in_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = ClipboardRepository::new(root.join("qollect.db"))
+            .await
+            .unwrap();
+        let config_repo = Arc::new(ConfigRepository::new(repo.pool().clone()));
+        let manager = ClipboardManager::new(
+            Arc::new(NoopDropClipboard),
+            repo,
+            config_repo,
+            root.clone(),
+            Arc::new(Mutex::new(AIConfig::default())),
+            Arc::new(Mutex::new(None)),
+            crate::events::noop_event_sink(),
+        );
+
+        // External 2x2 PNG outside Qollect's image_dir -> promoted to native `image` item.
+        let ext_dir = std::env::temp_dir().join(format!(
+            "qollect_drop_ext_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let ext_png = ext_dir.join("dropped.png");
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0x0F, 0x76, 0x6E, 0xFF]));
+        img.save(&ext_png).unwrap();
+
+        // File inside Qollect's own `image_dir` (self-drop) & remote UNC must be ignored.
+        let self_png = manager.image_dir().join("managed.png");
+        img.save(&self_png).unwrap();
+        assert_eq!(
+            manager
+                .ingest_dropped_files(vec![
+                    self_png,
+                    PathBuf::from(r"\\attacker\share\evil.png"),
+                ])
+                .await
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(
+            manager.ingest_dropped_files(vec![ext_png.clone()]).await.unwrap(),
+            1
+        );
+        let items = manager.get_recent(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].type_, "image");
+
+        manager.prepare_shutdown().await;
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }

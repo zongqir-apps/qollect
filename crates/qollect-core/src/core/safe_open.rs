@@ -96,8 +96,29 @@ pub fn is_path_within_dir(candidate: &Path, base_dir: &Path) -> bool {
     canonical_candidate.starts_with(&canonical_base)
 }
 
+/// Strip Windows `\\?\` verbatim prefix ONLY for local drive paths (`\\?\C:\...`),
+/// keeping extended UNC (`\\?\UNC\...`) and device paths untouched.
+fn strip_local_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 7
+        && raw.starts_with(r"\\?\")
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+    {
+        PathBuf::from(&raw[4..])
+    } else {
+        path
+    }
+}
+
 /// Canonicalize a local filesystem path while rejecting both literal UNC paths and symlinks
 /// resolving to remote UNC shares (`\\?\UNC\...`).
+///
+/// On Windows, strips the local verbatim `\\?\` prefix (`\\?\C:\...` -> `C:\...`) so returned
+/// paths remain idempotent under repeated `canonicalize_non_unc_path` calls and compatible with
+/// Win32 Shell / Explorer (`reveal_path_in_explorer`, `CF_HDROP`).
 pub fn canonicalize_non_unc_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -109,10 +130,10 @@ pub fn canonicalize_non_unc_path(raw: &str) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(Path::new(trimmed))
         .map_err(|_| "Local file or directory does not exist".to_string())?;
     let canonical_str = canonical.to_string_lossy();
-    if canonical_str.starts_with("\\\\?\\UNC\\") {
+    if canonical_str.len() >= 8 && canonical_str[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
         return Err("Remote UNC/network paths are blocked for security".to_string());
     }
-    Ok(canonical)
+    Ok(strip_local_verbatim_prefix(canonical))
 }
 
 /// Returns `true` when `canonical` points inside Qollect's private app data directory
@@ -122,12 +143,13 @@ pub fn is_sensitive_app_data_path(canonical: &Path) -> bool {
     let Ok(canonical_app_dir) = std::fs::canonicalize(&app_dir) else {
         return false;
     };
-    if !canonical.starts_with(&canonical_app_dir) {
+    let normalized = std::fs::canonicalize(canonical).unwrap_or_else(|_| canonical.to_path_buf());
+    if !normalized.starts_with(&canonical_app_dir) {
         return false;
     }
     let images_dir = app_dir.join("images");
     if let Ok(canonical_images) = std::fs::canonicalize(&images_dir) {
-        if canonical.starts_with(&canonical_images) {
+        if normalized.starts_with(&canonical_images) {
             return false;
         }
     }
@@ -738,6 +760,21 @@ mod tests {
 
         assert!(is_path_within_dir(&inside, &dir));
         assert!(!is_path_within_dir(&outside, &dir));
+
+        // Calling `canonicalize_non_unc_path` twice (as in RevealItemInFolder -> reveal_path_in_explorer)
+        // must remain idempotent and never misclassify a stripped Windows local path as UNC.
+        let once = canonicalize_non_unc_path(&inside.to_string_lossy()).unwrap();
+        let twice = canonicalize_non_unc_path(&once.to_string_lossy()).unwrap();
+        assert_eq!(once, twice);
+        assert!(!once.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            strip_local_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\demo\pic.png")),
+            PathBuf::from(r"C:\Users\demo\pic.png")
+        );
+        assert_eq!(
+            strip_local_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\pic.png")),
+            PathBuf::from(r"\\?\UNC\srv\share\pic.png")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);

@@ -690,6 +690,84 @@ impl ClipboardManager {
         repo.find_by_id(id).await
     }
 
+    /// Fetch bounded `CF_HTML` bytes on demand (for rich-text paste or native drag-out).
+    pub async fn get_rich_html_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        self.repository
+            .get_rich_format(id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|p| p.html)
+            .filter(|b| !b.is_empty())
+    }
+
+    /// Ingest local files/images dropped onto the Qollect window into clipboard history,
+    /// reusing the canonical capture pipeline (image promotion, thumbnails, dedup, OCR/AI).
+    /// Rejects UNC/network paths, private app data, and Qollect's own `image_dir` (no self-drop).
+    pub async fn ingest_dropped_files(&self, paths: Vec<PathBuf>) -> Result<usize, String> {
+        if paths.is_empty() || self.shutting_down.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let image_dir = self.image_dir.clone();
+        let valid_paths = tokio::task::spawn_blocking(move || {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for p in paths {
+                let raw = p.to_string_lossy();
+                let Ok(canonical) = crate::core::safe_open::canonicalize_non_unc_path(&raw) else {
+                    continue;
+                };
+                if crate::core::safe_open::is_path_within_dir(&canonical, &image_dir)
+                    || crate::core::safe_open::is_sensitive_app_data_path(&canonical)
+                {
+                    continue;
+                }
+                let cleaned = canonical.to_string_lossy().to_string();
+                if seen.insert(cleaned.to_ascii_lowercase()) {
+                    out.push(cleaned);
+                }
+            }
+            out
+        })
+        .await
+        .map_err(|e| format!("Drop path validation failed: {e}"))?;
+
+        let count = valid_paths.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let _event_guard = self.clipboard_event_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let metadata = WindowMetadata {
+            source_app: "Drag & Drop".to_string(),
+            window_title: String::new(),
+            source_url: None,
+            is_self: false,
+        };
+        Self::handle_clipboard_change(
+            ClipboardContent::File(valid_paths.join("\n")),
+            self.repository.clone(),
+            self.config_repo.clone(),
+            metadata,
+            self.image_dir.clone(),
+            self.ai_config.clone(),
+            self.ocr_config.clone(),
+            self.ai_semaphore.clone(),
+            self.ai_pending_tasks.clone(),
+            self.ocr_semaphore.clone(),
+            self.transition_state.clone(),
+            self.app_handle.clone(),
+            self.platform.clone(),
+            true,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
     pub(super) fn populate_local_code_language(item: &mut ClipboardItem) {
         code_language::populate_local_code_language(item);
     }

@@ -31,7 +31,7 @@ pub use system_integration::{
     SingleInstanceGuard,
 };
 #[cfg(target_os = "windows")]
-pub(crate) use wndproc_guard::post_hud_command;
+pub(crate) use wndproc_guard::{post_hud_command, post_native_drag_start};
 pub use wndproc_guard::{
     apply_win32_rounded_corners, hud_window_corner_radius_px,
     register_hud_hwnd_and_install_guard, register_hud_hwnd_and_install_guard_themed,
@@ -96,6 +96,11 @@ pub fn set_hud_position_mode(mode: HudPositionMode) {
 
 pub fn hud_position_mode() -> HudPositionMode {
     HUD_RUNTIME.placement.lock().mode
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_hud_in_native_drag(active: bool) {
+    HUD_RUNTIME.lifecycle.lock().set_in_native_drag(active);
 }
 
 pub fn record_last_hud_position(x: i32, y: i32) {

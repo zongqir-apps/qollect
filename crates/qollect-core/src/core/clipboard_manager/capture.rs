@@ -170,6 +170,7 @@ impl ClipboardManager {
                     transition_state,
                     app_handle,
                     platform,
+                    false,
                 )
                 .await
                 {
@@ -263,7 +264,7 @@ impl ClipboardManager {
         changed.then(|| serde_json::Value::Object(map).to_string())
     }
 
-    async fn handle_clipboard_change(
+    pub(super) async fn handle_clipboard_change(
         content: ClipboardContent,
         repo: Arc<ClipboardRepository>,
         config_repo: Arc<ConfigRepository>,
@@ -277,6 +278,7 @@ impl ClipboardManager {
         transition_state: Arc<Mutex<ClipboardTransitionState>>,
         app_handle: SharedEventSink,
         _platform: Arc<dyn PlatformClipboard>,
+        is_explicit_drop: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         println!("Handling clipboard change...");
 
@@ -307,7 +309,10 @@ impl ClipboardManager {
             return Ok(());
         }
 
-        if general_config.ignore_sensitive_clipboard_enabled && _platform.is_sensitive_content() {
+        if !is_explicit_drop
+            && general_config.ignore_sensitive_clipboard_enabled
+            && _platform.is_sensitive_content()
+        {
             println!(
                 "[Clipboard] Skip capture: sensitive content format detected (password manager)"
             );

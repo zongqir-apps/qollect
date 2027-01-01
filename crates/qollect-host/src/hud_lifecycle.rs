@@ -49,6 +49,7 @@ pub struct HudLifecycleState {
     pub last_inactive_epoch: u64,
     pub last_deactivate_target: DeactivateTarget,
     pub in_size_move: bool,
+    pub in_native_drag: bool,
     pub always_on_top: bool,
     pub target_logical_size: (i32, i32),
 }
@@ -71,6 +72,7 @@ impl HudLifecycleState {
             last_inactive_epoch: 0,
             last_deactivate_target: DeactivateTarget::ExternalApp,
             in_size_move: false,
+            in_native_drag: false,
             always_on_top: false,
             target_logical_size: (logical_w.max(200), logical_h.max(200)),
         }
@@ -86,6 +88,10 @@ impl HudLifecycleState {
 
     pub fn set_in_size_move(&mut self, active: bool) {
         self.in_size_move = active;
+    }
+
+    pub fn set_in_native_drag(&mut self, active: bool) {
+        self.in_native_drag = active;
     }
 
     /// Record a synchronous `WM_ACTIVATE(WA_INACTIVE)` stamped with the active epoch and
@@ -217,6 +223,7 @@ impl HudLifecycleState {
             || self.always_on_top
             || blocked_by_ui
             || self.in_size_move
+            || self.in_native_drag
             || effective_target == DeactivateTarget::OwnTrayHelper
         {
             return HudTransition::Noop;

@@ -94,6 +94,8 @@ pub(crate) struct StreamViewportState {
     pub(super) cached_sizes_key: (u64, Option<String>, bool, bool, u8),
     pub(crate) hovered_card_id: Option<Arc<str>>,
     pub(super) middle_down: Option<(String, Point<Pixels>)>,
+    pub(super) left_drag_origin: Option<(String, Point<Pixels>, crate::host::NativeDragBadgeTone)>,
+    pub(super) suppress_next_card_click: bool,
     pub(super) scrolled_past_top: bool,
     pub(super) auto_load_pending_for_len: Option<usize>,
 }
@@ -106,6 +108,8 @@ impl StreamViewportState {
             cached_sizes_key: (u64::MAX, None, false, false, 0),
             hovered_card_id: None,
             middle_down: None,
+            left_drag_origin: None,
+            suppress_next_card_click: false,
             scrolled_past_top: false,
             auto_load_pending_for_len: None,
         }
@@ -125,5 +129,7 @@ impl StreamViewportState {
     pub(super) fn clear_pointer_state(&mut self) {
         self.hovered_card_id = None;
         self.middle_down = None;
+        self.left_drag_origin = None;
+        self.suppress_next_card_click = false;
     }
 }

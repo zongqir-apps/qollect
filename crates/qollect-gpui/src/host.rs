@@ -15,6 +15,7 @@ use qollect_host::{
     resolve_startup_hotkey, set_hud_resize_bounds_logical, set_hud_target_logical_size,
     set_win32_autostart, set_win32_hwnd_always_on_top, trim_process_heap, trim_win32_working_set,
 };
+pub use qollect_host::{NativeDragBadgeTone, exceeded_drag_threshold};
 pub use qollect_presenter::{
     DEEP_IDLE_MEMORY_TRIM_DELAY, IDLE_MEMORY_TRIM_DELAY, WORKING_SET_EMPTY_IDLE_DELAY,
 };
@@ -179,6 +180,8 @@ pub trait HudShellHost: Send + Sync + 'static {
     fn is_exit_requested(&self) -> bool { false }
     fn request_exit(&self) {}
     fn transparent_shadow_pad_dip(&self) -> f32 { 0.0 }
+    fn request_native_drag(&self, _data: qollect_presenter::ResolvedDragData, _badge_tone: NativeDragBadgeTone) -> bool { false }
+    fn is_native_drag_active(&self) -> bool { false }
 }
 
 /// Production warm-window lifecycle controller (`SW_HIDE` / `SW_SHOW` + `SetWindowPos` near cursor
@@ -387,6 +390,16 @@ impl HudShellHost for NativeShellHost {
             false
         }
     }
+
+    fn request_native_drag(&self, data: qollect_presenter::ResolvedDragData, badge_tone: NativeDragBadgeTone) -> bool {
+        let hwnd = self.native_hwnd.load(Ordering::SeqCst);
+        let payload = match data {
+            qollect_presenter::ResolvedDragData::Text { plain, html, url } => qollect_host::NativeDragPayload::Text { plain, html, url },
+            qollect_presenter::ResolvedDragData::Files(paths) => qollect_host::NativeDragPayload::Files(paths),
+        };
+        cfg!(target_os = "windows") && hwnd != 0 && qollect_host::request_native_drag_out(hwnd, qollect_host::NativeDragRequest { payload, badge_tone })
+    }
+    fn is_native_drag_active(&self) -> bool { qollect_host::is_native_drag_active() }
 
     fn is_always_on_top(&self) -> bool {
         self.always_on_top.load(Ordering::SeqCst)

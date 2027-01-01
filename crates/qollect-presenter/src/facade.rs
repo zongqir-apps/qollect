@@ -13,6 +13,17 @@ use crate::model::{UiLayoutPrefs, ViewSnapshot};
 use crate::presenter::{PreparedShareModal, QollectPresenter};
 use crate::settings::SettingsPresenter;
 
+/// Platform-agnostic resolved drag-out payload prepared by `QollectPresenter` for thin UI shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedDragData {
+    Text {
+        plain: String,
+        html: Option<Vec<u8>>,
+        url: Option<String>,
+    },
+    Files(Vec<String>),
+}
+
 /// Race two futures on Tokio's `select!` so UI shells don't need a direct `tokio` dependency.
 pub async fn wait_either<F1: Future, F2: Future>(f1: F1, f2: F2) {
     tokio::pin!(f1);
@@ -58,6 +69,101 @@ impl QollectPresenter {
         let presenter = Arc::clone(self);
         qollect_core::async_rt::run_on_tokio(async move {
             presenter.load_full_item_content(&item_id).await
+        })
+        .await
+        .map_err(PresenterError::internal)?
+    }
+
+    /// Hydrate a self-contained drag-out payload (`CF_HDROP` for managed images & existing files,
+    /// or `CF_UNICODETEXT` + optional `CF_HTML` / `URL` for text items) off the UI thread.
+    pub async fn load_drag_data_async(
+        self: &Arc<Self>,
+        item_id: String,
+    ) -> PresenterResult<Option<ResolvedDragData>> {
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            let Some(item) = mgr
+                .get_item_by_id(&item_id)
+                .await
+                .map_err(PresenterError::storage)?
+            else {
+                return Ok(None);
+            };
+            if item.type_ == "image" {
+                let raw_path = item.image_paths.as_deref().and_then(|s| {
+                    serde_json::from_str::<serde_json::Value>(s)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("original")
+                                .or_else(|| v.get("raw"))
+                                .and_then(|p| p.as_str())
+                                .map(ToString::to_string)
+                        })
+                        .or_else(|| (!s.trim().is_empty()).then(|| s.trim().to_string()))
+                });
+                let Some(rel_or_abs) = raw_path else {
+                    return Ok(None);
+                };
+                let image_dir = mgr.image_dir().to_path_buf();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    let candidate = if Path::new(&rel_or_abs).is_absolute() {
+                        std::path::PathBuf::from(&rel_or_abs)
+                    } else {
+                        image_dir.join(&rel_or_abs)
+                    };
+                    let candidate_str = candidate.to_string_lossy();
+                    let canonical =
+                        qollect_core::core::safe_open::canonicalize_non_unc_path(&candidate_str).ok()?;
+                    if !qollect_core::core::safe_open::is_path_within_dir(&canonical, &image_dir)
+                        || !canonical.is_file()
+                    {
+                        return None;
+                    }
+                    let raw = canonical.to_string_lossy();
+                    // Windows Shell / Explorer `CF_HDROP` rejects `\\?\` verbatim prefixes returned by `fs::canonicalize`.
+                    Some(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string())
+                })
+                .await
+                .ok()
+                .flatten();
+                return Ok(resolved.map(|p| ResolvedDragData::Files(vec![p])));
+            }
+            if item.type_ == "file" {
+                let raw = item.content.unwrap_or_default();
+                let existing = tokio::task::spawn_blocking(move || {
+                    raw.lines()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty() && !p.contains('\0') && Path::new(p).exists())
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                if existing.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(ResolvedDragData::Files(existing)));
+            }
+            let Some(plain) = item.content.filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            let html = mgr.get_rich_html_bytes(&item.id).await;
+            let url = (item.type_ == "link").then(|| plain.trim().to_string());
+            Ok(Some(ResolvedDragData::Text { plain, html, url }))
+        })
+        .await
+        .map_err(PresenterError::internal)?
+    }
+
+    pub async fn ingest_dropped_files_async(
+        self: &Arc<Self>,
+        paths: Vec<std::path::PathBuf>,
+    ) -> PresenterResult<usize> {
+        let mgr = Arc::clone(self.manager());
+        qollect_core::async_rt::run_on_tokio(async move {
+            mgr.ingest_dropped_files(paths)
+                .await
+                .map_err(PresenterError::internal)
         })
         .await
         .map_err(PresenterError::internal)?

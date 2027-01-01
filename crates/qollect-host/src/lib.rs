@@ -1,6 +1,7 @@
 pub mod hotkey;
 pub mod hud_lifecycle;
 pub mod tray_daemon;
+pub mod win32_drag;
 pub mod win32_paste;
 pub mod window_ctl;
 
@@ -22,6 +23,12 @@ pub use tray_daemon::{
     build_tray_menu_labels, build_tray_tooltip, render_tray_icon_dib, resolve_tray_visual_state,
     wake_existing_instance, TrayDaemonEvent, TrayDaemonHandle, TrayIconTheme, TrayIconVisualState,
     TrayMenuLabels, TrayMenuSnapshot,
+};
+pub use win32_drag::{
+    encode_cf_hdrop, encode_nul_terminated_bytes, encode_preferred_drop_effect_copy,
+    encode_utf16_nul, exceeded_drag_threshold, is_native_drag_active, rasterize_drag_badge_bgra,
+    request_native_drag_out, NativeDragBadgeTone, NativeDragPayload, NativeDragRequest,
+    DRAG_BADGE_DIM, NATIVE_DRAG_THRESHOLD_PX,
 };
 pub use win32_paste::{
     compute_paste_strategy, get_last_external_active_window, is_ignored_shell_class,
@@ -347,6 +354,10 @@ mod tests {
         st.set_in_size_move(true);
         assert_eq!(st.on_blur(1_400, false), HudTransition::Noop);
         st.set_in_size_move(false);
+        // While a native OLE drag-out is active -> blur hide must also be suppressed.
+        st.set_in_native_drag(true);
+        assert_eq!(st.on_blur(1_420, false), HudTransition::Noop);
+        st.set_in_native_drag(false);
         // Deactivation caused by our own tray context menu helper -> never hides open HUD.
         st.record_os_inactive_for(DeactivateTarget::OwnTrayHelper);
         assert_eq!(st.on_blur(1_450, false), HudTransition::Noop);

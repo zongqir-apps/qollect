@@ -1,7 +1,7 @@
 use std::{ops::Range, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
 use gpui_kit::base::{StyledExt as _, input::TextareaState, v_virtual_list};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::{Input, InputEvent, InputState}, v_flex};
-use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, Role, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
+use gpui_kit::{Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Role, ScrollStrategy, SharedString, Subscription, TestSupportExt as _, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, size};
 use qollect_presenter::{CardViewModel, ContentTypeFilter, Locale, PasteQueueMode, PresenterAction, PreviewViewModel, QollectPresenter, QuickEntity, QuickEntityKind, ShellEffect, SurfaceMode, TimelineBucket, UndoAction, ViewSnapshot, extract_trailing_tag_prefix_with_known_tags, hud_text};
 use crate::context_menu::{CardContextMenuState, ContextMenuCommand, render_card_context_menu};
 use crate::host::HudShellHost;
@@ -419,6 +419,11 @@ impl Render for QollectHudView {
             .bg(palette.window_bg)
             .shadow(palette.window_rim_shadows())
             .text_color(palette.text_primary)
+            .on_drop(cx.listener(|t, paths: &gpui_kit::ExternalPaths, w, cx| {
+                if t.shell_host.is_native_drag_active() || paths.paths().is_empty() { return; }
+                let (presenter, dropped) = (Arc::clone(&t.presenter), paths.paths().to_vec());
+                cx.spawn_in(w, async move |_, cx| { let _ = cx.background_executor().spawn(async move { presenter.ingest_dropped_files_async(dropped).await }).await; }).detach();
+            }))
             .on_action(cx.listener(|t, _: &HudOpenSettings, _, cx| {
                 if !t.has_active_modal() {
                     if let Some(ref handles) = t.settings_handles { handles.open_or_focus(cx); }
